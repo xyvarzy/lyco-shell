@@ -1,12 +1,13 @@
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
     UnregisterHotKey, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_O, VK_OEM_MINUS, VK_OEM_PERIOD,
-    VK_Q, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
+    VK_Q, VK_RETURN, VK_RIGHT, VK_S, VK_SPACE, VK_UP,
 };
 
 pub const HOTKEY_ID_QUIT: i32 = 1;
 pub const HOTKEY_ID_TOGGLE: i32 = 2;
 pub const HOTKEY_ID_OVERVIEW: i32 = 3;
+pub const HOTKEY_ID_STAGE_MANAGER: i32 = 4;
 
 pub const HOTKEY_ID_OVERVIEW_LEFT: i32 = 10;
 pub const HOTKEY_ID_OVERVIEW_RIGHT: i32 = 11;
@@ -33,6 +34,7 @@ pub enum HotkeyAction {
     EmergencyQuit,
     ToggleOverlay,
     ToggleOverview,
+    ToggleStageManager,
     OverviewNavLeft,
     OverviewNavRight,
     OverviewNavUp,
@@ -49,6 +51,7 @@ impl HotkeyAction {
             HOTKEY_ID_QUIT => Some(Self::EmergencyQuit),
             HOTKEY_ID_TOGGLE => Some(Self::ToggleOverlay),
             HOTKEY_ID_OVERVIEW => Some(Self::ToggleOverview),
+            HOTKEY_ID_STAGE_MANAGER => Some(Self::ToggleStageManager),
             HOTKEY_ID_OVERVIEW_LEFT => Some(Self::OverviewNavLeft),
             HOTKEY_ID_OVERVIEW_RIGHT => Some(Self::OverviewNavRight),
             HOTKEY_ID_OVERVIEW_UP => Some(Self::OverviewNavUp),
@@ -145,6 +148,7 @@ pub struct HotkeyGuard {
     _quit: RegisteredHotkey,
     _toggle: RegisteredHotkey,
     _overview: RegisteredHotkey,
+    _stage_manager: RegisteredHotkey,
 }
 
 impl HotkeyGuard {
@@ -169,11 +173,18 @@ impl HotkeyGuard {
             u32::from(VK_O.0),
             "Ctrl+Shift+Alt+O (Toggle Overview)",
         )?;
+        let stage_manager = RegisteredHotkey::register(
+            HOTKEY_ID_STAGE_MANAGER,
+            chord,
+            u32::from(VK_S.0),
+            "Ctrl+Shift+Alt+S (Toggle Stage Manager Mode)",
+        )?;
 
         Ok(Self {
             _quit: quit,
             _toggle: toggle,
             _overview: overview,
+            _stage_manager: stage_manager,
         })
     }
 }

@@ -1,17 +1,21 @@
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow,
-    GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SW_RESTORE,
-    SetForegroundWindow, ShowWindow, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED, WS_EX_TOOLWINDOW,
+    GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, SM_CXVIRTUALSCREEN, SM_XVIRTUALSCREEN, SW_RESTORE,
+    SW_SHOWMAXIMIZED, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos,
+    ShowWindow, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED, WS_EX_TOOLWINDOW,
 };
 use windows::core::BOOL;
 
@@ -216,6 +220,169 @@ pub fn activate_window(hwnd: HWND, overlay_hwnd: HWND) -> bool {
         );
         false
     }
+}
+
+/// Temporarily disables or re-enables DWM minimize/restore transition animations on `hwnd`
+/// via `DWMWA_TRANSITIONS_FORCEDISABLED`. Silently ignores errors (e.g. closed or unsupported windows).
+pub fn set_dwm_transitions_disabled(hwnd: HWND, disabled: bool) {
+    if hwnd.is_invalid() || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return;
+    }
+    let val = BOOL(i32::from(disabled));
+    // SAFETY: `val` is a stack `BOOL` with exact byte size `size_of::<BOOL>()`.
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&val as *const BOOL).cast::<c_void>(),
+            size_of::<BOOL>() as u32,
+        )
+    };
+}
+
+/// Saved original geometry and maximize state of a window parked off-screen by Stage Manager.
+/// - `window_rect`: raw `GetWindowRect` used exclusively for `SetWindowPos` on `unstage_window`.
+/// - `thumbnail_target_rect`: exact DWM visual landing rect (`get_window_target_rect`, matching
+///   Normal Mode Pop-In 1:1) used as the Dual-Swap / Overview thumbnail destination rect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StagedWindow {
+    pub window_rect: RECT,
+    pub thumbnail_target_rect: RECT,
+    pub was_maximized: bool,
+}
+
+/// Computes a safe off-screen X coordinate strictly to the right of the virtual desktop
+/// (`SM_XVIRTUALSCREEN + SM_CXVIRTUALSCREEN + 200`, fallback `10_000`), avoiding Windows'
+/// internal `-32000` minimized sentinel coordinate.
+pub fn compute_safe_offscreen_x() -> i32 {
+    // SAFETY: Read-only Win32 virtual screen metric queries.
+    let virtual_x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+    let virtual_w = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+    if virtual_w > 0 {
+        virtual_x.saturating_add(virtual_w).saturating_add(200)
+    } else {
+        10_000
+    }
+}
+
+/// Moves `hwnd` to a safe off-screen X coordinate (`compute_safe_offscreen_x()`, keeping its
+/// original `top` and size) if it is a live, non-minimized window not yet present in `staged`,
+/// saving both its `GetWindowRect` (for `SetWindowPos` restore) and `get_window_target_rect`
+/// (matching Normal Mode Pop-In 1:1 for DWM thumbnail landing) plus `IsZoomed` state first.
+pub fn stage_window_offscreen(
+    hwnd: HWND,
+    monitor_rect: RECT,
+    staged: &mut HashMap<isize, StagedWindow>,
+) {
+    if hwnd.is_invalid() {
+        return;
+    }
+    let key = hwnd.0 as isize;
+    if staged.contains_key(&key) {
+        return;
+    }
+    // SAFETY: Validates live window state and queries its current screen rect & zoomed state.
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
+        return;
+    }
+
+    let was_maximized = unsafe { IsZoomed(hwnd) }.as_bool();
+    let mut window_rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut window_rect) }.is_err()
+        || window_rect.right <= window_rect.left
+        || window_rect.bottom <= window_rect.top
+    {
+        return;
+    }
+    let thumbnail_target_rect = get_window_target_rect(hwnd, monitor_rect);
+
+    let safe_offscreen_x = compute_safe_offscreen_x();
+    staged.insert(
+        key,
+        StagedWindow {
+            window_rect,
+            thumbnail_target_rect,
+            was_maximized,
+        },
+    );
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            safe_offscreen_x,
+            window_rect.top,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
+}
+
+/// Restores `hwnd` to its saved original `(left, top)` screen position (and maximized state
+/// if `was_maximized` was true) when present in `staged`, removing it from `staged`.
+/// Returns `true` if the window was staged and restored.
+pub fn unstage_window(hwnd: HWND, staged: &mut HashMap<isize, StagedWindow>) -> bool {
+    let key = hwnd.0 as isize;
+    let Some(saved) = staged.remove(&key) else {
+        return false;
+    };
+
+    if hwnd.is_invalid() || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return false;
+    }
+
+    // SAFETY: Restores the window to its original screen coordinates synchronously without
+    // resizing or activating, then re-applies `SW_SHOWMAXIMIZED` if it was maximized.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            saved.window_rect.left,
+            saved.window_rect.top,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
+    if saved.was_maximized && !unsafe { IsZoomed(hwnd) }.as_bool() {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+        }
+    }
+    true
+}
+
+/// Restores all windows currently parked in `staged` back to their original screen positions
+/// (and maximized states) and clears the map. Returns the number of staged windows restored.
+pub fn unstage_all_windows(staged: &mut HashMap<isize, StagedWindow>) -> usize {
+    let mut restored = 0usize;
+    for (key, saved) in staged.drain() {
+        let hwnd = HWND(key as *mut c_void);
+        if !hwnd.is_invalid() && unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+            // SAFETY: Restores each staged window to its saved screen coordinates & maximize state.
+            let _ = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    saved.window_rect.left,
+                    saved.window_rect.top,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            };
+            if saved.was_maximized && !unsafe { IsZoomed(hwnd) }.as_bool() {
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+                }
+            }
+            restored += 1;
+        }
+    }
+    if restored > 0 {
+        tracing::info!(restored, "Restored all off-screen staged windows to original positions");
+    }
+    restored
 }
 
 /// Captures the active foreground application window (and its target screen `RECT` inside

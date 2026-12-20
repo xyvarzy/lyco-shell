@@ -12,6 +12,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::core::{PCWSTR, PWSTR};
 
+use crate::win32::keyboard_hook::LYCO_INJECTED_TAG;
+
 const VD_ROOT_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops";
 const VD_DESKTOPS_SUBKEY: &str =
     "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops\\Desktops";
@@ -325,7 +327,7 @@ fn make_key_input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
                 wScan: 0,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: LYCO_INJECTED_TAG,
             },
         },
     }

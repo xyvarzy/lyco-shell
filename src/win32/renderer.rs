@@ -414,6 +414,13 @@ pub fn compute_app_dock_layout(
     }
 }
 
+/// Single outgoing DWM thumbnail + physical destination rect rendered in a Dual-Swap frame.
+pub struct DualSwapOutgoingRenderItem<'a> {
+    pub thumb: &'a DwmThumbnail,
+    pub rect_px: RECT,
+    pub opacity: u8,
+}
+
 /// Per-card rendering data for one frame of GNOME-Style Overview (`OpeningOverview` /
 /// `Overview` / `ClosingOverview`).
 #[derive(Debug, Clone, Copy)]
@@ -961,28 +968,23 @@ impl GpuRenderer {
 
     /// Renders one frame of the Stage-Manager Dual-Swap transition (`t: 0.0 -> 1.0`) across
     /// the permanent `rcWork` overlay:
-    /// - Draws ONLY the smooth backdrop scrim (`rgba(10, 10, 14, 0.94)` modulated by the
-    ///   fade-in/fade-out curve) without any D2D shadow behind the fast-scaling DWM thumbnail
-    ///   (preventing 1-frame D2D-vs-DWM scale desync).
+    /// - Keeps the overlay backdrop **100% transparent** so the live desktop wallpaper & user
+    ///   widgets remain visible naturally while inactive windows are staged off-screen.
     /// - Submits `Present(0, 0)` + `IDCompositionDevice::Commit()` followed immediately by
-    ///   `DwmUpdateThumbnailProperties` (**outgoing A**, **incoming B**) and 1x `DwmFlush()`.
+    ///   `DwmUpdateThumbnailProperties` (all **outgoing** windows flying simultaneously + optional
+    ///   **incoming** window) and 1x `DwmFlush()`.
     #[allow(clippy::too_many_arguments)]
     pub fn render_dual_swap_frame(
         &self,
-        t: f32,
-        outgoing_thumb: Option<&DwmThumbnail>,
-        outgoing_rect_px: RECT,
-        outgoing_opacity: u8,
+        _t: f32,
+        outgoing_items: &[DualSwapOutgoingRenderItem<'_>],
+        animate_incoming: bool,
         incoming_thumb: Option<&DwmThumbnail>,
         incoming_rect_px: RECT,
         incoming_opacity: u8,
         wait_for_vblank: bool,
     ) -> Result<PresentOutcome, String> {
         let scale = (self.dpi as f32) / 96.0;
-        let overlay_w_dip = (self.width_px as f32) / scale;
-        let overlay_h_dip = (self.height_px as f32) / scale;
-        let scrim_alpha = compute_dual_swap_scrim_alpha(t);
-
         let clear_transparent = D2D1_COLOR_F {
             r: 0.0,
             g: 0.0,
@@ -994,26 +996,11 @@ impl GpuRenderer {
         unsafe {
             self.d2d_context.BeginDraw();
             set_d2d_translation(&self.d2d_context, 0.0, 0.0);
+            // 100% transparent backdrop so the real desktop & widgets show through cleanly.
             self.d2d_context.Clear(Some(&clear_transparent));
 
-            if scrim_alpha > 0.001 {
-                self.scrim_brush.SetColor(&D2D1_COLOR_F {
-                    r: 10.0 / 255.0,
-                    g: 10.0 / 255.0,
-                    b: 14.0 / 255.0,
-                    a: scrim_alpha,
-                });
-                let full_rect = D2D_RECT_F {
-                    left: 0.0,
-                    top: 0.0,
-                    right: overlay_w_dip,
-                    bottom: overlay_h_dip,
-                };
-                self.d2d_context.FillRectangle(&full_rect, &self.scrim_brush);
-            }
-
-            // Fallback dark surface ONLY when Incoming (B) is an elevated window with no DWM thumbnail.
-            if incoming_thumb.is_none() {
+            // Fallback dark surface ONLY when animating an incoming elevated window with no DWM thumbnail.
+            if animate_incoming && incoming_thumb.is_none() {
                 let incoming_dip = D2D_RECT_F {
                     left: (incoming_rect_px.left as f32) / scale,
                     top: (incoming_rect_px.top as f32) / scale,
@@ -1042,14 +1029,221 @@ impl GpuRenderer {
 
         let viewport_h_px = self.height_px as i32;
         self.present_commit_update_and_flush(wait_for_vblank, || {
-            if let Some(out_thumb) = outgoing_thumb {
-                out_thumb.update_dest_rect(outgoing_rect_px, viewport_h_px, outgoing_opacity);
+            for item in outgoing_items {
+                item.thumb
+                    .update_dest_rect(item.rect_px, viewport_h_px, item.opacity);
             }
-            if let Some(in_thumb) = incoming_thumb {
+            if animate_incoming {
+                if let Some(in_thumb) = incoming_thumb {
+                    in_thumb.update_dest_rect(incoming_rect_px, viewport_h_px, incoming_opacity);
+                }
+            }
+        })
+    }
+
+    /// Renders a soft dark wake mask (`#18181B`, `alpha = opacity`) strictly over `target_rect_px`
+    /// on an otherwise 100% transparent backdrop (`corner_radius = 8.0 px` when floating, `0.0 px`
+    /// when maximized) and commits DirectComposition. Used while a newly restored minimized window
+    /// finishes waking its GPU surface behind the overlay.
+    pub fn render_wake_mask_frame(
+        &mut self,
+        target_rect_px: RECT,
+        is_maximized: bool,
+        opacity: f32,
+        wait_for_vblank: bool,
+    ) -> Result<PresentOutcome, String> {
+        let scale = (self.dpi as f32) / 96.0;
+        let alpha = opacity.clamp(0.0, 1.0);
+        let clear_transparent = D2D1_COLOR_F {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        };
+
+        // SAFETY: Direct2D command recording on the main UI thread.
+        unsafe {
+            self.d2d_context.BeginDraw();
+            set_d2d_translation(&self.d2d_context, 0.0, 0.0);
+            self.d2d_context.Clear(Some(&clear_transparent));
+
+            if alpha > 0.001
+                && target_rect_px.right > target_rect_px.left
+                && target_rect_px.bottom > target_rect_px.top
+            {
+                let rect_dip = D2D_RECT_F {
+                    left: (target_rect_px.left as f32) / scale,
+                    top: (target_rect_px.top as f32) / scale,
+                    right: (target_rect_px.right as f32) / scale,
+                    bottom: (target_rect_px.bottom as f32) / scale,
+                };
+                let radius_dip = if is_maximized { 0.0 } else { 8.0 / scale };
+                self.fallback_fill_brush.SetColor(&D2D1_COLOR_F {
+                    r: 24.0 / 255.0,
+                    g: 24.0 / 255.0,
+                    b: 27.0 / 255.0,
+                    a: alpha,
+                });
+                let rounded = D2D1_ROUNDED_RECT {
+                    rect: rect_dip,
+                    radiusX: radius_dip,
+                    radiusY: radius_dip,
+                };
+                self.d2d_context
+                    .FillRoundedRectangle(&rounded, &self.fallback_fill_brush);
+            }
+
+            self.d2d_context
+                .EndDraw(None, None)
+                .map_err(|err| format!("ID2D1DeviceContext::EndDraw (wake-mask) failed: {err}"))?;
+        }
+
+        self.present_commit_update_and_flush(wait_for_vblank, || {})
+    }
+
+    /// Renders one frame of Normal Mode's subtle Pop-In transition (`stage_manager_enabled == false`):
+    /// - Keeps the overlay backdrop 100% transparent so the live desktop remains undisturbed.
+    /// - Quickly fades out the remaining Floating Dock strip cards (`idx != incoming_index`).
+    /// - Renders ONLY `incoming` scaling from `0.97 -> 1.0` and fading `~60 -> 255` centered on its
+    ///   target window bounds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_pop_in_frame(
+        &self,
+        strip_alpha: f32,
+        strip_slide_x_dip: f32,
+        cards: &[SwitcherCard],
+        strip_layouts: &[CardLayoutDip],
+        selected_index: Option<usize>,
+        focus_index: Option<usize>,
+        incoming_index: usize,
+        incoming_rect_px: RECT,
+        incoming_opacity: u8,
+        wait_for_vblank: bool,
+    ) -> Result<PresentOutcome, String> {
+        let scale = (self.dpi as f32) / 96.0;
+        let overlay_h_dip = (self.height_px as f32) / scale;
+        let strip_a = strip_alpha.clamp(0.0, 1.0);
+        let count = cards.len().min(strip_layouts.len()).min(MAX_DRAW_ORDER_SLOTS);
+
+        let clear_transparent = D2D1_COLOR_F {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        };
+        let draw_text_opts =
+            D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
+
+        // SAFETY: Direct2D command recording on the main UI thread.
+        unsafe {
+            self.d2d_context.BeginDraw();
+            set_d2d_translation(&self.d2d_context, 0.0, 0.0);
+            self.d2d_context.Clear(Some(&clear_transparent));
+
+            if strip_a > 0.001 && count > 0 {
+                let mut draw_order_buf = [0usize; MAX_DRAW_ORDER_SLOTS];
+                let mut draw_count = 0usize;
+                for idx in 0..count {
+                    if idx == incoming_index {
+                        continue;
+                    }
+                    let l = &strip_layouts[idx];
+                    if l.thumb_right.max(l.pill_right) + strip_slide_x_dip + SHADOW_CULL_MARGIN_DIP
+                        > 0.0
+                        && l.item_bottom() + SHADOW_CULL_MARGIN_DIP > 0.0
+                        && l.item_top() - SHADOW_CULL_MARGIN_DIP < overlay_h_dip
+                    {
+                        draw_order_buf[draw_count] = idx;
+                        draw_count += 1;
+                    }
+                }
+                let draw_order = &mut draw_order_buf[..draw_count];
+                draw_order.sort_unstable_by(|&a, &b| {
+                    let a_focus = focus_index == Some(a);
+                    let b_focus = focus_index == Some(b);
+                    match a_focus.cmp(&b_focus) {
+                        Ordering::Equal => strip_layouts[a]
+                            .emphasis
+                            .partial_cmp(&strip_layouts[b].emphasis)
+                            .unwrap_or(Ordering::Equal),
+                        ord => ord,
+                    }
+                });
+
+                set_d2d_translation(&self.d2d_context, strip_slide_x_dip, 0.0);
+                for &idx in &*draw_order {
+                    let is_selected = selected_index == Some(idx);
+                    self.draw_floating_preview_item(
+                        &cards[idx],
+                        &strip_layouts[idx],
+                        is_selected,
+                        strip_a,
+                        draw_text_opts,
+                    );
+                }
+                set_d2d_translation(&self.d2d_context, 0.0, 0.0);
+            }
+
+            // Fallback dark surface ONLY when incoming is an elevated window with no DWM thumbnail.
+            if let Some(in_card) = cards.get(incoming_index) {
+                if in_card.thumbnail.is_none() {
+                    let incoming_dip = D2D_RECT_F {
+                        left: (incoming_rect_px.left as f32) / scale,
+                        top: (incoming_rect_px.top as f32) / scale,
+                        right: (incoming_rect_px.right as f32) / scale,
+                        bottom: (incoming_rect_px.bottom as f32) / scale,
+                    };
+                    self.fallback_fill_brush.SetColor(&D2D1_COLOR_F {
+                        r: 20.0 / 255.0,
+                        g: 20.0 / 255.0,
+                        b: 24.0 / 255.0,
+                        a: 0.90 * (f32::from(incoming_opacity) / 255.0),
+                    });
+                    let fallback_rounded = D2D1_ROUNDED_RECT {
+                        rect: incoming_dip,
+                        radiusX: 6.0,
+                        radiusY: 6.0,
+                    };
+                    self.d2d_context
+                        .FillRoundedRectangle(&fallback_rounded, &self.fallback_fill_brush);
+                }
+            }
+
+            self.d2d_context
+                .EndDraw(None, None)
+                .map_err(|err| format!("ID2D1DeviceContext::EndDraw (pop-in) failed: {err}"))?;
+        }
+
+        let strip_thumb_opacity = spring_progress_to_opacity(strip_a);
+        let viewport_h_px = self.height_px as i32;
+        self.present_commit_update_and_flush(wait_for_vblank, || {
+            for (idx, card) in cards.iter().enumerate() {
+                if idx == incoming_index {
+                    continue;
+                }
+                if let Some(thumb) = &card.thumbnail {
+                    if strip_thumb_opacity > 0 {
+                        if let Some(layout) = strip_layouts.get(idx) {
+                            let thumb_px = preview_slot_to_physical_rect(
+                                layout.thumb_rect(),
+                                strip_slide_x_dip,
+                                scale,
+                            );
+                            thumb.update_in_slot(thumb_px, viewport_h_px, strip_thumb_opacity);
+                        } else {
+                            thumb.update_dest_rect(RECT::default(), viewport_h_px, 0);
+                        }
+                    } else {
+                        thumb.update_dest_rect(RECT::default(), viewport_h_px, 0);
+                    }
+                }
+            }
+            if let Some(in_thumb) = cards.get(incoming_index).and_then(|c| c.thumbnail.as_ref()) {
                 in_thumb.update_dest_rect(incoming_rect_px, viewport_h_px, incoming_opacity);
             }
         })
     }
+
 
     /// Renders one frame of GNOME-Style Overview (`OpeningOverview` / `Overview` / `ClosingOverview`):
     /// - Matte dark gray full-screen canvas (`#26262a` / `rgba(38, 38, 42, 0.96)`).

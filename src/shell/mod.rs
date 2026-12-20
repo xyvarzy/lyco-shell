@@ -1,9 +1,21 @@
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClassNameW, GetShellWindow, GetWindowPlacement, IsIconic, SetForegroundWindow,
+    WINDOWPLACEMENT, WM_QUIT, WPF_RESTORETOMAXIMIZED,
+};
+use windows::core::BOOL;
 
 use crate::anim::{
     GridDirection, OVERVIEW_TITLE_GAP_DIP, OVERVIEW_TITLE_HEIGHT_DIP, OverviewGridConfig,
@@ -13,20 +25,21 @@ use crate::anim::{
 };
 use crate::win32::desktops::{self, VirtualDesktopState};
 use crate::win32::enum_windows::{
-    activate_window, capture_foreground_outgoing_window, default_selected_index,
-    enumerate_switcher_windows, get_window_target_rect,
+    StagedWindow, activate_window, capture_foreground_outgoing_window, default_selected_index,
+    enumerate_switcher_windows, get_window_target_rect, set_dwm_transitions_disabled,
+    stage_window_offscreen, unstage_all_windows, unstage_window,
 };
 use crate::win32::hotkey::{HotkeyAction, HotkeyGuard, OverviewNavHotkeysGuard};
 use crate::win32::keyboard_hook::{self, KeyboardHookGuard, SwitcherEvent};
 use crate::win32::renderer::{
     APP_DOCK_BASE_ICON_SIZE_DIP, APP_DOCK_INFLUENCE_RADIUS_DIP, APP_DOCK_MAX_ICON_SIZE_DIP,
     AppDockLayout, BASE_CARD_GAP_DIP, BASE_MARGIN_LEFT_DIP, CardLayoutDip, DesktopStripPill,
-    DesktopStripTarget, EMPHASIS_SCALE_GAIN, EMPHASIS_SHIFT_X_DIP, FALLBACK_THUMB_HEIGHT_DIP,
-    FALLBACK_THUMB_WIDTH_DIP, GpuRenderer, LIST_PADDING_Y_DIP, MAX_THUMB_HEIGHT_DIP,
-    MAX_THUMB_WIDTH_DIP, OverviewRenderItem, PresentOutcome, SwitcherCard, TITLE_PILL_GAP_DIP,
-    TITLE_PILL_HEIGHT_DIP, compute_app_dock_layout, compute_desktop_strip_pills,
-    compute_slide_offset_x_dip, hit_test_desktop_strip, preview_slot_to_physical_rect,
-    spring_progress_to_opacity,
+    DesktopStripTarget, DualSwapOutgoingRenderItem, EMPHASIS_SCALE_GAIN, EMPHASIS_SHIFT_X_DIP,
+    FALLBACK_THUMB_HEIGHT_DIP, FALLBACK_THUMB_WIDTH_DIP, GpuRenderer, LIST_PADDING_Y_DIP,
+    MAX_THUMB_HEIGHT_DIP, MAX_THUMB_WIDTH_DIP, OverviewRenderItem, PresentOutcome, SwitcherCard,
+    TITLE_PILL_GAP_DIP, TITLE_PILL_HEIGHT_DIP, compute_app_dock_layout,
+    compute_desktop_strip_pills, compute_slide_offset_x_dip, hit_test_desktop_strip,
+    preview_slot_to_physical_rect, spring_progress_to_opacity,
 };
 use crate::win32::thumbnail::{
     DwmThumbnail, fit_aspect_ratio_rect, fit_aspect_ratio_size_dip,
@@ -90,6 +103,22 @@ const DUAL_SWAP_COMPLETE_PROGRESS: f32 = 0.999;
 /// Tight settling position epsilon for Dual-Swap spring completion.
 const DUAL_SWAP_SETTLE_POS_EPS: f32 = 0.001;
 
+/// Normal Mode (`stage_manager_enabled == false`) subtle Pop-In parameters:
+/// - Fast ~140 ms cubic ease-out (`0.97 -> 1.0` scale centered on target rect, `60 -> 255` opacity).
+/// - Floating Dock strip fades out quickly during the first 65% of the Pop-In curve.
+const POP_IN_DURATION_SECS: f32 = 0.14;
+const POP_IN_START_SCALE: f32 = 0.97;
+const POP_IN_START_OPACITY: f32 = 60.0;
+const POP_IN_STRIP_FADE_END_T: f32 = 0.65;
+
+/// Minimized-window wake mask timing (~270 ms total):
+/// - `0..=180 ms` (Hold phase): solid `#18181B` (`alpha = 1.0`) covering `target_rect` while the
+///   restored app wakes its GPU surface behind the overlay.
+/// - `180..=270 ms` (Fade-out phase): cubic ease-out fade from `1.0` to `0.0`.
+const WAKE_MASK_HOLD_SECS: f32 = 0.18;
+const WAKE_MASK_FADE_SECS: f32 = 0.09;
+const WAKE_MASK_TOTAL_SECS: f32 = WAKE_MASK_HOLD_SECS + WAKE_MASK_FADE_SECS;
+
 /// Maximum `DwmFlush()` cycles (~41 ms at 144Hz) while confirming `GetForegroundWindow() == incoming_hwnd`
 /// after `activate_window` before hiding the overlay.
 const MAX_FOREGROUND_HANDOFF_VBLANKS: u32 = 6;
@@ -152,7 +181,9 @@ pub enum OverlayState {
     Opening,
     Open,
     Closing,
+    PoppingIn,
     Transitioning,
+    MinimizedWakeMask,
     OpeningOverview,
     Overview,
     ClosingOverview,
@@ -198,13 +229,19 @@ enum AltTabStepOutcome {
 /// Decision returned when committing a selection (`Alt` release or left-click on card).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CommitOutcome {
-    /// Selected window differs from valid `outgoing_id`: run fullscreen Stage-Manager Dual-Swap.
+    /// Normal Mode (`stage_manager_enabled == false`): subtle Pop-In of `incoming` only + strip fade-out.
+    BeginPopIn {
+        incoming_index: usize,
+        was_idle: bool,
+    },
+    /// Stage Manager Mode (`stage_manager_enabled == true`): selected window differs from valid
+    /// `outgoing_id`, so run fullscreen Stage-Manager Dual-Swap.
     BeginDualSwap {
         incoming_index: usize,
         was_idle: bool,
     },
-    /// Selected window equals `outgoing_id` (or `outgoing_id` is absent): skip `Transitioning`,
-    /// activate directly, and slide strip out (`Closing -> Hidden`).
+    /// Selected window equals `outgoing_id` (or `outgoing_id` is absent in Stage Manager mode):
+    /// activate directly and slide strip out (`Closing -> Hidden`).
     DirectActivateAndClose {
         target_index: Option<usize>,
         was_idle: bool,
@@ -228,11 +265,18 @@ enum TickOutcome {
     SettledOpen,
     /// Strip slide-out settled at `0.0` (`Closing -> Hidden`): unregister thumbnails & `SW_HIDE`.
     SettledHidden,
+    /// Normal Mode subtle Pop-In is animating at eased progress `t` (`0.0..=1.0`).
+    AnimatingPopIn(f32),
+    /// Normal Mode Pop-In finished (`t >= 0.999`): lock `t = 1.0`, activate `incoming_index`,
+    /// confirm foreground (`DwmFlush`), `SW_HIDE`, unregister thumbnails, and enter `Hidden`.
+    CompletedPopIn { incoming_index: Option<usize> },
     /// Fullscreen Stage-Manager Dual-Swap is animating at progress `t`.
     AnimatingDualSwap(f32),
     /// Dual-Swap finished (`t >= 0.999` or settled): activate `incoming_index`, drop thumbnails,
     /// `SW_HIDE`, restore strip dimensions, and enter `Hidden` at 0% CPU/GPU.
     CompletedDualSwap { incoming_index: Option<usize> },
+    /// Minimized-window dark wake mask is holding (`0..180 ms`) or fading out (`180..270 ms`).
+    AnimatingWakeMask,
     /// Fullscreen Overview grid is opening, closing, or hovering (`progress` in `0.0..=1.0`).
     AnimatingOverview(f32),
     /// All Overview springs settled in `Overview`: render 1 final crisp frame & sleep at 0% CPU/GPU.
@@ -266,6 +310,69 @@ pub fn compute_outgoing_opacity(t: f32) -> u8 {
     }
     let remaining = (1.0 - t.clamp(0.0, 1.0)).powf(1.15);
     (remaining * 255.0).round() as u8
+}
+
+/// Cubic ease-out curve (`0.0 -> 1.0`) for Normal Mode's fast subtle Pop-In transition.
+#[inline]
+pub fn ease_out_cubic(u: f32) -> f32 {
+    if !u.is_finite() {
+        return 1.0;
+    }
+    let c = u.clamp(0.0, 1.0);
+    let inv = 1.0 - c;
+    1.0 - inv * inv * inv
+}
+
+/// Scales a physical-pixel `RECT` uniformly around its center point.
+pub fn scale_physical_rect_around_center(rect: RECT, scale: f32) -> RECT {
+    let w = (rect.right - rect.left).max(1) as f32;
+    let h = (rect.bottom - rect.top).max(1) as f32;
+    let cx = (rect.left as f32) + w * 0.5;
+    let cy = (rect.top as f32) + h * 0.5;
+    let new_w = (w * scale).round().max(1.0) as i32;
+    let new_h = (h * scale).round().max(1.0) as i32;
+    let left = (cx - (new_w as f32) * 0.5).round() as i32;
+    let top = (cy - (new_h as f32) * 0.5).round() as i32;
+    RECT {
+        left,
+        top,
+        right: left + new_w,
+        bottom: top + new_h,
+    }
+}
+
+/// Maps Normal Mode Pop-In eased progress `t` (`0.0..=1.0`) to incoming thumbnail opacity (`60..=255`).
+#[inline]
+pub fn compute_pop_in_opacity(t: f32) -> u8 {
+    if !t.is_finite() {
+        return u8::MAX;
+    }
+    let tc = t.clamp(0.0, 1.0);
+    (POP_IN_START_OPACITY + (255.0 - POP_IN_START_OPACITY) * tc).round() as u8
+}
+
+/// Quickly fades the Floating Dock strip alpha from `start_alpha` down to `0.0` during Pop-In.
+#[inline]
+pub fn compute_pop_in_strip_alpha(start_alpha: f32, t: f32) -> f32 {
+    if !t.is_finite() || !start_alpha.is_finite() {
+        return 0.0;
+    }
+    let fade = 1.0 - (t.clamp(0.0, 1.0) / POP_IN_STRIP_FADE_END_T).clamp(0.0, 1.0);
+    (start_alpha.clamp(0.0, 1.0) * fade).clamp(0.0, 1.0)
+}
+
+/// Computes the dark wake mask opacity (`1.0` during `0..=180 ms` hold, cubic ease-out `1.0 -> 0.0`
+/// across `180..=270 ms`).
+#[inline]
+pub fn compute_wake_mask_opacity(elapsed_secs: f32) -> f32 {
+    if !elapsed_secs.is_finite() || elapsed_secs <= WAKE_MASK_HOLD_SECS {
+        return 1.0;
+    }
+    if elapsed_secs >= WAKE_MASK_TOTAL_SECS {
+        return 0.0;
+    }
+    let u = ((elapsed_secs - WAKE_MASK_HOLD_SECS) / WAKE_MASK_FADE_SECS).clamp(0.0, 1.0);
+    (1.0 - ease_out_cubic(u)).clamp(0.0, 1.0)
 }
 
 /// Target per-card emphasis in Fullscreen Overview (`1.0` for focused card, `0.0` for others).
@@ -675,6 +782,7 @@ pub struct OverlayController {
     slide_spring: Spring,
     scroll_spring: Spring,
     transition_spring: Spring,
+    pop_in_elapsed: f32,
     overview_spring: Spring,
     overview_relayout_spring: Spring,
     overview_transition_spring: Spring,
@@ -707,6 +815,7 @@ impl OverlayController {
             slide_spring: Spring::new(strip_slide_spring_config(), 0.0),
             scroll_spring: Spring::new(smooth_scroll_spring_config(), 0.0),
             transition_spring: Spring::new(dual_swap_spring_config(), 0.0),
+            pop_in_elapsed: 0.0,
             overview_spring: Spring::new(overview_open_spring_config(), 0.0),
             overview_relayout_spring: Spring::new(overview_relayout_spring_config(), 1.0),
             overview_transition_spring: Spring::new(overview_select_spring_config(), 0.0),
@@ -741,6 +850,10 @@ impl OverlayController {
 
     pub const fn transition_progress(&self) -> f32 {
         self.transition_spring.position()
+    }
+
+    pub fn pop_in_progress(&self) -> f32 {
+        ease_out_cubic(self.pop_in_elapsed / POP_IN_DURATION_SECS)
     }
 
     pub const fn overview_progress(&self) -> f32 {
@@ -871,7 +984,9 @@ impl OverlayController {
             OverlayState::Hidden => false,
             OverlayState::Opening
             | OverlayState::Closing
+            | OverlayState::PoppingIn
             | OverlayState::Transitioning
+            | OverlayState::MinimizedWakeMask
             | OverlayState::OpeningOverview
             | OverlayState::ClosingOverview
             | OverlayState::TransitioningOverview => true,
@@ -1043,7 +1158,9 @@ impl OverlayController {
                 self.sync_card_emphasis_targets();
                 ToggleTransition::ReversedMidFlight
             }
-            OverlayState::Transitioning
+            OverlayState::PoppingIn
+            | OverlayState::Transitioning
+            | OverlayState::MinimizedWakeMask
             | OverlayState::OpeningOverview
             | OverlayState::Overview
             | OverlayState::ClosingOverview
@@ -1073,8 +1190,8 @@ impl OverlayController {
         self.state = OverlayState::Opening;
     }
 
-    /// Cancels an in-flight `OverlayState::Transitioning` Dual-Swap cleanly and immediately
-    /// opens a fresh left-strip `Opening` session.
+    /// Cancels an in-flight `OverlayState::Transitioning` Dual-Swap or `OverlayState::PoppingIn`
+    /// cleanly and immediately opens a fresh left-strip `Opening` session.
     fn interrupt_transition_into_alt_tab(
         &mut self,
         base_thumb_sizes: Vec<(f32, f32)>,
@@ -1083,6 +1200,7 @@ impl OverlayController {
         reverse: bool,
     ) {
         self.transition_spring = Spring::new(dual_swap_spring_config(), 0.0);
+        self.pop_in_elapsed = 0.0;
         self.transition_target_index = None;
         self.begin_alt_tab_from_hidden(
             base_thumb_sizes,
@@ -1112,7 +1230,9 @@ impl OverlayController {
                 AltTabStepOutcome::SteppedSelection
             }
             OverlayState::Hidden
+            | OverlayState::PoppingIn
             | OverlayState::Transitioning
+            | OverlayState::MinimizedWakeMask
             | OverlayState::OpeningOverview
             | OverlayState::Overview
             | OverlayState::ClosingOverview
@@ -1126,19 +1246,23 @@ impl OverlayController {
         }
     }
 
-    fn commit(&mut self) -> CommitOutcome {
+    fn commit(&mut self, stage_manager_enabled: bool) -> CommitOutcome {
         let target_index = self.focus_index();
-        self.commit_target_index(target_index)
+        self.commit_target_index(target_index, stage_manager_enabled)
     }
 
-    fn click_card(&mut self, clicked_index: usize) -> CommitOutcome {
+    fn click_card(&mut self, clicked_index: usize, stage_manager_enabled: bool) -> CommitOutcome {
         if clicked_index >= self.card_springs.len() {
             return CommitOutcome::Ignored;
         }
-        self.commit_target_index(Some(clicked_index))
+        self.commit_target_index(Some(clicked_index), stage_manager_enabled)
     }
 
-    fn commit_target_index(&mut self, target_index: Option<usize>) -> CommitOutcome {
+    fn commit_target_index(
+        &mut self,
+        target_index: Option<usize>,
+        stage_manager_enabled: bool,
+    ) -> CommitOutcome {
         if !matches!(self.state, OverlayState::Opening | OverlayState::Open) {
             return CommitOutcome::Ignored;
         }
@@ -1147,23 +1271,40 @@ impl OverlayController {
         self.selected_index = target_index;
         self.hovered_index = None;
 
-        // Check whether we have a distinct, valid outgoing window A != incoming window B.
-        if let (Some(out_id), Some(in_idx)) = (self.outgoing_window_id, target_index) {
-            let in_id = self.card_window_ids.get(in_idx).copied().unwrap_or(0);
-            if out_id != 0 && in_id != 0 && in_id != out_id {
-                self.transition_target_index = Some(in_idx);
-                self.transition_spring = Spring::new(dual_swap_spring_config(), 0.0);
-                self.transition_spring.set_target(1.0);
-                self.state = OverlayState::Transitioning;
-                return CommitOutcome::BeginDualSwap {
-                    incoming_index: in_idx,
-                    was_idle,
-                };
+        if stage_manager_enabled {
+            // Stage Manager Mode: require a distinct, valid outgoing window A != incoming window B
+            // for fullscreen Dual-Swap.
+            if let (Some(out_id), Some(in_idx)) = (self.outgoing_window_id, target_index) {
+                let in_id = self.card_window_ids.get(in_idx).copied().unwrap_or(0);
+                if out_id != 0 && in_id != 0 && in_id != out_id {
+                    self.transition_target_index = Some(in_idx);
+                    self.transition_spring = Spring::new(dual_swap_spring_config(), 0.0);
+                    self.transition_spring.set_target(1.0);
+                    self.state = OverlayState::Transitioning;
+                    return CommitOutcome::BeginDualSwap {
+                        incoming_index: in_idx,
+                        was_idle,
+                    };
+                }
+            }
+        } else {
+            // Normal Mode: animate ONLY `incoming` with a fast subtle Pop-In (~140 ms ease-out)
+            // whenever a different window (or any window when no outgoing exists) is chosen.
+            if let Some(in_idx) = target_index {
+                let in_id = self.card_window_ids.get(in_idx).copied().unwrap_or(0);
+                if in_id != 0 && self.outgoing_window_id != Some(in_id) {
+                    self.transition_target_index = Some(in_idx);
+                    self.pop_in_elapsed = 0.0;
+                    self.state = OverlayState::PoppingIn;
+                    return CommitOutcome::BeginPopIn {
+                        incoming_index: in_idx,
+                        was_idle,
+                    };
+                }
             }
         }
 
-        // Same window (`incoming == outgoing`) or no valid outgoing window: skip Dual-Swap,
-        // activate directly, and close left strip smoothly (`Closing -> Hidden`).
+        // Same window (`incoming == outgoing`) or no valid target: activate directly and close strip.
         self.state = OverlayState::Closing;
         self.slide_spring.set_target(0.0);
         CommitOutcome::DirectActivateAndClose {
@@ -1183,7 +1324,9 @@ impl OverlayController {
             }
             OverlayState::Hidden
             | OverlayState::Closing
+            | OverlayState::PoppingIn
             | OverlayState::Transitioning
+            | OverlayState::MinimizedWakeMask
             | OverlayState::OpeningOverview
             | OverlayState::Overview
             | OverlayState::ClosingOverview
@@ -1347,6 +1490,11 @@ impl OverlayController {
         }
     }
 
+    pub fn begin_minimized_wake_mask(&mut self) {
+        self.reset_to_hidden_clean();
+        self.state = OverlayState::MinimizedWakeMask;
+    }
+
     pub fn reset_to_hidden_immediate(&mut self) {
         self.reset_to_hidden_clean();
     }
@@ -1356,6 +1504,7 @@ impl OverlayController {
         self.slide_spring = Spring::new(strip_slide_spring_config(), 0.0);
         self.scroll_spring = Spring::new(smooth_scroll_spring_config(), 0.0);
         self.transition_spring = Spring::new(dual_swap_spring_config(), 0.0);
+        self.pop_in_elapsed = 0.0;
         self.overview_spring = Spring::new(overview_open_spring_config(), 0.0);
         self.overview_relayout_spring = Spring::new(overview_relayout_spring_config(), 1.0);
         self.overview_transition_spring = Spring::new(overview_select_spring_config(), 0.0);
@@ -1464,6 +1613,22 @@ impl OverlayController {
             };
         }
 
+        if self.state == OverlayState::MinimizedWakeMask {
+            return TickOutcome::AnimatingWakeMask;
+        }
+
+        if self.state == OverlayState::PoppingIn {
+            self.pop_in_elapsed += dt.max(0.0);
+            let u = (self.pop_in_elapsed / POP_IN_DURATION_SECS).clamp(0.0, 1.0);
+            let t = ease_out_cubic(u);
+            if t >= DUAL_SWAP_COMPLETE_PROGRESS || u >= 1.0 {
+                let incoming_index = self.transition_target_index;
+                self.reset_to_hidden_clean();
+                return TickOutcome::CompletedPopIn { incoming_index };
+            }
+            return TickOutcome::AnimatingPopIn(t);
+        }
+
         if self.state == OverlayState::Transitioning {
             self.transition_spring.step(dt);
             let t = self.transition_spring.position();
@@ -1528,7 +1693,9 @@ impl OverlayController {
                 }
             }
             OverlayState::Hidden
+            | OverlayState::PoppingIn
             | OverlayState::Transitioning
+            | OverlayState::MinimizedWakeMask
             | OverlayState::OpeningOverview
             | OverlayState::Overview
             | OverlayState::ClosingOverview
@@ -1585,25 +1752,57 @@ impl AnimPerfTracker {
     }
 }
 
-/// Where `ActiveDualSwap` borrows the live `outgoing` DWM thumbnail handle:
-/// either in-place from `ShellApp::cards[idx]` (zero re-registration blink) or an external handle
-/// registered when `outgoing_hwnd` was absent from the switcher card list.
-enum OutgoingThumbBinding {
-    CardSlot(usize),
-    External(Option<DwmThumbnail>),
+/// Single outgoing desktop window flying simultaneously to the left strip during Stage-Manager Dual-Swap.
+/// Owns its `DwmThumbnail` via RAII so dropping `ActiveDualSwap` cleanly unregisters every handle.
+struct OutgoingSwapWindow {
+    hwnd: HWND,
+    thumb: Option<DwmThumbnail>,
+    start_rect_px: RECT,
+    target_strip_rect_px: RECT,
 }
 
 /// Active Stage-Manager Dual-Swap session running inside the permanent `rcWork` overlay.
-/// Reuses existing strip `HTHUMBNAIL` handles whenever `outgoing` was registered before `incoming`
-/// (`out_idx < in_idx`), setting `fVisible = false` on all other cards until `Hidden`.
+/// Animates all visible outgoing desktop windows simultaneously to the left strip (registered
+/// back-to-front in reverse Z-order) and optionally expands `incoming` on top when staged/minimized.
 struct ActiveDualSwap {
     incoming_hwnd: HWND,
-    outgoing_binding: OutgoingThumbBinding,
+    animate_incoming: bool,
+    outgoing_windows: Vec<OutgoingSwapWindow>,
     incoming_card_index: usize,
-    outgoing_start_px: RECT,
-    outgoing_end_px: RECT,
     incoming_start_px: RECT,
     incoming_end_px: RECT,
+}
+
+/// Active Normal Mode subtle Pop-In session (`stage_manager_enabled == false`) running inside
+/// the permanent `rcWork` overlay: animates ONLY `incoming` (`0.97 -> 1.0` scale, `60 -> 255`
+/// opacity) while rapidly fading out the remaining Floating Dock strip cards.
+struct ActivePopIn {
+    incoming_hwnd: HWND,
+    incoming_card_index: usize,
+    target_rect_px: RECT,
+    strip_layouts: Vec<CardLayoutDip>,
+    strip_slide_x_dip: f32,
+    strip_start_alpha: f32,
+    strip_selected_index: Option<usize>,
+    strip_focus_index: Option<usize>,
+}
+
+/// Active dark wake mask (`OverlayState::MinimizedWakeMask`) covering `target_rect` while a
+/// newly restored minimized window (`IsIconic`) wakes its GPU surface behind the overlay:
+/// - `0..=180 ms`: solid `#18181B` (`alpha = 1.0`).
+/// - `180..=270 ms`: smooth cubic ease-out fade from `1.0` to `0.0`.
+/// Restores `DWMWA_TRANSITIONS_FORCEDISABLED = false` unconditionally on drop.
+struct ActiveWakeMask {
+    hwnd: HWND,
+    target_rect: RECT,
+    is_maximized: bool,
+    start_time: Instant,
+}
+
+impl Drop for ActiveWakeMask {
+    fn drop(&mut self) {
+        set_dwm_transitions_disabled(self.hwnd, false);
+    }
 }
 
 /// Snapshot of an Overview card's starting geometry and searchable metadata inside `rcWork`.
@@ -1632,17 +1831,342 @@ struct ActiveOverviewTransition {
     workspace_rect_dip: D2D_RECT_F,
 }
 
+/// Shared Stage-Manager off-screen window registry accessible from:
+/// - the main UI thread (`ShellApp`),
+/// - `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` auto-unstage callback, and
+/// - `SetConsoleCtrlHandler` (`Ctrl+C` / `CTRL_CLOSE_EVENT`) emergency restore handler.
+static STAGED_WINDOWS: OnceLock<Mutex<HashMap<isize, StagedWindow>>> = OnceLock::new();
+static MAIN_UI_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+
+fn staged_windows_mutex() -> &'static Mutex<HashMap<isize, StagedWindow>> {
+    STAGED_WINDOWS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// RAII handle owning the lifecycle of `STAGED_WINDOWS`; guarantees `unstage_all_windows`
+/// runs on drop as a final safety net so no window is ever left off-screen.
+struct StagedWindowsGuard;
+
+impl StagedWindowsGuard {
+    fn new() -> Self {
+        let _ = staged_windows_mutex();
+        Self
+    }
+
+    fn stage(&self, hwnd: HWND, monitor_rect: RECT) {
+        if let Ok(mut map) = staged_windows_mutex().lock() {
+            stage_window_offscreen(hwnd, monitor_rect, &mut map);
+        }
+    }
+
+    fn unstage(&self, hwnd: HWND) -> bool {
+        if let Ok(mut map) = staged_windows_mutex().lock() {
+            unstage_window(hwnd, &mut map)
+        } else {
+            false
+        }
+    }
+
+    fn unstage_all(&self) -> usize {
+        if let Ok(mut map) = staged_windows_mutex().lock() {
+            unstage_all_windows(&mut map)
+        } else {
+            0
+        }
+    }
+
+    fn get_rect(&self, hwnd: HWND) -> Option<RECT> {
+        staged_windows_mutex()
+            .lock()
+            .ok()
+            .and_then(|map| {
+                map.get(&(hwnd.0 as isize))
+                    .map(|s| s.thumbnail_target_rect)
+            })
+    }
+
+    fn len(&self) -> usize {
+        staged_windows_mutex()
+            .lock()
+            .map(|map| map.len())
+            .unwrap_or(0)
+    }
+}
+
+impl Drop for StagedWindowsGuard {
+    fn drop(&mut self) {
+        let _ = self.unstage_all();
+    }
+}
+
+const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+const EVENT_SYSTEM_MINIMIZESTART: u32 = 0x0016;
+const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
+const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
+const OBJID_WINDOW: i32 = 0;
+const CHILDID_SELF: i32 = 0;
+const MINIMIZE_FALLBACK_SUPPRESS_WINDOW: Duration = Duration::from_millis(120);
+
+thread_local! {
+    static LAST_MINIMIZE_TIME: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+type WinEventProc = unsafe extern "system" fn(
+    h_win_event_hook: *mut c_void,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    id_event_thread: u32,
+    dwms_event_time: u32,
+);
+
+/// RAII guard for `SetWinEventHook` (`EVENT_SYSTEM_FOREGROUND` + `EVENT_SYSTEM_MINIMIZESTART`)
+/// on the main UI message loop thread:
+/// - Automatically unstages any staged window activated externally (Taskbar click, `Win+E`,
+///   `Ctrl+Shift+Esc`, etc.).
+/// - Suppresses Windows' automatic Z-order fallback when the user minimizes the active window
+///   (within 120 ms of `EVENT_SYSTEM_MINIMIZESTART`), redirecting focus to the desktop instead.
+/// - Calls `UnhookWinEvent` for both hooks on drop.
+struct ForegroundWinEventHookGuard {
+    foreground_hook: *mut c_void,
+    minimize_hook: *mut c_void,
+}
+
+impl ForegroundWinEventHookGuard {
+    fn install() -> Self {
+        windows::core::link!("user32.dll" "system" fn SetWinEventHook(
+            eventmin: u32,
+            eventmax: u32,
+            hmodwineventproc: *mut c_void,
+            pfnwineventproc: Option<WinEventProc>,
+            idprocess: u32,
+            idthread: u32,
+            dwflags: u32,
+        ) -> *mut c_void);
+
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        // SAFETY: Registers out-of-context WinEvent hooks on the current UI thread's message loop.
+        let foreground_hook = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                null_mut(),
+                Some(foreground_win_event_proc),
+                0,
+                0,
+                flags,
+            )
+        };
+        let minimize_hook = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_MINIMIZESTART,
+                EVENT_SYSTEM_MINIMIZESTART,
+                null_mut(),
+                Some(foreground_win_event_proc),
+                0,
+                0,
+                flags,
+            )
+        };
+
+        if foreground_hook.is_null() {
+            tracing::warn!("SetWinEventHook(EVENT_SYSTEM_FOREGROUND) returned null; external auto-unstage disabled");
+        } else {
+            tracing::debug!("Installed EVENT_SYSTEM_FOREGROUND auto-unstage WinEvent hook");
+        }
+        if minimize_hook.is_null() {
+            tracing::warn!("SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART) returned null; minimize fallback filter disabled");
+        } else {
+            tracing::debug!("Installed EVENT_SYSTEM_MINIMIZESTART fallback-filter WinEvent hook");
+        }
+
+        Self {
+            foreground_hook,
+            minimize_hook,
+        }
+    }
+}
+
+impl Drop for ForegroundWinEventHookGuard {
+    fn drop(&mut self) {
+        windows::core::link!("user32.dll" "system" fn UnhookWinEvent(
+            hwineventhook: *mut c_void,
+        ) -> BOOL);
+
+        if !self.minimize_hook.is_null() {
+            // SAFETY: Unhooks the handle returned by `SetWinEventHook` on this same thread.
+            let _ = unsafe { UnhookWinEvent(self.minimize_hook) };
+            self.minimize_hook = null_mut();
+            tracing::debug!("Unhooked EVENT_SYSTEM_MINIMIZESTART WinEvent hook");
+        }
+        if !self.foreground_hook.is_null() {
+            // SAFETY: Unhooks the handle returned by `SetWinEventHook` on this same thread.
+            let _ = unsafe { UnhookWinEvent(self.foreground_hook) };
+            self.foreground_hook = null_mut();
+            tracing::debug!("Unhooked EVENT_SYSTEM_FOREGROUND WinEvent hook");
+        }
+        LAST_MINIMIZE_TIME.with(|cell| cell.set(None));
+    }
+}
+
+unsafe extern "system" fn foreground_win_event_proc(
+    _h_win_event_hook: *mut c_void,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _id_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if id_object != OBJID_WINDOW || id_child != CHILDID_SELF || hwnd.is_invalid() {
+            return;
+        }
+
+        if event == EVENT_SYSTEM_MINIMIZESTART {
+            LAST_MINIMIZE_TIME.with(|cell| cell.set(Some(Instant::now())));
+            return;
+        }
+
+        if event != EVENT_SYSTEM_FOREGROUND {
+            return;
+        }
+
+        if let Ok(mut map) = staged_windows_mutex().try_lock() {
+            if !map.contains_key(&(hwnd.0 as isize)) {
+                return;
+            }
+
+            let is_minimize_fallback = LAST_MINIMIZE_TIME.with(|cell| {
+                cell.get()
+                    .is_some_and(|t| t.elapsed() < MINIMIZE_FALLBACK_SUPPRESS_WINDOW)
+            });
+
+            if is_minimize_fallback {
+                drop(map);
+                // SAFETY: Redirects focus to the desktop shell so the off-screen staged window
+                // does not silently receive keyboard input after the user minimized the active app.
+                let desktop = unsafe { GetShellWindow() };
+                if !desktop.is_invalid() {
+                    let _ = unsafe { SetForegroundWindow(desktop) };
+                }
+                tracing::debug!(
+                    ?hwnd,
+                    "Suppressed auto-unstage on minimize Z-order fallback; focused desktop"
+                );
+            } else if unstage_window(hwnd, &mut map) {
+                tracing::info!(
+                    ?hwnd,
+                    "Auto-unstaged window activated externally via EVENT_SYSTEM_FOREGROUND"
+                );
+            }
+        }
+    }));
+}
+
+const CTRL_C_EVENT: u32 = 0;
+const CTRL_BREAK_EVENT: u32 = 1;
+const CTRL_CLOSE_EVENT: u32 = 2;
+const CTRL_LOGOFF_EVENT: u32 = 5;
+const CTRL_SHUTDOWN_EVENT: u32 = 6;
+
+type ConsoleCtrlHandler = unsafe extern "system" fn(ctrl_type: u32) -> BOOL;
+
+/// RAII guard registering `SetConsoleCtrlHandler` so `Ctrl+C` or closing the terminal window
+/// always restores all staged windows and posts `WM_QUIT` to the main UI thread.
+struct ConsoleCtrlHandlerGuard {
+    registered: bool,
+}
+
+impl ConsoleCtrlHandlerGuard {
+    fn install() -> Self {
+        windows::core::link!("kernel32.dll" "system" fn GetCurrentThreadId() -> u32);
+        windows::core::link!("kernel32.dll" "system" fn SetConsoleCtrlHandler(
+            handlerroutine: Option<ConsoleCtrlHandler>,
+            add: BOOL,
+        ) -> BOOL);
+
+        let tid = unsafe { GetCurrentThreadId() };
+        MAIN_UI_THREAD_ID.store(tid, Ordering::SeqCst);
+
+        // SAFETY: Registers a process-wide console control handler.
+        let ok = unsafe { SetConsoleCtrlHandler(Some(console_ctrl_handler_proc), BOOL(1)) }.as_bool();
+        if !ok {
+            tracing::warn!("SetConsoleCtrlHandler registration returned false");
+        } else {
+            tracing::debug!(tid, "Registered console Ctrl+C / close cleanup handler");
+        }
+        Self { registered: ok }
+    }
+}
+
+impl Drop for ConsoleCtrlHandlerGuard {
+    fn drop(&mut self) {
+        MAIN_UI_THREAD_ID.store(0, Ordering::SeqCst);
+        if self.registered {
+            windows::core::link!("kernel32.dll" "system" fn SetConsoleCtrlHandler(
+                handlerroutine: Option<ConsoleCtrlHandler>,
+                add: BOOL,
+            ) -> BOOL);
+            // SAFETY: Balances the successful registration in `install()`.
+            let _ = unsafe { SetConsoleCtrlHandler(Some(console_ctrl_handler_proc), BOOL(0)) };
+            self.registered = false;
+        }
+    }
+}
+
+unsafe extern "system" fn console_ctrl_handler_proc(ctrl_type: u32) -> BOOL {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        match ctrl_type {
+            CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT
+            | CTRL_SHUTDOWN_EVENT => {
+                // Immediately restore all staged windows in case the OS terminates the process
+                // right after `CTRL_CLOSE_EVENT`.
+                if let Ok(mut map) = staged_windows_mutex().lock() {
+                    let _ = unstage_all_windows(&mut map);
+                }
+
+                // Wake the main UI message loop with `WM_QUIT` for graceful RAII teardown.
+                let tid = MAIN_UI_THREAD_ID.load(Ordering::SeqCst);
+                if tid != 0 {
+                    windows::core::link!("user32.dll" "system" fn PostThreadMessageW(
+                        idthread: u32,
+                        msg: u32,
+                        wparam: usize,
+                        lparam: isize,
+                    ) -> BOOL);
+                    // SAFETY: Posts `WM_QUIT` to the live UI thread's Win32 message queue.
+                    let _ = unsafe { PostThreadMessageW(tid, WM_QUIT, 0, 0) };
+                }
+
+                // Handle `Ctrl+C` / `Ctrl+Break` gracefully via `WM_QUIT` so `ShellApp` drops cleanly.
+                BOOL(i32::from(matches!(ctrl_type, CTRL_C_EVENT | CTRL_BREAK_EVENT)))
+            }
+            _ => BOOL(0),
+        }
+    }));
+
+    outcome.unwrap_or(BOOL(0))
+}
+
 /// Top-level shell runtime owning floating preview thumbnails, Stage-Manager Dual-Swap,
 /// GNOME-Style Overview, `WH_KEYBOARD_LL` hook, global hotkeys, GPU pipeline,
 /// and permanent `rcWork` HWND.
 ///
 /// Field declaration order guarantees safe RAII teardown:
+/// console ctrl handler & foreground WinEvent hook unhook -> staged windows restore ->
 /// temporary overview nav/search hotkeys & DWM thumbnails unregister -> keyboard hook unhooks ->
 /// persistent hotkeys unregister -> GPU/DirectComposition detaches -> HWND destroys -> COM uninitializes.
 pub struct ShellApp {
+    _console_ctrl_guard: ConsoleCtrlHandlerGuard,
+    _foreground_hook: ForegroundWinEventHookGuard,
+    staged_windows: StagedWindowsGuard,
     controller: OverlayController,
+    stage_manager_enabled: bool,
     cards: Vec<SwitcherCard>,
     dual_swap: Option<ActiveDualSwap>,
+    pop_in: Option<ActivePopIn>,
+    wake_mask: Option<ActiveWakeMask>,
     captured_outgoing: Option<(HWND, RECT)>,
     layouts_buf: Vec<CardLayoutDip>,
     overview_starts: Vec<OverviewCardStart>,
@@ -1686,6 +2210,9 @@ impl ShellApp {
 
         let hotkeys = HotkeyGuard::register_all()?;
         let keyboard_hook = KeyboardHookGuard::install(window.hwnd())?;
+        let staged_windows = StagedWindowsGuard::new();
+        let foreground_hook = ForegroundWinEventHookGuard::install();
+        let console_ctrl_guard = ConsoleCtrlHandlerGuard::install();
 
         let mut controller = OverlayController::new();
         controller.set_viewport_size_dip(
@@ -1694,9 +2221,15 @@ impl ShellApp {
         );
 
         Ok(Self {
+            _console_ctrl_guard: console_ctrl_guard,
+            _foreground_hook: foreground_hook,
+            staged_windows,
             controller,
+            stage_manager_enabled: false,
             cards: Vec::new(),
             dual_swap: None,
+            pop_in: None,
+            wake_mask: None,
             captured_outgoing: None,
             layouts_buf: Vec::new(),
             overview_starts: Vec::new(),
@@ -1725,7 +2258,7 @@ impl ShellApp {
 
     pub fn run(&mut self) -> Result<(), String> {
         tracing::info!(
-            "lyco-shell ready (Floating Dock + Dual-Swap + Fullscreen Overview). Alt+Tab to switch, Ctrl+Shift+Alt+O for Overview, Ctrl+Shift+Alt+Space to test dock, Ctrl+Shift+Alt+Q to quit."
+            "lyco-shell ready (Floating Dock + Dual-Swap + Fullscreen Overview). Alt+Tab to switch, Ctrl+Shift+Alt+S to toggle Stage Manager mode, Ctrl+Shift+Alt+O for Overview, Ctrl+Shift+Alt+Space to test dock, Ctrl+Shift+Alt+Q to quit."
         );
 
         let mut running = true;
@@ -1805,6 +2338,8 @@ impl ShellApp {
                     self.finish_vsync_segment("settled_hidden", &mut last_frame_time);
                     self.window.hide();
                     self.dual_swap = None;
+                    self.pop_in = None;
+                    self.wake_mask = None;
                     self.clear_cards_and_thumbnails();
                     self.layouts_buf.clear();
                     self.last_pointer_dip = None;
@@ -1814,13 +2349,43 @@ impl ShellApp {
                         "Floating dock settled in Hidden state; SW_HIDE, thumbnails unregistered, 0% CPU/GPU"
                     );
                 }
+                TickOutcome::AnimatingPopIn(t) => {
+                    let _ = self.render_active_pop_in_step(t, true)?;
+                    self.record_vsync_frame();
+                }
+                TickOutcome::CompletedPopIn { .. } => {
+                    self.finish_vsync_segment("completed_pop_in", &mut last_frame_time);
+                    self.finish_pop_in_and_hide(&mut last_frame_time)?;
+                }
                 TickOutcome::AnimatingDualSwap(t) => {
                     let _ = self.render_active_dual_swap_step(t, true)?;
                     self.record_vsync_frame();
                 }
                 TickOutcome::CompletedDualSwap { .. } => {
                     self.finish_vsync_segment("completed_dual_swap", &mut last_frame_time);
-                    self.finish_dual_swap_and_hide()?;
+                    self.finish_dual_swap_and_hide(&mut last_frame_time)?;
+                }
+                TickOutcome::AnimatingWakeMask => {
+                    if let Some((target_rect, is_maximized, elapsed)) = self
+                        .wake_mask
+                        .as_ref()
+                        .map(|m| (m.target_rect, m.is_maximized, m.start_time.elapsed().as_secs_f32()))
+                    {
+                        if elapsed >= WAKE_MASK_TOTAL_SECS {
+                            self.finish_wake_mask_and_hide(&mut last_frame_time)?;
+                        } else {
+                            let opacity = compute_wake_mask_opacity(elapsed);
+                            let _ = self.renderer.render_wake_mask_frame(
+                                target_rect,
+                                is_maximized,
+                                opacity,
+                                true,
+                            )?;
+                            self.record_vsync_frame();
+                        }
+                    } else {
+                        self.finish_wake_mask_and_hide(&mut last_frame_time)?;
+                    }
                 }
                 TickOutcome::AnimatingOverview(progress) => {
                     let _ = self.render_overview_step(progress, true)?;
@@ -1866,8 +2431,11 @@ impl ShellApp {
             }
         }
 
+        let _ = self.staged_windows.unstage_all();
         self.clear_overview_runtime_state();
         self.dual_swap = None;
+        self.pop_in = None;
+        self.wake_mask = None;
         self.clear_cards_and_thumbnails();
         Ok(())
     }
@@ -1920,6 +2488,24 @@ impl ShellApp {
             PumpEvent::Hotkey(HotkeyAction::ToggleOverview) => {
                 self.on_overview_toggle_hotkey(last_frame_time)?;
             }
+            PumpEvent::Hotkey(HotkeyAction::ToggleStageManager) => {
+                self.stage_manager_enabled = !self.stage_manager_enabled;
+                if !self.stage_manager_enabled {
+                    let restored = self.staged_windows.unstage_all();
+                    tracing::info!(
+                        stage_manager_enabled = false,
+                        mode = "Normal",
+                        restored_staged_windows = restored,
+                        "Toggled Alt+Tab Stage Manager mode OFF and restored all staged windows"
+                    );
+                } else {
+                    tracing::info!(
+                        stage_manager_enabled = true,
+                        mode = "Stage Manager",
+                        "Toggled Alt+Tab Stage Manager mode ON"
+                    );
+                }
+            }
             PumpEvent::Hotkey(HotkeyAction::OverviewNavLeft) => {
                 self.on_overview_nav(GridDirection::Left, last_frame_time);
             }
@@ -1955,6 +2541,9 @@ impl ShellApp {
             }
             PumpEvent::Switcher(SwitcherEvent::OverviewSuperClose) => {
                 self.begin_close_overview(last_frame_time);
+            }
+            PumpEvent::Switcher(SwitcherEvent::OverviewToggle) => {
+                self.on_overview_toggle_hotkey(last_frame_time)?;
             }
             PumpEvent::Mouse(mouse_event) => {
                 self.on_mouse_event(mouse_event, last_frame_time)?;
@@ -2014,7 +2603,9 @@ impl ShellApp {
                 {
                     keyboard_hook::notify_overlay_closing();
                     self.last_pointer_dip = None;
-                    let decision = self.controller.click_card(clicked_idx);
+                    let decision = self
+                        .controller
+                        .click_card(clicked_idx, self.stage_manager_enabled);
                     self.execute_commit_outcome(decision, last_frame_time)?;
                     return Ok(());
                 }
@@ -2113,6 +2704,8 @@ impl ShellApp {
                 self.window.hide();
                 self.clear_overview_runtime_state();
                 self.dual_swap = None;
+                self.pop_in = None;
+                self.wake_mask = None;
                 self.clear_cards_and_thumbnails();
             }
         }
@@ -2140,14 +2733,30 @@ impl ShellApp {
             return Ok(());
         }
 
-        // Interruption mid-Dual-Swap: cleanly drop Dual-Swap state, re-enumerate strip thumbnails
-        // inside the permanent `rcWork` overlay (zero ResizeBuffers), and enter `Opening`.
-        if self.controller.state() == OverlayState::Transitioning {
-            tracing::info!("Alt+Tab pressed mid-Dual-Swap; interrupting cleanly back to left strip");
+        // Interruption mid-Dual-Swap, mid-Pop-In, or mid-MinimizedWakeMask: cleanly drop active
+        // transition/mask state (restoring DWM transitions on Drop), re-enumerate strip thumbnails
+        // inside the permanent `rcWork` overlay (zero ResizeBuffers), and immediately return to Floating Dock.
+        if matches!(
+            self.controller.state(),
+            OverlayState::Transitioning
+                | OverlayState::PoppingIn
+                | OverlayState::MinimizedWakeMask
+        ) {
+            let phase = match self.controller.state() {
+                OverlayState::PoppingIn => "interrupted_pop_in",
+                OverlayState::MinimizedWakeMask => "interrupted_wake_mask",
+                _ => "interrupted_dual_swap",
+            };
+            tracing::info!(
+                phase,
+                "Alt+Tab pressed mid-transition; interrupting cleanly back to left strip"
+            );
             if self.perf_tracker.as_ref().is_some_and(|t| t.frame_count > 0) {
-                self.finish_vsync_segment("interrupted_dual_swap", last_frame_time);
+                self.finish_vsync_segment(phase, last_frame_time);
             }
             self.dual_swap = None;
+            self.pop_in = None;
+            self.wake_mask = None;
             let (base_sizes, card_ids, out_id) = self.capture_and_populate_strip();
             self.controller
                 .interrupt_transition_into_alt_tab(base_sizes, card_ids, out_id, reverse);
@@ -2225,7 +2834,7 @@ impl ShellApp {
         keyboard_hook::notify_overlay_closing();
         self.last_pointer_dip = None;
 
-        let decision = self.controller.commit();
+        let decision = self.controller.commit(self.stage_manager_enabled);
         self.execute_commit_outcome(decision, last_frame_time)
     }
 
@@ -2250,10 +2859,11 @@ impl ShellApp {
                 };
                 tracing::debug!(
                     reason = skip_reason,
+                    stage_manager_enabled = self.stage_manager_enabled,
                     ?outgoing_hwnd,
                     ?incoming_hwnd,
                     target_index = ?target_index,
-                    "Skipped Dual-Swap Transitioning; activating directly and closing strip"
+                    "Activating directly and closing strip"
                 );
 
                 if !was_idle && self.perf_tracker.as_ref().is_some_and(|t| t.frame_count > 0) {
@@ -2262,6 +2872,16 @@ impl ShellApp {
                 self.activate_card_at(target_index);
                 // Reset `last_frame_time` right AFTER synchronous foreground/restore activation.
                 self.begin_vsync_segment("strip_close", last_frame_time);
+            }
+            CommitOutcome::BeginPopIn {
+                incoming_index,
+                was_idle,
+            } => {
+                if !was_idle && self.perf_tracker.as_ref().is_some_and(|t| t.frame_count > 0) {
+                    self.finish_vsync_segment("handed_off_to_pop_in", last_frame_time);
+                }
+                self.start_pop_in_session(incoming_index)?;
+                self.begin_vsync_segment("pop_in", last_frame_time);
             }
             CommitOutcome::BeginDualSwap {
                 incoming_index,
@@ -2280,6 +2900,143 @@ impl ShellApp {
         Ok(())
     }
 
+    /// Starts Normal Mode's subtle Pop-In transition (`stage_manager_enabled == false`):
+    /// animates ONLY `incoming_hwnd` (`0.97 -> 1.0` centered on target rect, opacity `60 -> 255`)
+    /// while rapidly fading out the remaining Floating Dock strip cards.
+    fn start_pop_in_session(&mut self, incoming_index: usize) -> Result<(), String> {
+        self.controller.build_current_layouts(&mut self.layouts_buf);
+        let strip_layouts = self.layouts_buf.clone();
+        let strip_slide_x_dip = compute_slide_offset_x_dip(self.controller.slide_progress());
+        let strip_start_alpha = self.controller.slide_progress().clamp(0.0, 1.0);
+        let strip_selected_index = self.controller.selected_index();
+        let strip_focus_index = self.controller.focus_index();
+
+        let (incoming_hwnd, incoming_was_minimized) = self
+            .cards
+            .get(incoming_index)
+            .map(|c| (c.entry.hwnd, c.entry.is_minimized))
+            .ok_or_else(|| "invalid incoming_index for Normal Mode Pop-In".to_owned())?;
+
+        self.layouts_buf.clear();
+
+        let dest_hwnd = self.window.hwnd();
+        let pl = self.window.placement();
+        let work = pl.monitor_work_rect;
+
+        // Re-assert `HWND_TOPMOST` without resizing (`SWP_NOMOVE | SWP_NOSIZE`).
+        self.window.show_no_activate();
+
+        // Ensure `incoming` composites on the topmost DWM thumbnail layer above fading strip cards.
+        if incoming_index + 1 < self.cards.len() {
+            self.cards[incoming_index].thumbnail = None;
+            self.cards[incoming_index].thumbnail =
+                DwmThumbnail::register(dest_hwnd, incoming_hwnd);
+        }
+
+        let incoming_target_screen = self.resolve_target_rect(incoming_hwnd, work);
+        let target_rect_px =
+            screen_rect_to_overlay_client(incoming_target_screen, work.left, work.top);
+
+        tracing::info!(
+            ?incoming_hwnd,
+            incoming_was_minimized,
+            ?target_rect_px,
+            "Started Normal Mode subtle Pop-In transition"
+        );
+
+        self.dual_swap = None;
+        self.pop_in = Some(ActivePopIn {
+            incoming_hwnd,
+            incoming_card_index: incoming_index,
+            target_rect_px,
+            strip_layouts,
+            strip_slide_x_dip,
+            strip_start_alpha,
+            strip_selected_index,
+            strip_focus_index,
+        });
+
+        let _ = self.render_active_pop_in_step(0.0, false)?;
+        Ok(())
+    }
+
+    fn render_active_pop_in_step(
+        &self,
+        t: f32,
+        wait_for_vblank: bool,
+    ) -> Result<PresentOutcome, String> {
+        let Some(pop) = &self.pop_in else {
+            return Ok(PresentOutcome::Presented);
+        };
+
+        let tc = t.clamp(0.0, 1.0);
+        let incoming_rect_px = if tc >= DUAL_SWAP_COMPLETE_PROGRESS {
+            pop.target_rect_px
+        } else {
+            let scale = POP_IN_START_SCALE + (1.0 - POP_IN_START_SCALE) * tc;
+            scale_physical_rect_around_center(pop.target_rect_px, scale)
+        };
+        let incoming_opacity = compute_pop_in_opacity(tc);
+        let strip_alpha = compute_pop_in_strip_alpha(pop.strip_start_alpha, tc);
+
+        self.renderer.render_pop_in_frame(
+            strip_alpha,
+            pop.strip_slide_x_dip,
+            &self.cards,
+            &pop.strip_layouts,
+            pop.strip_selected_index,
+            pop.strip_focus_index,
+            pop.incoming_card_index,
+            incoming_rect_px,
+            incoming_opacity,
+            wait_for_vblank,
+        )
+    }
+
+    fn finish_pop_in_and_hide(
+        &mut self,
+        last_frame_time: &mut Option<Instant>,
+    ) -> Result<(), String> {
+        let incoming = self.pop_in.as_ref().map(|p| (p.incoming_hwnd, p.target_rect_px));
+        let incoming_hwnd = incoming.map(|(h, _)| h);
+        let was_minimized = incoming_hwnd.is_some_and(|h| unsafe { IsIconic(h) }.as_bool());
+
+        // 1. Render 1 precise final frame at `t = 1.0` (`incoming` at 100% target rect, opacity 255,
+        //    strip completely faded out).
+        let _ = self.render_active_pop_in_step(1.0, false)?;
+
+        // Minimized window path: cover `target_rect` with a soft dark wake mask while the restored
+        // app wakes its GPU surface behind the overlay, then fade out cleanly (`~270 ms` total).
+        if was_minimized {
+            if let Some((target_hwnd, target_rect_px)) = incoming {
+                self.enter_minimized_wake_mask(target_hwnd, target_rect_px, last_frame_time)?;
+                return Ok(());
+            }
+        }
+
+        // Non-minimized instant 0 ms handoff (unchanged).
+        if let Some(target_hwnd) = incoming_hwnd {
+            let _ = self.staged_windows.unstage(target_hwnd);
+            let _ = activate_window(target_hwnd, self.window.hwnd());
+            self.z_order_dirty_from_commit = true;
+        }
+
+        self.renderer.wait_dwm_vblanks(2);
+        self.window.hide();
+        self.pop_in = None;
+        self.clear_cards_and_thumbnails();
+        self.captured_outgoing = None;
+        self.last_pointer_dip = None;
+
+        let _ = self.renderer.render_frame(0.0, &[], &[], None, None, false)?;
+
+        tracing::debug!(
+            ?incoming_hwnd,
+            "Normal Mode Pop-In completed (t=1.0 -> activate -> 2 DwmFlush -> SW_HIDE -> unregister); 0% CPU/GPU"
+        );
+        Ok(())
+    }
+
     /// Transitions from strip mode into Stage-Manager Dual-Swap inside the permanent `rcWork`
     /// overlay (ZERO `SetWindowPos` resize, ZERO `ResizeBuffers`, and ZERO thumbnail blink):
     /// 1. Reuses live `outgoing` and `incoming` `HTHUMBNAIL`s in-place whenever `outgoing` was
@@ -2289,15 +3046,25 @@ impl ShellApp {
     /// 3. Converts all target `RECT`s into `rcWork` overlay client coordinates by subtracting
     ///    `(rcWork.left, rcWork.top)`.
     fn start_dual_swap_session(&mut self, incoming_index: usize) -> Result<(), String> {
+        self.pop_in = None;
+
         self.controller.build_current_layouts(&mut self.layouts_buf);
         let slide_x = compute_slide_offset_x_dip(self.controller.slide_progress());
         let scale = self.renderer.dpi_scale();
 
-        let incoming_hwnd = self
+        let (incoming_hwnd, incoming_was_minimized) = self
             .cards
             .get(incoming_index)
-            .map(|c| c.entry.hwnd)
+            .map(|c| (c.entry.hwnd, c.entry.is_minimized))
             .ok_or_else(|| "invalid incoming_index for Dual-Swap".to_owned())?;
+        // Animate `incoming_hwnd` ONLY when it is currently staged off-screen or minimized.
+        // If it is already visible on the desktop, leave the real window untouched and animate
+        // only outgoing windows flying to the left strip.
+        let incoming_is_staged = self.staged_windows.get_rect(incoming_hwnd).is_some();
+        let was_minimized = unsafe { IsIconic(incoming_hwnd) }.as_bool();
+        let incoming_is_minimized = incoming_was_minimized || was_minimized;
+        let animate_incoming = incoming_is_staged || incoming_is_minimized;
+
         let incoming_layout = self
             .layouts_buf
             .get(incoming_index)
@@ -2305,139 +3072,137 @@ impl ShellApp {
             .ok_or_else(|| "missing layout for incoming Dual-Swap card".to_owned())?;
         let b_strip_slot_px =
             preview_slot_to_physical_rect(incoming_layout.thumb_rect(), slide_x, scale);
+        let fallback_strip_slot_px = self
+            .layouts_buf
+            .first()
+            .map(|l| preview_slot_to_physical_rect(l.thumb_rect(), slide_x, scale))
+            .unwrap_or(b_strip_slot_px);
 
-        let (outgoing_hwnd, outgoing_screen_rect) = self
-            .captured_outgoing
-            .ok_or_else(|| "missing captured outgoing window for Dual-Swap".to_owned())?;
-
-        self.layouts_buf.clear();
-
-        let card_ids: Vec<usize> = self
+        // Snapshot strip slot physical rects per HWND before clearing `layouts_buf`.
+        let card_strip_slots: Vec<(HWND, RECT)> = self
             .cards
             .iter()
-            .map(|c| c.entry.hwnd.0 as usize)
+            .zip(self.layouts_buf.iter())
+            .map(|(card, layout)| {
+                (
+                    card.entry.hwnd,
+                    preview_slot_to_physical_rect(layout.thumb_rect(), slide_x, scale),
+                )
+            })
             .collect();
-        let handoff_plan = plan_dual_swap_thumbnail_handoff(
-            &card_ids,
-            outgoing_hwnd.0 as usize,
-            incoming_index,
-        );
+        self.layouts_buf.clear();
 
         let dest_hwnd = self.window.hwnd();
         let pl = self.window.placement();
+        let work = pl.monitor_work_rect;
         let viewport_h_px = pl.height_px as i32;
 
         // Re-assert `HWND_TOPMOST` without resizing (`SWP_NOMOVE | SWP_NOSIZE`).
         self.window.show_no_activate();
 
-        let outgoing_binding = match handoff_plan {
-            DualSwapThumbPlan::ReuseBothInPlace {
-                outgoing_card_index,
-                incoming_card_index,
-            } => {
-                for (idx, card) in self.cards.iter().enumerate() {
-                    if idx != outgoing_card_index && idx != incoming_card_index {
-                        if let Some(thumb) = &card.thumbnail {
-                            thumb.update_dest_rect(RECT::default(), viewport_h_px, 0);
-                        }
-                    }
-                }
-                OutgoingThumbBinding::CardSlot(outgoing_card_index)
+        // Hide all existing strip thumbnails; Dual-Swap registers outgoing thumbnails in reverse
+        // Z-order and (when `animate_incoming == true`) re-registers `incoming` on top.
+        for card in &self.cards {
+            if let Some(thumb) = &card.thumbnail {
+                thumb.update_dest_rect(RECT::default(), viewport_h_px, 0);
             }
-            DualSwapThumbPlan::KeepOutgoingReregisterIncoming {
-                outgoing_card_index,
-                incoming_card_index,
-            } => {
-                for (idx, card) in self.cards.iter().enumerate() {
-                    if idx != outgoing_card_index && idx != incoming_card_index {
-                        if let Some(thumb) = &card.thumbnail {
-                            thumb.update_dest_rect(RECT::default(), viewport_h_px, 0);
-                        }
-                    }
-                }
-                // `outgoing` was registered after `incoming`: re-register only `incoming` so DWM
-                // composites B strictly above A.
-                self.cards[incoming_card_index].thumbnail = None;
-                self.cards[incoming_card_index].thumbnail =
-                    DwmThumbnail::register(dest_hwnd, incoming_hwnd);
-                OutgoingThumbBinding::CardSlot(outgoing_card_index)
-            }
-            DualSwapThumbPlan::RegisterExternalOutgoing {
-                incoming_card_index,
-            } => {
-                for (idx, card) in self.cards.iter().enumerate() {
-                    if idx != incoming_card_index {
-                        if let Some(thumb) = &card.thumbnail {
-                            thumb.update_dest_rect(RECT::default(), viewport_h_px, 0);
-                        }
-                    }
-                }
-                let extra_out = DwmThumbnail::register(dest_hwnd, outgoing_hwnd);
-                if extra_out.is_some() {
-                    // Re-register `incoming` after `extra_out` so DWM composites B above A.
-                    self.cards[incoming_card_index].thumbnail = None;
-                    self.cards[incoming_card_index].thumbnail =
-                        DwmThumbnail::register(dest_hwnd, incoming_hwnd);
-                }
-                OutgoingThumbBinding::External(extra_out)
-            }
-        };
-
-        let outgoing_source_size = match &outgoing_binding {
-            OutgoingThumbBinding::CardSlot(idx) => self
-                .cards
-                .get(*idx)
-                .and_then(|c| c.thumbnail.as_ref())
-                .and_then(DwmThumbnail::source_size),
-            OutgoingThumbBinding::External(opt) => {
-                opt.as_ref().and_then(DwmThumbnail::source_size)
-            }
-        };
-        let incoming_source_size = self
-            .cards
-            .get(incoming_index)
-            .and_then(|c| c.thumbnail.as_ref())
-            .and_then(DwmThumbnail::source_size);
-
-        if outgoing_source_size.is_none() {
-            tracing::debug!(
-                ?outgoing_hwnd,
-                ?incoming_hwnd,
-                "Outgoing DWM thumbnail unavailable; continuing Dual-Swap with incoming window B only"
-            );
         }
 
-        let work = pl.monitor_work_rect;
-        let outgoing_start_px =
-            screen_rect_to_overlay_client(outgoing_screen_rect, work.left, work.top);
-        let outgoing_end_px = fit_aspect_ratio_rect(b_strip_slot_px, outgoing_source_size);
+        // Collect ALL visible, non-minimized, non-staged desktop windows besides `incoming_hwnd`
+        // in front-to-back Z-order from `EnumWindows`.
+        let mut outgoing_hwnds: Vec<HWND> = enumerate_switcher_windows(dest_hwnd)
+            .into_iter()
+            .filter(|entry| {
+                entry.hwnd != incoming_hwnd
+                    && !entry.is_minimized
+                    && !unsafe { IsIconic(entry.hwnd) }.as_bool()
+                    && self.staged_windows.get_rect(entry.hwnd).is_none()
+            })
+            .map(|entry| entry.hwnd)
+            .collect();
+
+        if outgoing_hwnds.is_empty() {
+            if let Some((fg_hwnd, _)) = self.captured_outgoing {
+                if fg_hwnd != incoming_hwnd
+                    && !unsafe { IsIconic(fg_hwnd) }.as_bool()
+                    && self.staged_windows.get_rect(fg_hwnd).is_none()
+                {
+                    outgoing_hwnds.push(fg_hwnd);
+                }
+            }
+        }
+
+        // Register outgoing DWM thumbnails in REVERSE Z-order (backmost -> frontmost) so the
+        // frontmost window stays visually above windows behind it during the simultaneous fly-out.
+        let mut outgoing_windows = Vec::with_capacity(outgoing_hwnds.len());
+        for hwnd in outgoing_hwnds.into_iter().rev() {
+            let start_screen_rect = get_window_target_rect(hwnd, work);
+            let start_rect_px =
+                screen_rect_to_overlay_client(start_screen_rect, work.left, work.top);
+            let thumb = DwmThumbnail::register(dest_hwnd, hwnd);
+            let source_size = thumb.as_ref().and_then(DwmThumbnail::source_size);
+            let slot_px = card_strip_slots
+                .iter()
+                .find(|(h, _)| *h == hwnd)
+                .map(|(_, rc)| *rc)
+                .unwrap_or(fallback_strip_slot_px);
+            let target_strip_rect_px = fit_aspect_ratio_rect(slot_px, source_size);
+
+            outgoing_windows.push(OutgoingSwapWindow {
+                hwnd,
+                thumb,
+                start_rect_px,
+                target_strip_rect_px,
+            });
+        }
+
+        // When animating `incoming`, re-register its thumbnail LAST so DWM composites it strictly
+        // above all flying outgoing windows.
+        let incoming_source_size = if animate_incoming {
+            self.cards[incoming_index].thumbnail = None;
+            self.cards[incoming_index].thumbnail =
+                DwmThumbnail::register(dest_hwnd, incoming_hwnd);
+            self.cards
+                .get(incoming_index)
+                .and_then(|c| c.thumbnail.as_ref())
+                .and_then(DwmThumbnail::source_size)
+        } else {
+            None
+        };
+
         let incoming_start_px = fit_aspect_ratio_rect(b_strip_slot_px, incoming_source_size);
-        let incoming_target_screen = get_window_target_rect(incoming_hwnd, work);
+        let incoming_target_screen = self.resolve_target_rect(incoming_hwnd, work);
         let incoming_end_px =
             screen_rect_to_overlay_client(incoming_target_screen, work.left, work.top);
 
+        let outgoing_count = outgoing_windows.len();
         tracing::info!(
-            ?outgoing_hwnd,
+            outgoing_count,
             ?incoming_hwnd,
-            ?handoff_plan,
-            ?outgoing_start_px,
+            animate_incoming,
             ?incoming_end_px,
-            "Started zero-blink Stage-Manager Dual-Swap inside permanent rcWork overlay"
+            "Started multi-window Stage-Manager Dual-Swap inside permanent rcWork overlay"
         );
 
         self.dual_swap = Some(ActiveDualSwap {
             incoming_hwnd,
-            outgoing_binding,
+            animate_incoming,
+            outgoing_windows,
             incoming_card_index: incoming_index,
-            outgoing_start_px,
-            outgoing_end_px,
             incoming_start_px,
             incoming_end_px,
         });
 
-        // Present `t = 0.0` immediately without blocking so scrim + hidden non-participating
-        // cards commit in a single atomic batch.
+        // Present `t = 0.0` immediately so all outgoing (and optional incoming) DWM thumbnails
+        // are rendered BEFORE parking the real outgoing windows off-screen.
         let _ = self.render_active_dual_swap_step(0.0, false)?;
+
+        // Stage every outgoing window off-screen now that their DWM thumbnails are live on screen.
+        if let Some(swap) = &self.dual_swap {
+            for out in &swap.outgoing_windows {
+                self.staged_windows.stage(out.hwnd, work);
+            }
+        }
         Ok(())
     }
 
@@ -2450,27 +3215,33 @@ impl ShellApp {
             return Ok(PresentOutcome::Presented);
         };
 
-        let outgoing_thumb = match &swap.outgoing_binding {
-            OutgoingThumbBinding::CardSlot(idx) => {
-                self.cards.get(*idx).and_then(|c| c.thumbnail.as_ref())
-            }
-            OutgoingThumbBinding::External(opt) => opt.as_ref(),
-        };
-        let incoming_thumb = self
-            .cards
-            .get(swap.incoming_card_index)
-            .and_then(|c| c.thumbnail.as_ref());
-
-        let outgoing_rect_px = lerp_rect(swap.outgoing_start_px, swap.outgoing_end_px, t);
-        let incoming_rect_px = lerp_rect(swap.incoming_start_px, swap.incoming_end_px, t);
         let outgoing_opacity = compute_outgoing_opacity(t);
+        let mut outgoing_items = Vec::with_capacity(swap.outgoing_windows.len());
+        for out in &swap.outgoing_windows {
+            if let Some(thumb) = out.thumb.as_ref() {
+                outgoing_items.push(DualSwapOutgoingRenderItem {
+                    thumb,
+                    rect_px: lerp_rect(out.start_rect_px, out.target_strip_rect_px, t),
+                    opacity: outgoing_opacity,
+                });
+            }
+        }
+
+        let incoming_thumb = if swap.animate_incoming {
+            self.cards
+                .get(swap.incoming_card_index)
+                .and_then(|c| c.thumbnail.as_ref())
+        } else {
+            None
+        };
+
+        let incoming_rect_px = lerp_rect(swap.incoming_start_px, swap.incoming_end_px, t);
         let incoming_opacity = u8::MAX;
 
         self.renderer.render_dual_swap_frame(
             t,
-            outgoing_thumb,
-            outgoing_rect_px,
-            outgoing_opacity,
+            &outgoing_items,
+            swap.animate_incoming,
             incoming_thumb,
             incoming_rect_px,
             incoming_opacity,
@@ -2478,40 +3249,39 @@ impl ShellApp {
         )
     }
 
-    fn finish_dual_swap_and_hide(&mut self) -> Result<(), String> {
-        let incoming_hwnd = self.dual_swap.as_ref().map(|s| s.incoming_hwnd);
+    fn finish_dual_swap_and_hide(
+        &mut self,
+        last_frame_time: &mut Option<Instant>,
+    ) -> Result<(), String> {
+        let incoming = self
+            .dual_swap
+            .as_ref()
+            .map(|s| (s.incoming_hwnd, s.incoming_end_px));
+        let incoming_hwnd = incoming.map(|(h, _)| h);
+        let was_minimized = incoming_hwnd.is_some_and(|h| unsafe { IsIconic(h) }.as_bool());
 
-        // 1. Lock `incoming` at 100% target rect (opacity 255) and hide `outgoing`
-        //    (`opacity = 0` -> `fVisible = false`), clearing backdrop scrim (`t = 1.0`).
-        let _ = self.render_active_dual_swap_step(1.0, false)?;
+        // 1. Lock `incoming` at 100% target rect (opacity 255), hide `outgoing`
+        //    (`opacity = 0` -> `fVisible = false`), and commit with 1x `DwmFlush()` so the exact
+        //    `t = 1.0` landing frame is visibly presented before unstaging & hiding the overlay.
+        let _ = self.render_active_dual_swap_step(1.0, true)?;
 
-        // 2. Activate real incoming window B underneath our `rcWork` overlay.
+        // Minimized window path: cover `target_rect` with a soft dark wake mask while the restored
+        // app wakes its GPU surface behind the overlay, then fade out cleanly (`~270 ms` total).
+        if was_minimized {
+            if let Some((target_hwnd, target_rect_px)) = incoming {
+                self.enter_minimized_wake_mask(target_hwnd, target_rect_px, last_frame_time)?;
+                return Ok(());
+            }
+        }
+
+        // Non-minimized instant 0 ms handoff (unchanged).
         if let Some(target_hwnd) = incoming_hwnd {
+            let _ = self.staged_windows.unstage(target_hwnd);
             let _ = activate_window(target_hwnd, self.window.hwnd());
             self.z_order_dirty_from_commit = true;
         }
 
-        // 3. Wait until `GetForegroundWindow() == incoming_hwnd` is confirmed AND composited
-        //    by DWM (bounded to at most `MAX_FOREGROUND_HANDOFF_VBLANKS` = 6 `DwmFlush()` cycles).
-        let mut total_flushes = 0u32;
-        let mut confirmed_flushes = 0u32;
-        while total_flushes < MAX_FOREGROUND_HANDOFF_VBLANKS {
-            self.renderer.wait_dwm_vblanks(1);
-            total_flushes += 1;
-
-            if let Some(target_hwnd) = incoming_hwnd {
-                if is_foreground_window(target_hwnd) {
-                    confirmed_flushes += 1;
-                    if confirmed_flushes >= MIN_CONFIRMED_FOREGROUND_VBLANKS {
-                        break;
-                    }
-                }
-            } else {
-                break;
-            }
-        }
-
-        // 4. Hide overlay (`SW_HIDE`), unregister ALL thumbnails, and enter `Hidden` (0% CPU/GPU).
+        self.renderer.wait_dwm_vblanks(2);
         self.window.hide();
         self.dual_swap = None;
         self.clear_cards_and_thumbnails();
@@ -2522,10 +3292,79 @@ impl ShellApp {
 
         tracing::debug!(
             ?incoming_hwnd,
-            total_flushes,
-            foreground_confirmed = (confirmed_flushes > 0),
-            "Dual-Swap completed (locked t=1.0 -> foreground confirmed -> SW_HIDE -> unregistered all thumbnails); 0% CPU/GPU"
+            staged_count = self.staged_windows.len(),
+            "Stage Manager Dual-Swap completed (t=1.0 -> unstage & activate -> 2 DwmFlush -> SW_HIDE -> unregister); 0% CPU/GPU"
         );
+        Ok(())
+    }
+
+    /// Enters `OverlayState::MinimizedWakeMask` for a minimized (`IsIconic`) window at `t = 1.0`:
+    /// 1. Renders the opaque `#18181B` mask over `target_rect_px` and waits 1x `DwmFlush()`.
+    /// 2. Unregisters all active DWM thumbnails safely behind the opaque dark mask.
+    /// 3. Disables DWM restore animations, unstages (if staged), and activates `incoming_hwnd`
+    ///    so the real app wakes and repaints behind our `HWND_TOPMOST` overlay.
+    /// 4. Arms the `0..180 ms` hold + `180..270 ms` cubic ease-out fade-out state.
+    fn enter_minimized_wake_mask(
+        &mut self,
+        incoming_hwnd: HWND,
+        target_rect_px: RECT,
+        last_frame_time: &mut Option<Instant>,
+    ) -> Result<(), String> {
+        let mut wp = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        let is_maximized = unsafe { GetWindowPlacement(incoming_hwnd, &mut wp) }.is_ok()
+            && (wp.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0;
+
+        // 1. Present opaque `#18181B` dark mask over `target_rect_px` and wait 1x `DwmFlush()`.
+        let _ = self
+            .renderer
+            .render_wake_mask_frame(target_rect_px, is_maximized, 1.0, true)?;
+
+        // 2. Unregister all active DWM thumbnails safely now that `target_rect_px` is masked.
+        self.pop_in = None;
+        self.dual_swap = None;
+        self.clear_cards_and_thumbnails();
+        self.captured_outgoing = None;
+        self.last_pointer_dip = None;
+
+        // 3. Disable DWM zoom-restore animation and wake/activate the real window behind overlay.
+        set_dwm_transitions_disabled(incoming_hwnd, true);
+        let _ = self.staged_windows.unstage(incoming_hwnd);
+        let _ = activate_window(incoming_hwnd, self.window.hwnd());
+        self.z_order_dirty_from_commit = true;
+
+        // 4. Enter `OverlayState::MinimizedWakeMask` (keep overlay visible until `>= 270 ms`).
+        self.wake_mask = Some(ActiveWakeMask {
+            hwnd: incoming_hwnd,
+            target_rect: target_rect_px,
+            is_maximized,
+            start_time: Instant::now(),
+        });
+        self.controller.begin_minimized_wake_mask();
+        self.begin_vsync_segment("minimized_wake_mask", last_frame_time);
+
+        tracing::debug!(
+            ?incoming_hwnd,
+            is_maximized,
+            ?target_rect_px,
+            "Entered MinimizedWakeMask (180ms hold + 90ms ease-out fade)"
+        );
+        Ok(())
+    }
+
+    fn finish_wake_mask_and_hide(
+        &mut self,
+        last_frame_time: &mut Option<Instant>,
+    ) -> Result<(), String> {
+        self.finish_vsync_segment("completed_wake_mask", last_frame_time);
+        self.window.hide();
+        // Dropping `ActiveWakeMask` restores `set_dwm_transitions_disabled(hwnd, false)`.
+        self.wake_mask = None;
+        self.controller.reset_to_hidden_immediate();
+        let _ = self.renderer.render_frame(0.0, &[], &[], None, None, false)?;
+        tracing::debug!("MinimizedWakeMask completed; SW_HIDE and restored DWM transitions");
         Ok(())
     }
 
@@ -2563,14 +3402,20 @@ impl ShellApp {
                     tracing::debug!("Reversed ClosingOverview back into OpeningOverview");
                 }
             }
-            OverlayState::Opening | OverlayState::Open | OverlayState::Closing => {
-                // Cleanly switch from Floating Dock straight into Overview.
+            OverlayState::Opening
+            | OverlayState::Open
+            | OverlayState::Closing
+            | OverlayState::MinimizedWakeMask => {
+                // Cleanly switch from Floating Dock or MinimizedWakeMask straight into Overview.
                 if self.perf_tracker.as_ref().is_some_and(|t| t.frame_count > 0) {
-                    self.finish_vsync_segment("switched_strip_to_overview", last_frame_time);
+                    self.finish_vsync_segment("switched_to_overview", last_frame_time);
                 }
+                self.wake_mask = None;
                 self.open_overview_session(false, last_frame_time)?;
             }
-            OverlayState::Transitioning | OverlayState::TransitioningOverview => {
+            OverlayState::PoppingIn
+            | OverlayState::Transitioning
+            | OverlayState::TransitioningOverview => {
                 // Avoid interrupting a mid-flight activation handoff.
             }
         }
@@ -2588,6 +3433,8 @@ impl ShellApp {
         self.renderer.refresh_wallpaper_cache();
 
         self.dual_swap = None;
+        self.pop_in = None;
+        self.wake_mask = None;
         self.clear_overview_runtime_state();
         self.clear_cards_and_thumbnails();
         self.layouts_buf.clear();
@@ -2629,7 +3476,7 @@ impl ShellApp {
                         if card.entry.is_minimized {
                             None
                         } else {
-                            let rc = get_window_target_rect(card.entry.hwnd, work);
+                            let rc = self.resolve_target_rect(card.entry.hwnd, work);
                             let w = rc.right - rc.left;
                             let h = rc.bottom - rc.top;
                             (w > 0 && h > 0).then_some((w, h))
@@ -2682,7 +3529,7 @@ impl ShellApp {
             let start_rect_px = if card.entry.is_minimized {
                 minimized_start_rect_px(slot_thumb_px, work_w_px, work_h_px)
             } else {
-                let screen_rc = get_window_target_rect(card.entry.hwnd, work);
+                let screen_rc = self.resolve_target_rect(card.entry.hwnd, work);
                 screen_rect_to_overlay_client(screen_rc, work.left, work.top)
             };
             self.overview_starts.push(OverviewCardStart {
@@ -2989,7 +3836,7 @@ impl ShellApp {
 
         let pl = self.window.placement();
         let work = pl.monitor_work_rect;
-        let incoming_target_screen = get_window_target_rect(incoming_hwnd, work);
+        let incoming_target_screen = self.resolve_target_rect(incoming_hwnd, work);
         let incoming_end_px =
             screen_rect_to_overlay_client(incoming_target_screen, work.left, work.top);
 
@@ -3377,8 +4224,10 @@ impl ShellApp {
         //    (t = 1.0), hide minimized siblings, and lock wallpaper at fullscreen `rcWork`.
         let _ = self.render_active_overview_transition_step(1.0, false)?;
 
-        // 2. Activate (and restore if minimized) real target window underneath our `rcWork` overlay.
+        // 2. Unstage if parked off-screen, then activate (and restore if minimized) real target
+        //    window underneath our `rcWork` overlay.
         if let Some(target_hwnd) = incoming_hwnd {
+            let _ = self.staged_windows.unstage(target_hwnd);
             let _ = activate_window(target_hwnd, self.window.hwnd());
             self.z_order_dirty_from_commit = true;
         }
@@ -3442,15 +4291,26 @@ impl ShellApp {
         self.overview_transition_opacities_buf.clear();
     }
 
+    /// Resolves the on-screen target `RECT` of `hwnd`, preferring the saved original position in
+    /// `staged_windows` when `hwnd` is currently parked off-screen.
+    fn resolve_target_rect(&self, hwnd: HWND, work: RECT) -> RECT {
+        if let Some(orig) = self.staged_windows.get_rect(hwnd) {
+            return orig;
+        }
+        get_window_target_rect(hwnd, work)
+    }
+
     fn activate_card_at(&mut self, index: Option<usize>) {
         if let Some(card) = index.and_then(|idx| self.cards.get(idx)) {
+            let hwnd = card.entry.hwnd;
             tracing::debug!(
                 selected_index = ?index,
                 title = %card.entry.title,
-                hwnd = ?card.entry.hwnd,
+                hwnd = ?hwnd,
                 "Activating chosen window directly"
             );
-            let _ = activate_window(card.entry.hwnd, self.window.hwnd());
+            let _ = self.staged_windows.unstage(hwnd);
+            let _ = activate_window(hwnd, self.window.hwnd());
             self.z_order_dirty_from_commit = true;
         }
     }
@@ -3489,6 +4349,7 @@ impl ShellApp {
     /// `(base_thumb_sizes, card_window_ids, outgoing_window_id)`.
     fn capture_and_populate_strip(&mut self) -> (Vec<(f32, f32)>, Vec<usize>, Option<usize>) {
         self.dual_swap = None;
+        self.pop_in = None;
         self.clear_cards_and_thumbnails();
         self.z_order_dirty_from_commit = false;
 
@@ -3541,6 +4402,12 @@ impl ShellApp {
     }
 }
 
+impl Drop for ShellApp {
+    fn drop(&mut self) {
+        let _ = self.staged_windows.unstage_all();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3568,9 +4435,9 @@ mod tests {
         }
         assert_eq!(ctrl.state(), OverlayState::Open);
 
-        // Committing window 200 (!= outgoing 100) enters `OverlayState::Transitioning`
+        // Committing window 200 (!= outgoing 100) in Stage Manager mode enters `OverlayState::Transitioning`
         assert_eq!(
-            ctrl.commit(),
+            ctrl.commit(true),
             CommitOutcome::BeginDualSwap {
                 incoming_index: 1,
                 was_idle: true,
@@ -3620,7 +4487,7 @@ mod tests {
 
         // Must skip `Transitioning` and go directly to `Closing`
         assert_eq!(
-            ctrl.commit(),
+            ctrl.commit(true),
             CommitOutcome::DirectActivateAndClose {
                 target_index: Some(0),
                 was_idle: false,
@@ -3628,12 +4495,12 @@ mod tests {
         );
         assert_eq!(ctrl.state(), OverlayState::Closing);
 
-        // Also verify skipping when `outgoing_window_id` is `None` (e.g. desktop had focus)
+        // Also verify skipping when `outgoing_window_id` is `None` (e.g. desktop had focus) in Stage Manager mode
         let mut no_out_ctrl = OverlayController::new();
         no_out_ctrl.begin_alt_tab_from_hidden(standard_16_9_sizes(3), ids, None, false);
         let _ = no_out_ctrl.tick(1.0 / 60.0);
         assert_eq!(
-            no_out_ctrl.commit(),
+            no_out_ctrl.commit(true),
             CommitOutcome::DirectActivateAndClose {
                 target_index: Some(1),
                 was_idle: false,
@@ -3643,13 +4510,67 @@ mod tests {
     }
 
     #[test]
+    fn normal_mode_pop_in_runs_fast_ease_out_and_is_interruptible() {
+        let mut ctrl = OverlayController::new();
+        let ids = distinct_ids(3);
+        ctrl.begin_alt_tab_from_hidden(standard_16_9_sizes(3), ids.clone(), Some(100), false);
+        let _ = ctrl.tick(1.0 / 60.0);
+
+        // Normal mode (`stage_manager_enabled == false`) enters `PoppingIn`, not `Transitioning`
+        assert_eq!(
+            ctrl.commit(false),
+            CommitOutcome::BeginPopIn {
+                incoming_index: 1,
+                was_idle: false,
+            }
+        );
+        assert_eq!(ctrl.state(), OverlayState::PoppingIn);
+
+        // Interrupt mid-Pop-In returns cleanly to Floating Dock (`Opening`)
+        assert!(matches!(ctrl.tick(1.0 / 60.0), TickOutcome::AnimatingPopIn(_)));
+        assert!(ctrl.pop_in_progress() > 0.0 && ctrl.pop_in_progress() < 1.0);
+        ctrl.interrupt_transition_into_alt_tab(standard_16_9_sizes(3), ids.clone(), Some(100), false);
+        assert_eq!(ctrl.state(), OverlayState::Opening);
+
+        // Re-commit in Normal mode and verify completion in ~140ms (~9 frames at 60Hz)
+        let _ = ctrl.tick(1.0 / 60.0);
+        assert!(matches!(ctrl.commit(false), CommitOutcome::BeginPopIn { .. }));
+        let mut completed_at = None;
+        for frame in 1..=20 {
+            match ctrl.tick(1.0 / 60.0) {
+                TickOutcome::AnimatingPopIn(t) => {
+                    assert!(t > 0.0 && t < DUAL_SWAP_COMPLETE_PROGRESS);
+                }
+                TickOutcome::CompletedPopIn { incoming_index } => {
+                    assert_eq!(incoming_index, Some(1));
+                    completed_at = Some(frame);
+                    break;
+                }
+                other => panic!("unexpected tick outcome during Pop-In: {other:?}"),
+            }
+        }
+        let frames = completed_at.expect("Pop-In did not finish within 20 frames at 60Hz");
+        assert!((8..=10).contains(&frames), "expected ~140ms Pop-In (8-10 frames at 60Hz), got {frames}");
+        assert_eq!(ctrl.state(), OverlayState::Hidden);
+
+        // Verify scale & opacity helpers
+        let target = RECT { left: 100, top: 100, right: 1100, bottom: 700 };
+        let start_rect = scale_physical_rect_around_center(target, POP_IN_START_SCALE);
+        assert_eq!(start_rect.right - start_rect.left, 970);
+        assert_eq!(start_rect.bottom - start_rect.top, 582);
+        assert_eq!(compute_pop_in_opacity(0.0), 60);
+        assert_eq!(compute_pop_in_opacity(1.0), 255);
+        assert_eq!(compute_pop_in_strip_alpha(1.0, 1.0), 0.0);
+    }
+
+    #[test]
     fn interrupts_dual_swap_cleanly_when_alt_tab_pressed_mid_transition() {
         let mut ctrl = OverlayController::new();
         let ids = distinct_ids(4);
         ctrl.begin_alt_tab_from_hidden(standard_16_9_sizes(4), ids.clone(), Some(100), false);
         let _ = ctrl.tick(1.0 / 60.0);
 
-        assert!(matches!(ctrl.commit(), CommitOutcome::BeginDualSwap { .. }));
+        assert!(matches!(ctrl.commit(true), CommitOutcome::BeginDualSwap { .. }));
         assert_eq!(ctrl.state(), OverlayState::Transitioning);
 
         // Advance midway through Dual-Swap (~133ms at 60Hz)
@@ -3883,7 +4804,7 @@ mod tests {
         let mut ctrl = OverlayController::new();
         ctrl.begin_alt_tab_from_hidden(standard_16_9_sizes(3), distinct_ids(3), Some(100), false);
         let _ = ctrl.tick(1.0 / 144.0);
-        assert!(matches!(ctrl.commit(), CommitOutcome::BeginDualSwap { .. }));
+        assert!(matches!(ctrl.commit(true), CommitOutcome::BeginDualSwap { .. }));
 
         let dt_144 = 1.0 / 144.0;
         let mut prev_t = 0.0;
