@@ -2,12 +2,14 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    WS_EX_TOOLWINDOW,
+    BringWindowToTop, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow,
+    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SW_RESTORE,
+    SetForegroundWindow, ShowWindow, WS_EX_TOOLWINDOW,
 };
 use windows::core::BOOL;
 
@@ -130,6 +132,135 @@ pub const fn default_selected_index(window_count: usize) -> Option<usize> {
         1 => Some(0),
         _ => Some(1),
     }
+}
+
+/// Restores (if minimized) and brings `hwnd` to the foreground on `AltTabCommit`.
+///
+/// Tries direct `SetForegroundWindow` first. If blocked by Windows Foreground Lock
+/// (common when the overlay uses `WS_EX_NOACTIVATE`), temporarily attaches our UI thread's
+/// input queue (`cur_tid` from `overlay_hwnd`) to the current foreground window's thread
+/// (`AttachThreadInput`), brings the target window to front, and always detaches via RAII.
+/// Logs a warning with `GetLastError()` without panicking if activation still fails (e.g. UIPI).
+pub fn activate_window(hwnd: HWND, overlay_hwnd: HWND) -> bool {
+    // SAFETY: `IsWindow` safely validates whether `hwnd` still refers to a live window.
+    if hwnd.is_invalid() || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        tracing::warn!(?hwnd, "Skipping window activation: HWND is no longer valid");
+        return false;
+    }
+
+    // SAFETY: Restores minimized window before requesting foreground focus.
+    if unsafe { IsIconic(hwnd) }.as_bool() {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        tracing::debug!(?hwnd, "Restored minimized window prior to foreground focus");
+    }
+
+    // 1. Fast path: attempt direct foreground activation first.
+    // SAFETY: Non-fatal Win32 foreground request.
+    if unsafe { SetForegroundWindow(hwnd) }.as_bool() {
+        tracing::info!(?hwnd, "Activated selected window directly");
+        return true;
+    }
+
+    // 2. Foreground Lock fallback via temporary `AttachThreadInput`.
+    // SAFETY: Read-only queries for the current foreground HWND and thread IDs.
+    let fg_hwnd = unsafe { GetForegroundWindow() };
+    let fg_tid = if !fg_hwnd.is_invalid() {
+        unsafe { GetWindowThreadProcessId(fg_hwnd, None) }
+    } else {
+        0
+    };
+    let cur_tid = if !overlay_hwnd.is_invalid() {
+        unsafe { GetWindowThreadProcessId(overlay_hwnd, None) }
+    } else {
+        0
+    };
+
+    let mut activated = false;
+    let mut last_error = unsafe { GetLastError() };
+
+    if fg_tid != 0 && cur_tid != 0 && fg_tid != cur_tid {
+        let _attachment = ThreadInputAttachment::attach(cur_tid, fg_tid);
+
+        // SAFETY: While attached to the foreground thread's input queue, Windows permits
+        // transferring foreground focus to non-elevated target windows.
+        unsafe {
+            let _ = BringWindowToTop(hwnd);
+            activated = SetForegroundWindow(hwnd).as_bool();
+            if !activated {
+                last_error = GetLastError();
+            }
+            let _ = SetFocus(Some(hwnd));
+        }
+        // `_attachment` drops here and unconditionally calls `AttachThreadInput(cur_tid, fg_tid, false)`.
+    }
+
+    if activated {
+        tracing::info!(
+            ?hwnd,
+            cur_tid,
+            fg_tid,
+            "Activated selected window via AttachThreadInput fallback"
+        );
+        true
+    } else {
+        tracing::warn!(
+            ?hwnd,
+            cur_tid,
+            fg_tid,
+            last_error = ?last_error,
+            "SetForegroundWindow failed (possibly UIPI/elevated target or foreground lock)"
+        );
+        false
+    }
+}
+
+/// RAII guard guaranteeing `AttachThreadInput(cur_tid, fg_tid, false)` always runs.
+struct ThreadInputAttachment {
+    cur_tid: u32,
+    fg_tid: u32,
+    attached: bool,
+}
+
+impl ThreadInputAttachment {
+    fn attach(cur_tid: u32, fg_tid: u32) -> Self {
+        let attached = unsafe { attach_thread_input(cur_tid, fg_tid, true) };
+        if !attached {
+            let err = unsafe { GetLastError() };
+            tracing::debug!(
+                cur_tid,
+                fg_tid,
+                last_error = ?err,
+                "AttachThreadInput(true) returned false"
+            );
+        }
+        Self {
+            cur_tid,
+            fg_tid,
+            attached,
+        }
+    }
+}
+
+impl Drop for ThreadInputAttachment {
+    fn drop(&mut self) {
+        if self.attached {
+            // SAFETY: Balances the successful `AttachThreadInput(cur_tid, fg_tid, true)` call.
+            let _ = unsafe { attach_thread_input(self.cur_tid, self.fg_tid, false) };
+        }
+    }
+}
+
+/// Direct `user32.dll` binding for `AttachThreadInput` so `Cargo.toml` does not require
+/// adding `Win32_System_Threading`.
+unsafe fn attach_thread_input(id_attach: u32, id_attach_to: u32, attach: bool) -> bool {
+    windows::core::link!("user32.dll" "system" fn AttachThreadInput(
+        idattach: u32,
+        idattachto: u32,
+        fattach: BOOL,
+    ) -> BOOL);
+    unsafe { AttachThreadInput(id_attach, id_attach_to, attach.into()) }.as_bool()
 }
 
 struct EnumContext {

@@ -1,5 +1,6 @@
 pub mod enum_windows;
 pub mod hotkey;
+pub mod keyboard_hook;
 pub mod renderer;
 pub mod thumbnail;
 pub mod window;
@@ -14,6 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use self::hotkey::HotkeyAction;
+use self::keyboard_hook::SwitcherEvent;
 
 /// Activates `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` for crisp multi-monitor rendering.
 pub fn enable_per_monitor_dpi_v2() {
@@ -68,6 +70,8 @@ pub enum PumpEvent {
     Dispatched,
     /// A global hotkey chord fired.
     Hotkey(HotkeyAction),
+    /// An Alt+Tab keyboard hook event arrived via `PostMessageW`.
+    Switcher(SwitcherEvent),
     /// `WM_QUIT` or fatal `GetMessageW` error signaled exit.
     Quit,
 }
@@ -110,6 +114,10 @@ fn handle_fetched_message(msg: &MSG) -> PumpEvent {
         if let Some(action) = HotkeyAction::from_id(hotkey_id) {
             return PumpEvent::Hotkey(action);
         }
+    }
+
+    if let Some(switcher_event) = SwitcherEvent::decode_message(msg.message, msg.wParam) {
+        return PumpEvent::Switcher(switcher_event);
     }
 
     // SAFETY: Standard Win32 message translation and dispatch to `WndProc`.

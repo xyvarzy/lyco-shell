@@ -18,6 +18,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
+use crate::win32::keyboard_hook::{
+    WM_APP_ALTTAB_CANCEL, WM_APP_ALTTAB_COMMIT, WM_APP_ALTTAB_STEP,
+};
+
 const OVERLAY_CLASS_NAME: PCWSTR = w!("LycoShellOverlayWindow");
 
 /// Static overlay area width in Device-Independent Pixels (DIPs), within the ~380-420px spec.
@@ -268,6 +272,7 @@ unsafe extern "system" fn overlay_wnd_proc(
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_APP_ALTTAB_STEP | WM_APP_ALTTAB_COMMIT | WM_APP_ALTTAB_CANCEL => LRESULT(0),
         WM_CLOSE => {
             // Request clean loop shutdown; `OverlayWindow::drop` owns `DestroyWindow`.
             // SAFETY: Posts `WM_QUIT` to the current UI thread message queue.
