@@ -1,20 +1,27 @@
 use std::time::Instant;
 
 use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
 
-use crate::anim::{Spring, SpringConfig};
+use crate::anim::{
+    GridDirection, OVERVIEW_TITLE_GAP_DIP, OVERVIEW_TITLE_HEIGHT_DIP, OverviewGridConfig,
+    OverviewGridSlot, RectF, Spring, SpringConfig, compute_overview_search_bar_rect,
+    compute_overview_spread_layout, compute_overview_workspace_rect, hit_test_overview_grid,
+    navigate_overview_grid, scale_rect_around_center,
+};
 use crate::win32::enum_windows::{
     activate_window, capture_foreground_outgoing_window, default_selected_index,
     enumerate_switcher_windows, get_window_target_rect,
 };
-use crate::win32::hotkey::{HotkeyAction, HotkeyGuard};
+use crate::win32::hotkey::{HotkeyAction, HotkeyGuard, OverviewNavHotkeysGuard};
 use crate::win32::keyboard_hook::{self, KeyboardHookGuard, SwitcherEvent};
 use crate::win32::renderer::{
     BASE_CARD_GAP_DIP, BASE_MARGIN_LEFT_DIP, CardLayoutDip, EMPHASIS_SCALE_GAIN,
     EMPHASIS_SHIFT_X_DIP, FALLBACK_THUMB_HEIGHT_DIP, FALLBACK_THUMB_WIDTH_DIP, GpuRenderer,
-    LIST_PADDING_Y_DIP, MAX_THUMB_HEIGHT_DIP, MAX_THUMB_WIDTH_DIP, PresentOutcome, SwitcherCard,
-    TITLE_PILL_GAP_DIP, TITLE_PILL_HEIGHT_DIP, compute_slide_offset_x_dip,
-    preview_slot_to_physical_rect,
+    LIST_PADDING_Y_DIP, MAX_THUMB_HEIGHT_DIP, MAX_THUMB_WIDTH_DIP, OverviewRenderItem,
+    PresentOutcome, SwitcherCard, TITLE_PILL_GAP_DIP, TITLE_PILL_HEIGHT_DIP,
+    compute_slide_offset_x_dip, preview_slot_to_physical_rect, spring_progress_to_opacity,
 };
 use crate::win32::thumbnail::{
     DwmThumbnail, fit_aspect_ratio_rect, fit_aspect_ratio_size_dip,
@@ -55,6 +62,18 @@ const DUAL_SWAP_SPRING_STIFFNESS: f32 = 195.0;
 const STRIP_SLIDE_SPRING_STIFFNESS: f32 = 220.0;
 const CARD_EMPHASIS_SPRING_STIFFNESS: f32 = 260.0;
 const SCROLL_SPRING_STIFFNESS: f32 = 320.0;
+const OVERVIEW_OPEN_SPRING_STIFFNESS: f32 = 200.0;
+const OVERVIEW_RELAYOUT_SPRING_STIFFNESS: f32 = 220.0;
+const OVERVIEW_SELECT_SPRING_STIFFNESS: f32 = 190.0;
+
+/// Subtle hover/selection scale lift (`1.00x -> 1.035x`) on Overview grid cards.
+const OVERVIEW_HOVER_SCALE_GAIN: f32 = 0.035;
+/// Starting scale relative to grid slot for minimized windows emerging from screen center.
+const OVERVIEW_MINIMIZED_START_SCALE: f32 = 0.78;
+/// Starting scale relative to target slot when a filtered-out window re-appears on Backspace.
+const OVERVIEW_REAPPEAR_START_SCALE: f32 = 0.84;
+/// Maximum character length accepted in the Overview live search pill.
+const MAX_OVERVIEW_SEARCH_LEN: usize = 64;
 
 /// Progress threshold (`t >= 0.999`) at which Dual-Swap locks `incoming` at 100% target rect
 /// and hands off cleanly to the real foreground window B.
@@ -89,6 +108,21 @@ fn smooth_scroll_spring_config() -> SpringConfig {
     SpringConfig::critically_damped(SCROLL_SPRING_STIFFNESS, 1.0)
 }
 
+#[inline]
+fn overview_open_spring_config() -> SpringConfig {
+    SpringConfig::critically_damped(OVERVIEW_OPEN_SPRING_STIFFNESS, 1.0)
+}
+
+#[inline]
+fn overview_relayout_spring_config() -> SpringConfig {
+    SpringConfig::critically_damped(OVERVIEW_RELAYOUT_SPRING_STIFFNESS, 1.0)
+}
+
+#[inline]
+fn overview_select_spring_config() -> SpringConfig {
+    SpringConfig::critically_damped(OVERVIEW_SELECT_SPRING_STIFFNESS, 1.0)
+}
+
 /// Scroll distance in DIPs per standard `120` (`WHEEL_DELTA`) mouse wheel notch.
 const WHEEL_SCROLL_STEP_DIP: f32 = 104.0;
 
@@ -99,7 +133,8 @@ const MAX_SWITCHER_CARDS: usize = 32;
 pub const FOCUS_CARD_EMPHASIS: f32 = 1.0;
 pub const NEIGHBOR_CARD_EMPHASIS: f32 = 0.32;
 
-/// Lifecycle states of the overlay (left-strip Floating Dock + fullscreen Stage-Manager Dual-Swap).
+/// Lifecycle states of the overlay (left-strip Floating Dock, Stage-Manager Dual-Swap,
+/// and Fullscreen Mission-Control Overview).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayState {
     Hidden,
@@ -107,11 +142,29 @@ pub enum OverlayState {
     Open,
     Closing,
     Transitioning,
+    OpeningOverview,
+    Overview,
+    ClosingOverview,
+    TransitioningOverview,
 }
 
 impl OverlayState {
     pub const fn is_strip_slide_animating(self) -> bool {
         matches!(self, Self::Opening | Self::Closing)
+    }
+
+    pub const fn is_overview_mode(self) -> bool {
+        matches!(
+            self,
+            Self::OpeningOverview
+                | Self::Overview
+                | Self::ClosingOverview
+                | Self::TransitioningOverview
+        )
+    }
+
+    pub const fn is_overview_interactive(self) -> bool {
+        matches!(self, Self::OpeningOverview | Self::Overview)
     }
 }
 
@@ -166,9 +219,20 @@ enum TickOutcome {
     SettledHidden,
     /// Fullscreen Stage-Manager Dual-Swap is animating at progress `t`.
     AnimatingDualSwap(f32),
-    /// Dual-Swap finished (`t >= 0.98` or settled): activate `incoming_index`, drop thumbnails,
+    /// Dual-Swap finished (`t >= 0.999` or settled): activate `incoming_index`, drop thumbnails,
     /// `SW_HIDE`, restore strip dimensions, and enter `Hidden` at 0% CPU/GPU.
     CompletedDualSwap { incoming_index: Option<usize> },
+    /// Fullscreen Overview grid is opening, closing, or hovering (`progress` in `0.0..=1.0`).
+    AnimatingOverview(f32),
+    /// All Overview springs settled in `Overview`: render 1 final crisp frame & sleep at 0% CPU/GPU.
+    SettledOverview,
+    /// Overview close settled at `0.0` (`ClosingOverview -> Hidden`): unregister thumbnails & `SW_HIDE`.
+    SettledOverviewHidden,
+    /// Overview selected window is zooming toward its target `DWMWA_EXTENDED_FRAME_BOUNDS`.
+    AnimatingOverviewTransition(f32),
+    /// Overview window selection finished (`t >= 0.999` or settled): lock `t=1.0`, activate,
+    /// confirm foreground (max 6 `DwmFlush`), `SW_HIDE`, unregister all thumbnails.
+    CompletedOverviewTransition { incoming_index: Option<usize> },
     /// Already idle with nothing to advance.
     Idle,
 }
@@ -191,6 +255,118 @@ pub fn compute_outgoing_opacity(t: f32) -> u8 {
     }
     let remaining = (1.0 - t.clamp(0.0, 1.0)).powf(1.15);
     (remaining * 255.0).round() as u8
+}
+
+/// Target per-card emphasis in Fullscreen Overview (`1.0` for focused card, `0.0` for others).
+pub const fn target_overview_emphasis(card_index: usize, focus_index: Option<usize>) -> f32 {
+    match focus_index {
+        Some(focus) if focus == card_index => 1.0,
+        _ => 0.0,
+    }
+}
+
+/// Smoothly fades non-selected Overview sibling thumbnails from `start_opacity` down to `0`
+/// during `TransitioningOverview`.
+pub fn compute_overview_sibling_opacity(start_opacity: u8, t: f32) -> u8 {
+    if !t.is_finite() || start_opacity == 0 {
+        return 0;
+    }
+    let progress = (t / 0.72).clamp(0.0, 1.0);
+    let remaining = (1.0 - progress).powf(1.25);
+    (f32::from(start_opacity) * remaining).round() as u8
+}
+
+/// Smoothly fades the GNOME Overview canvas & Workspace Card from `start_canvas_alpha`
+/// down to `0.0` before foreground handoff at `t = 0.995`.
+pub fn compute_overview_transition_canvas_alpha(start_canvas_alpha: f32, t: f32) -> f32 {
+    if !t.is_finite() || !start_canvas_alpha.is_finite() {
+        return 0.0;
+    }
+    let tc = t.clamp(0.0, 1.0);
+    let envelope = if tc < 0.20 {
+        1.0
+    } else if tc < 0.995 {
+        let u = (tc - 0.20) / (0.995 - 0.20);
+        1.0 - (u * u * (3.0 - 2.0 * u))
+    } else {
+        0.0
+    };
+    (start_canvas_alpha.clamp(0.0, 1.0) * envelope).clamp(0.0, 1.0)
+}
+
+/// Case-insensitive multi-token live search matcher against window title & Win32 class name.
+pub fn matches_overview_search(title_lower: &str, class_lower: &str, query: &str) -> bool {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let query_lower = trimmed.to_lowercase();
+    query_lower
+        .split_whitespace()
+        .all(|token| title_lower.contains(token) || class_lower.contains(token))
+}
+
+fn query_window_class_name_lower(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    // SAFETY: `buf` is a valid mutable UTF-16 slice; Win32 bounds writes to `buf.len()`.
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        return String::new();
+    }
+    let slice = &buf[..(len as usize).min(buf.len())];
+    String::from_utf16_lossy(slice).to_lowercase()
+}
+
+#[inline]
+fn rect_f_to_d2d_rect(rect: RectF) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    }
+}
+
+#[inline]
+fn rect_f_to_physical_rect(rect: RectF, dpi_scale: f32) -> RECT {
+    let left = (rect.left * dpi_scale + 0.5).floor() as i32;
+    let top = (rect.top * dpi_scale + 0.5).floor() as i32;
+    let width = (rect.width() * dpi_scale).round().max(0.0) as i32;
+    let height = (rect.height() * dpi_scale).round().max(0.0) as i32;
+    RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
+#[inline]
+fn physical_rect_to_d2d_rect(rect: RECT, dpi_scale: f32) -> D2D_RECT_F {
+    let inv = 1.0 / dpi_scale.max(0.1);
+    D2D_RECT_F {
+        left: (rect.left as f32) * inv,
+        top: (rect.top as f32) * inv,
+        right: (rect.right as f32) * inv,
+        bottom: (rect.bottom as f32) * inv,
+    }
+}
+
+/// Computes a slightly shrunk starting rect centered in the `rcWork` overlay for a minimized
+/// window so it emerges smoothly from the center into its Overview grid slot.
+fn minimized_start_rect_px(slot_rect_px: RECT, work_w_px: i32, work_h_px: i32) -> RECT {
+    let slot_w = (slot_rect_px.right - slot_rect_px.left).max(1) as f32;
+    let slot_h = (slot_rect_px.bottom - slot_rect_px.top).max(1) as f32;
+    let start_w = (slot_w * OVERVIEW_MINIMIZED_START_SCALE).round().max(1.0) as i32;
+    let start_h = (slot_h * OVERVIEW_MINIMIZED_START_SCALE).round().max(1.0) as i32;
+    let left = (work_w_px - start_w) / 2;
+    let top = (work_h_px - start_h) / 2;
+    RECT {
+        left,
+        top,
+        right: left + start_w,
+        bottom: top + start_h,
+    }
 }
 
 /// Computes the target `emphasis` (`0.0..=1.0`) for card `card_index` given `focus_index`:
@@ -467,38 +643,61 @@ pub fn plan_dual_swap_thumbnail_handoff(
 }
 
 /// Pure state machine coupling strip slide-in [`Spring`], smooth scroll [`Spring`], per-card
-/// Dock Magnification [`Spring`]s, Stage-Manager Dual-Swap [`Spring`], and window identity IDs.
+/// Dock Magnification [`Spring`]s, Stage-Manager Dual-Swap [`Spring`], GNOME-Style Overview
+/// [`Spring`]s (open/close, live-search re-layout, and selection zoom), and window identity IDs.
 pub struct OverlayController {
     state: OverlayState,
     slide_spring: Spring,
     scroll_spring: Spring,
     transition_spring: Spring,
+    overview_spring: Spring,
+    overview_relayout_spring: Spring,
+    overview_transition_spring: Spring,
     card_springs: Vec<Spring>,
     base_thumb_sizes: Vec<(f32, f32)>,
     card_window_ids: Vec<usize>,
+    overview_workspace_rect: RectF,
+    overview_search_bar_rect: RectF,
+    overview_all_source_sizes: Vec<Option<(i32, i32)>>,
+    overview_filtered_indices: Vec<usize>,
+    overview_slots: Vec<OverviewGridSlot>,
     outgoing_window_id: Option<usize>,
     transition_target_index: Option<usize>,
+    overview_transition_target: Option<usize>,
     emphases_scratch: Vec<f32>,
     selected_index: Option<usize>,
     hovered_index: Option<usize>,
+    viewport_w_dip: f32,
     viewport_h_dip: f32,
 }
 
 impl OverlayController {
     pub fn new() -> Self {
+        let workspace_rect = compute_overview_workspace_rect(1920.0, 900.0);
+        let search_bar_rect = compute_overview_search_bar_rect(1920.0, workspace_rect);
         Self {
             state: OverlayState::Hidden,
             slide_spring: Spring::new(strip_slide_spring_config(), 0.0),
             scroll_spring: Spring::new(smooth_scroll_spring_config(), 0.0),
             transition_spring: Spring::new(dual_swap_spring_config(), 0.0),
+            overview_spring: Spring::new(overview_open_spring_config(), 0.0),
+            overview_relayout_spring: Spring::new(overview_relayout_spring_config(), 1.0),
+            overview_transition_spring: Spring::new(overview_select_spring_config(), 0.0),
             card_springs: Vec::new(),
             base_thumb_sizes: Vec::new(),
             card_window_ids: Vec::new(),
+            overview_workspace_rect: workspace_rect,
+            overview_search_bar_rect: search_bar_rect,
+            overview_all_source_sizes: Vec::new(),
+            overview_filtered_indices: Vec::new(),
+            overview_slots: Vec::new(),
             outgoing_window_id: None,
             transition_target_index: None,
+            overview_transition_target: None,
             emphases_scratch: Vec::new(),
             selected_index: None,
             hovered_index: None,
+            viewport_w_dip: 1920.0,
             viewport_h_dip: 900.0,
         }
     }
@@ -515,6 +714,45 @@ impl OverlayController {
         self.transition_spring.position()
     }
 
+    pub const fn overview_progress(&self) -> f32 {
+        self.overview_spring.position()
+    }
+
+    pub const fn overview_relayout_progress(&self) -> f32 {
+        self.overview_relayout_spring.position()
+    }
+
+    pub const fn overview_workspace_rect(&self) -> RectF {
+        self.overview_workspace_rect
+    }
+
+    pub const fn overview_search_bar_rect(&self) -> RectF {
+        self.overview_search_bar_rect
+    }
+
+    pub fn overview_slots(&self) -> &[OverviewGridSlot] {
+        &self.overview_slots
+    }
+
+    pub fn overview_filtered_indices(&self) -> &[usize] {
+        &self.overview_filtered_indices
+    }
+
+    pub fn overview_card_index_for_slot(&self, slot_index: usize) -> Option<usize> {
+        self.overview_filtered_indices.get(slot_index).copied()
+    }
+
+    pub fn overview_focused_card_index(&self) -> Option<usize> {
+        self.focus_index()
+            .and_then(|slot_idx| self.overview_card_index_for_slot(slot_idx))
+    }
+
+    pub fn card_emphasis(&self, index: usize) -> f32 {
+        self.card_springs
+            .get(index)
+            .map_or(0.0, Spring::position)
+    }
+
     pub const fn scroll_offset_dip(&self) -> f32 {
         self.scroll_spring.position()
     }
@@ -527,7 +765,7 @@ impl OverlayController {
         self.hovered_index
     }
 
-    /// Active visual focus driving Dock Magnification: `hovered_index.or(selected_index)`.
+    /// Active visual focus driving Dock Magnification and Overview highlight: `hovered_index.or(selected_index)`.
     pub const fn focus_index(&self) -> Option<usize> {
         match self.hovered_index {
             Some(idx) => Some(idx),
@@ -540,16 +778,37 @@ impl OverlayController {
         self.clamp_current_scroll_target();
     }
 
-    /// Returns `true` whenever ANY spring (slide-in/out, Dual-Swap transition, scroll, or any
-    /// card's `emphasis`) has not yet settled.
+    pub fn set_viewport_size_dip(&mut self, viewport_w_dip: f32, viewport_h_dip: f32) {
+        self.viewport_w_dip = viewport_w_dip.max(64.0);
+        self.set_viewport_height_dip(viewport_h_dip);
+    }
+
+    /// Returns `true` whenever ANY spring (slide-in/out, Dual-Swap, Overview open/close/select,
+    /// scroll, or any card's `emphasis`) has not yet settled.
     pub fn has_active_animation(&self) -> bool {
         match self.state {
             OverlayState::Hidden => false,
-            OverlayState::Opening | OverlayState::Closing | OverlayState::Transitioning => true,
+            OverlayState::Opening
+            | OverlayState::Closing
+            | OverlayState::Transitioning
+            | OverlayState::OpeningOverview
+            | OverlayState::ClosingOverview
+            | OverlayState::TransitioningOverview => true,
             OverlayState::Open => {
                 if !self
                     .scroll_spring
                     .is_settled(SCROLL_SETTLE_POS_EPS, SCROLL_SETTLE_VEL_EPS)
+                {
+                    return true;
+                }
+                self.card_springs
+                    .iter()
+                    .any(|s| !s.is_settled(SETTLE_POS_EPS, SETTLE_VEL_EPS))
+            }
+            OverlayState::Overview => {
+                if !self
+                    .overview_relayout_spring
+                    .is_settled(SETTLE_POS_EPS, SETTLE_VEL_EPS)
                 {
                     return true;
                 }
@@ -573,6 +832,10 @@ impl OverlayController {
         self.card_window_ids = card_window_ids;
         self.outgoing_window_id = outgoing_window_id.filter(|&id| id != 0);
         self.transition_target_index = None;
+        self.overview_all_source_sizes.clear();
+        self.overview_filtered_indices.clear();
+        self.overview_slots.clear();
+        self.overview_transition_target = None;
         self.selected_index = if card_count == 0 {
             None
         } else {
@@ -696,7 +959,11 @@ impl OverlayController {
                 self.sync_card_emphasis_targets();
                 ToggleTransition::ReversedMidFlight
             }
-            OverlayState::Transitioning => {
+            OverlayState::Transitioning
+            | OverlayState::OpeningOverview
+            | OverlayState::Overview
+            | OverlayState::ClosingOverview
+            | OverlayState::TransitioningOverview => {
                 self.reset_to_hidden_clean();
                 ToggleTransition::CanceledDualSwapToHidden
             }
@@ -760,7 +1027,12 @@ impl OverlayController {
                 self.reveal_selected_card_in_scroll();
                 AltTabStepOutcome::SteppedSelection
             }
-            OverlayState::Hidden | OverlayState::Transitioning => {
+            OverlayState::Hidden
+            | OverlayState::Transitioning
+            | OverlayState::OpeningOverview
+            | OverlayState::Overview
+            | OverlayState::ClosingOverview
+            | OverlayState::TransitioningOverview => {
                 let sizes = std::mem::take(&mut self.base_thumb_sizes);
                 let ids = std::mem::take(&mut self.card_window_ids);
                 let out_id = self.outgoing_window_id;
@@ -825,9 +1097,164 @@ impl OverlayController {
                 self.slide_spring.set_target(0.0);
                 CancelOutcome::StartClosing { was_idle }
             }
-            OverlayState::Hidden | OverlayState::Closing | OverlayState::Transitioning => {
-                CancelOutcome::Ignored
-            }
+            OverlayState::Hidden
+            | OverlayState::Closing
+            | OverlayState::Transitioning
+            | OverlayState::OpeningOverview
+            | OverlayState::Overview
+            | OverlayState::ClosingOverview
+            | OverlayState::TransitioningOverview => CancelOutcome::Ignored,
+        }
+    }
+
+    /// Enters GNOME-Style Overview (`OpeningOverview -> Overview`), computing the centered
+    /// Workspace Card, Search Pill bar, and inner 2D spread layout, and arming the `k = 200.0` spring.
+    pub fn begin_overview(&mut self, source_sizes: &[Option<(i32, i32)>]) {
+        self.reset_to_hidden_clean();
+        self.overview_workspace_rect =
+            compute_overview_workspace_rect(self.viewport_w_dip, self.viewport_h_dip);
+        self.overview_search_bar_rect =
+            compute_overview_search_bar_rect(self.viewport_w_dip, self.overview_workspace_rect);
+        self.overview_all_source_sizes = source_sizes.to_vec();
+        self.overview_filtered_indices = (0..source_sizes.len()).collect();
+        self.overview_slots = compute_overview_spread_layout(
+            self.overview_workspace_rect,
+            source_sizes,
+            OverviewGridConfig::default(),
+        );
+        let count = source_sizes.len();
+        self.selected_index = if count == 0 { None } else { Some(0) };
+        self.hovered_index = None;
+
+        self.card_springs.clear();
+        self.card_springs.reserve(count);
+        let focused_card = self.overview_focused_card_index();
+        let emphasis_cfg = card_emphasis_spring_config();
+        for idx in 0..count {
+            let mut sp = Spring::new(emphasis_cfg, 0.0);
+            sp.set_target(target_overview_emphasis(idx, focused_card));
+            self.card_springs.push(sp);
+        }
+
+        self.overview_spring = Spring::new(overview_open_spring_config(), 0.0);
+        self.overview_spring.set_target(1.0);
+        self.overview_relayout_spring = Spring::new(overview_relayout_spring_config(), 1.0);
+        self.state = OverlayState::OpeningOverview;
+    }
+
+    /// Updates the filtered card set for live search and triggers a smooth centered re-layout
+    /// inside the Workspace Card (`overview_relayout_spring: 0.0 -> 1.0`).
+    pub fn apply_overview_filter(&mut self, matching_card_indices: Vec<usize>) {
+        if !self.state.is_overview_interactive() {
+            return;
+        }
+        let prev_focused_card = self.overview_focused_card_index();
+        self.hovered_index = None;
+
+        let filtered_sizes: Vec<Option<(i32, i32)>> = matching_card_indices
+            .iter()
+            .map(|&card_idx| {
+                self.overview_all_source_sizes
+                    .get(card_idx)
+                    .copied()
+                    .flatten()
+            })
+            .collect();
+
+        self.overview_filtered_indices = matching_card_indices;
+        self.overview_slots = compute_overview_spread_layout(
+            self.overview_workspace_rect,
+            &filtered_sizes,
+            OverviewGridConfig::default(),
+        );
+
+        self.selected_index = if self.overview_filtered_indices.is_empty() {
+            None
+        } else if let Some(prev_card) = prev_focused_card {
+            self.overview_filtered_indices
+                .iter()
+                .position(|&idx| idx == prev_card)
+                .or(Some(0))
+        } else {
+            Some(0)
+        };
+
+        self.overview_relayout_spring = Spring::new(overview_relayout_spring_config(), 0.0);
+        self.overview_relayout_spring.set_target(1.0);
+        self.sync_overview_emphasis_targets();
+    }
+
+    /// Smoothly closes Fullscreen Overview (`OpeningOverview | Overview -> ClosingOverview`).
+    pub fn close_overview(&mut self) -> bool {
+        if !self.state.is_overview_interactive() {
+            return false;
+        }
+        self.hovered_index = None;
+        for sp in &mut self.card_springs {
+            sp.set_target(0.0);
+        }
+        self.overview_spring.set_target(0.0);
+        self.state = OverlayState::ClosingOverview;
+        true
+    }
+
+    /// Smoothly reverses an in-flight `ClosingOverview` back to `OpeningOverview`.
+    pub fn reopen_overview_from_closing(&mut self) -> bool {
+        if self.state != OverlayState::ClosingOverview {
+            return false;
+        }
+        self.state = OverlayState::OpeningOverview;
+        self.overview_spring.set_target(1.0);
+        self.sync_overview_emphasis_targets();
+        true
+    }
+
+    pub fn set_overview_hovered_index(&mut self, new_hover: Option<usize>) -> bool {
+        let clamped = new_hover.filter(|&i| i < self.overview_slots.len());
+        if self.hovered_index == clamped {
+            return false;
+        }
+        self.hovered_index = clamped;
+        self.sync_overview_emphasis_targets();
+        true
+    }
+
+    pub fn navigate_overview(&mut self, direction: GridDirection) -> bool {
+        if !self.state.is_overview_interactive() {
+            return false;
+        }
+        self.hovered_index = None;
+        let next = navigate_overview_grid(&self.overview_slots, self.selected_index, direction);
+        if next.is_none() {
+            return false;
+        }
+        self.selected_index = next;
+        self.sync_overview_emphasis_targets();
+        true
+    }
+
+    pub fn begin_overview_transition(&mut self, incoming_card_index: usize) -> Option<usize> {
+        if !self.state.is_overview_interactive()
+            || incoming_card_index >= self.overview_all_source_sizes.len()
+        {
+            return None;
+        }
+        self.selected_index = self
+            .overview_filtered_indices
+            .iter()
+            .position(|&idx| idx == incoming_card_index);
+        self.hovered_index = None;
+        self.overview_transition_target = Some(incoming_card_index);
+        self.overview_transition_spring = Spring::new(overview_select_spring_config(), 0.0);
+        self.overview_transition_spring.set_target(1.0);
+        self.state = OverlayState::TransitioningOverview;
+        Some(incoming_card_index)
+    }
+
+    fn sync_overview_emphasis_targets(&mut self) {
+        let focused_card = self.overview_focused_card_index();
+        for (card_idx, sp) in self.card_springs.iter_mut().enumerate() {
+            sp.set_target(target_overview_emphasis(card_idx, focused_card));
         }
     }
 
@@ -836,11 +1263,18 @@ impl OverlayController {
         self.slide_spring = Spring::new(strip_slide_spring_config(), 0.0);
         self.scroll_spring = Spring::new(smooth_scroll_spring_config(), 0.0);
         self.transition_spring = Spring::new(dual_swap_spring_config(), 0.0);
+        self.overview_spring = Spring::new(overview_open_spring_config(), 0.0);
+        self.overview_relayout_spring = Spring::new(overview_relayout_spring_config(), 1.0);
+        self.overview_transition_spring = Spring::new(overview_select_spring_config(), 0.0);
         self.card_springs.clear();
         self.base_thumb_sizes.clear();
         self.card_window_ids.clear();
+        self.overview_all_source_sizes.clear();
+        self.overview_filtered_indices.clear();
+        self.overview_slots.clear();
         self.outgoing_window_id = None;
         self.transition_target_index = None;
+        self.overview_transition_target = None;
         self.emphases_scratch.clear();
         self.selected_index = None;
         self.hovered_index = None;
@@ -849,6 +1283,88 @@ impl OverlayController {
     fn tick(&mut self, dt: f32) -> TickOutcome {
         if !self.has_active_animation() {
             return TickOutcome::Idle;
+        }
+
+        if self.state == OverlayState::TransitioningOverview {
+            self.overview_transition_spring.step(dt);
+            let t = self.overview_transition_spring.position();
+            if t >= DUAL_SWAP_COMPLETE_PROGRESS
+                || self
+                    .overview_transition_spring
+                    .is_settled(DUAL_SWAP_SETTLE_POS_EPS, SETTLE_VEL_EPS)
+            {
+                let incoming_index = self.overview_transition_target;
+                self.reset_to_hidden_clean();
+                return TickOutcome::CompletedOverviewTransition { incoming_index };
+            }
+            return TickOutcome::AnimatingOverviewTransition(t);
+        }
+
+        if matches!(
+            self.state,
+            OverlayState::OpeningOverview
+                | OverlayState::Overview
+                | OverlayState::ClosingOverview
+        ) {
+            if matches!(
+                self.state,
+                OverlayState::OpeningOverview | OverlayState::ClosingOverview
+            ) {
+                self.overview_spring.step(dt);
+            }
+
+            self.overview_relayout_spring.step(dt);
+            if self
+                .overview_relayout_spring
+                .is_settled(SETTLE_POS_EPS, SETTLE_VEL_EPS)
+            {
+                self.overview_relayout_spring.snap_to_target();
+            }
+
+            for sp in &mut self.card_springs {
+                sp.step(dt);
+                if sp.is_settled(SETTLE_POS_EPS, SETTLE_VEL_EPS) {
+                    sp.snap_to_target();
+                }
+            }
+
+            return match self.state {
+                OverlayState::ClosingOverview => {
+                    if self
+                        .overview_spring
+                        .is_settled(SETTLE_POS_EPS, SETTLE_VEL_EPS)
+                    {
+                        self.reset_to_hidden_clean();
+                        TickOutcome::SettledOverviewHidden
+                    } else {
+                        TickOutcome::AnimatingOverview(self.overview_spring.position())
+                    }
+                }
+                OverlayState::OpeningOverview => {
+                    if self
+                        .overview_spring
+                        .is_settled(SETTLE_POS_EPS, SETTLE_VEL_EPS)
+                    {
+                        self.overview_spring.snap_to_target();
+                        self.state = OverlayState::Overview;
+                        if self.has_active_animation() {
+                            TickOutcome::AnimatingOverview(1.0)
+                        } else {
+                            TickOutcome::SettledOverview
+                        }
+                    } else {
+                        TickOutcome::AnimatingOverview(self.overview_spring.position())
+                    }
+                }
+                OverlayState::Overview => {
+                    if self.has_active_animation() {
+                        TickOutcome::AnimatingOverview(1.0)
+                    } else {
+                        TickOutcome::SettledOverview
+                    }
+                }
+                _ => TickOutcome::Idle,
+            };
         }
 
         if self.state == OverlayState::Transitioning {
@@ -914,7 +1430,12 @@ impl OverlayController {
                     TickOutcome::SettledOpen
                 }
             }
-            OverlayState::Hidden | OverlayState::Transitioning => TickOutcome::Idle,
+            OverlayState::Hidden
+            | OverlayState::Transitioning
+            | OverlayState::OpeningOverview
+            | OverlayState::Overview
+            | OverlayState::ClosingOverview
+            | OverlayState::TransitioningOverview => TickOutcome::Idle,
         }
     }
 }
@@ -988,18 +1509,50 @@ struct ActiveDualSwap {
     incoming_end_px: RECT,
 }
 
-/// Top-level Milestone 1.5 shell runtime owning floating preview thumbnails, Stage-Manager
-/// Dual-Swap state, `WH_KEYBOARD_LL` hook, global hotkeys, GPU pipeline, and permanent `rcWork` HWND.
+/// Snapshot of an Overview card's starting geometry and searchable metadata inside `rcWork`.
+#[derive(Debug, Clone)]
+struct OverviewCardStart {
+    start_rect_px: RECT,
+    relayout_from_px: RECT,
+    was_visible_before_filter: bool,
+    is_minimized: bool,
+    search_title_lower: String,
+    search_class_lower: String,
+}
+
+/// Active GNOME-Style Overview window-selection zoom (`TransitioningOverview`) running inside
+/// the permanent `rcWork` overlay.
+struct ActiveOverviewTransition {
+    incoming_index: usize,
+    incoming_hwnd: HWND,
+    start_rects_px: Vec<RECT>,
+    start_opacities: Vec<u8>,
+    incoming_end_px: RECT,
+    start_canvas_alpha: f32,
+    workspace_rect_dip: D2D_RECT_F,
+}
+
+/// Top-level shell runtime owning floating preview thumbnails, Stage-Manager Dual-Swap,
+/// GNOME-Style Overview, `WH_KEYBOARD_LL` hook, global hotkeys, GPU pipeline,
+/// and permanent `rcWork` HWND.
 ///
 /// Field declaration order guarantees safe RAII teardown:
-/// DWM thumbnails unregister -> keyboard hook unhooks -> hotkeys unregister ->
-/// GPU/DirectComposition detaches -> HWND destroys -> COM uninitializes.
+/// temporary overview nav/search hotkeys & DWM thumbnails unregister -> keyboard hook unhooks ->
+/// persistent hotkeys unregister -> GPU/DirectComposition detaches -> HWND destroys -> COM uninitializes.
 pub struct ShellApp {
     controller: OverlayController,
     cards: Vec<SwitcherCard>,
     dual_swap: Option<ActiveDualSwap>,
     captured_outgoing: Option<(HWND, RECT)>,
     layouts_buf: Vec<CardLayoutDip>,
+    overview_starts: Vec<OverviewCardStart>,
+    overview_items_buf: Vec<OverviewRenderItem>,
+    overview_search_query: String,
+    overview_search_utf16: Vec<u16>,
+    overview_transition: Option<ActiveOverviewTransition>,
+    overview_transition_rects_buf: Vec<RECT>,
+    overview_transition_opacities_buf: Vec<u8>,
+    overview_nav_hotkeys: Option<OverviewNavHotkeysGuard>,
     last_pointer_dip: Option<(f32, f32)>,
     z_order_dirty_from_commit: bool,
     perf_tracker: Option<AnimPerfTracker>,
@@ -1030,7 +1583,10 @@ impl ShellApp {
         let keyboard_hook = KeyboardHookGuard::install(window.hwnd())?;
 
         let mut controller = OverlayController::new();
-        controller.set_viewport_height_dip(renderer.viewport_height_dip());
+        controller.set_viewport_size_dip(
+            renderer.viewport_width_dip(),
+            renderer.viewport_height_dip(),
+        );
 
         Ok(Self {
             controller,
@@ -1038,6 +1594,14 @@ impl ShellApp {
             dual_swap: None,
             captured_outgoing: None,
             layouts_buf: Vec::new(),
+            overview_starts: Vec::new(),
+            overview_items_buf: Vec::new(),
+            overview_search_query: String::new(),
+            overview_search_utf16: Vec::new(),
+            overview_transition: None,
+            overview_transition_rects_buf: Vec::new(),
+            overview_transition_opacities_buf: Vec::new(),
+            overview_nav_hotkeys: None,
             last_pointer_dip: None,
             z_order_dirty_from_commit: false,
             perf_tracker: None,
@@ -1051,7 +1615,7 @@ impl ShellApp {
 
     pub fn run(&mut self) -> Result<(), String> {
         tracing::info!(
-            "lyco-shell ready (Floating Dock + Stage-Manager Dual-Swap). Alt+Tab / hover / scroll / click to switch, Ctrl+Shift+Alt+Space to test toggle, Ctrl+Shift+Alt+Q to quit."
+            "lyco-shell ready (Floating Dock + Dual-Swap + Fullscreen Overview). Alt+Tab to switch, Ctrl+Shift+Alt+O for Overview, Ctrl+Shift+Alt+Space to test dock, Ctrl+Shift+Alt+Q to quit."
         );
 
         let mut running = true;
@@ -1148,12 +1712,51 @@ impl ShellApp {
                     self.finish_vsync_segment("completed_dual_swap", &mut last_frame_time);
                     self.finish_dual_swap_and_hide()?;
                 }
+                TickOutcome::AnimatingOverview(progress) => {
+                    let _ = self.render_overview_step(progress, true)?;
+                    self.record_vsync_frame();
+                }
+                TickOutcome::SettledOverview => {
+                    let _ = self.render_overview_step(1.0, true)?;
+                    self.record_vsync_frame();
+                    self.finish_vsync_segment("settled_overview", &mut last_frame_time);
+                    tracing::debug!(
+                        cards = self.cards.len(),
+                        focus = ?self.controller.focus_index(),
+                        "Overview springs settled; render loop stopped (0% CPU/GPU)"
+                    );
+                }
+                TickOutcome::SettledOverviewHidden => {
+                    self.finish_vsync_segment("settled_overview_hidden", &mut last_frame_time);
+                    // Render 1 final exact `t = 0.0` frame (fullscreen wallpaper radius 0.0,
+                    // windows locked at exact `DWMWA_EXTENDED_FRAME_BOUNDS`) before `SW_HIDE`
+                    // so handoff back to the real desktop is 100% seamless without flicker.
+                    let _ = self.render_overview_final_close_frame()?;
+                    self.window.hide();
+                    self.clear_overview_runtime_state();
+                    self.clear_cards_and_thumbnails();
+                    self.last_pointer_dip = None;
+
+                    let _ = self.renderer.render_frame(0.0, &[], &[], None, None, false)?;
+                    tracing::debug!(
+                        "Overview settled in Hidden state; locked t=0.0 -> SW_HIDE, thumbnails unregistered, 0% CPU/GPU"
+                    );
+                }
+                TickOutcome::AnimatingOverviewTransition(t) => {
+                    let _ = self.render_active_overview_transition_step(t, true)?;
+                    self.record_vsync_frame();
+                }
+                TickOutcome::CompletedOverviewTransition { .. } => {
+                    self.finish_vsync_segment("completed_overview_transition", &mut last_frame_time);
+                    self.finish_overview_transition_and_hide()?;
+                }
                 TickOutcome::Idle => {
                     self.finish_vsync_segment("idle", &mut last_frame_time);
                 }
             }
         }
 
+        self.clear_overview_runtime_state();
         self.dual_swap = None;
         self.clear_cards_and_thumbnails();
         Ok(())
@@ -1204,6 +1807,33 @@ impl ShellApp {
             PumpEvent::Hotkey(HotkeyAction::ToggleOverlay) => {
                 self.on_toggle_hotkey(last_frame_time)?;
             }
+            PumpEvent::Hotkey(HotkeyAction::ToggleOverview) => {
+                self.on_overview_toggle_hotkey(last_frame_time)?;
+            }
+            PumpEvent::Hotkey(HotkeyAction::OverviewNavLeft) => {
+                self.on_overview_nav(GridDirection::Left, last_frame_time);
+            }
+            PumpEvent::Hotkey(HotkeyAction::OverviewNavRight) => {
+                self.on_overview_nav(GridDirection::Right, last_frame_time);
+            }
+            PumpEvent::Hotkey(HotkeyAction::OverviewNavUp) => {
+                self.on_overview_nav(GridDirection::Up, last_frame_time);
+            }
+            PumpEvent::Hotkey(HotkeyAction::OverviewNavDown) => {
+                self.on_overview_nav(GridDirection::Down, last_frame_time);
+            }
+            PumpEvent::Hotkey(HotkeyAction::OverviewConfirm) => {
+                self.on_overview_confirm(last_frame_time)?;
+            }
+            PumpEvent::Hotkey(HotkeyAction::OverviewCancel) => {
+                self.on_overview_escape(last_frame_time);
+            }
+            PumpEvent::Hotkey(HotkeyAction::OverviewSearchChar(ch)) => {
+                self.on_overview_search_char(ch, last_frame_time);
+            }
+            PumpEvent::Hotkey(HotkeyAction::OverviewSearchBackspace) => {
+                self.on_overview_search_backspace(last_frame_time);
+            }
             PumpEvent::Switcher(SwitcherEvent::AltTabStep { reverse }) => {
                 self.on_alt_tab_step(reverse, last_frame_time)?;
             }
@@ -1212,6 +1842,9 @@ impl ShellApp {
             }
             PumpEvent::Switcher(SwitcherEvent::AltTabCancel) => {
                 self.on_alt_tab_cancel(last_frame_time);
+            }
+            PumpEvent::Switcher(SwitcherEvent::OverviewSuperClose) => {
+                self.begin_close_overview(last_frame_time);
             }
             PumpEvent::Mouse(mouse_event) => {
                 self.on_mouse_event(mouse_event, last_frame_time)?;
@@ -1226,6 +1859,10 @@ impl ShellApp {
         event: MouseEvent,
         last_frame_time: &mut Option<Instant>,
     ) -> Result<(), String> {
+        if self.controller.state().is_overview_interactive() {
+            return self.on_overview_mouse_event(event, last_frame_time);
+        }
+
         if !matches!(
             self.controller.state(),
             OverlayState::Opening | OverlayState::Open
@@ -1290,6 +1927,14 @@ impl ShellApp {
     }
 
     fn refresh_hover_under_stationary_pointer(&mut self) {
+        if self.controller.state().is_overview_interactive() {
+            if let Some((x_dip, y_dip)) = self.last_pointer_dip {
+                let hit = hit_test_overview_grid(self.controller.overview_slots(), x_dip, y_dip);
+                self.controller.set_overview_hovered_index(hit);
+            }
+            return;
+        }
+
         if matches!(
             self.controller.state(),
             OverlayState::Opening | OverlayState::Open
@@ -1344,6 +1989,7 @@ impl ShellApp {
                 self.finish_vsync_segment("canceled_dual_swap", last_frame_time);
                 keyboard_hook::notify_overlay_closing();
                 self.window.hide();
+                self.clear_overview_runtime_state();
                 self.dual_swap = None;
                 self.clear_cards_and_thumbnails();
             }
@@ -1357,6 +2003,21 @@ impl ShellApp {
         reverse: bool,
         last_frame_time: &mut Option<Instant>,
     ) -> Result<(), String> {
+        // Switching from Overview directly into Alt+Tab Floating Dock cleanly drops Overview state.
+        if self.controller.state().is_overview_mode() {
+            tracing::info!("Alt+Tab pressed during Overview; switching cleanly to floating dock");
+            self.clear_overview_runtime_state();
+            if self.perf_tracker.as_ref().is_some_and(|t| t.frame_count > 0) {
+                self.finish_vsync_segment("interrupted_overview", last_frame_time);
+            }
+            let (base_sizes, card_ids, out_id) = self.capture_and_populate_strip();
+            self.controller
+                .begin_alt_tab_from_hidden(base_sizes, card_ids, out_id, reverse);
+            self.present_initial_strip_frame_and_show()?;
+            self.begin_vsync_segment("strip_open", last_frame_time);
+            return Ok(());
+        }
+
         // Interruption mid-Dual-Swap: cleanly drop Dual-Swap state, re-enumerate strip thumbnails
         // inside the permanent `rcWork` overlay (zero ResizeBuffers), and enter `Opening`.
         if self.controller.state() == OverlayState::Transitioning {
@@ -1436,6 +2097,9 @@ impl ShellApp {
     }
 
     fn on_alt_tab_commit(&mut self, last_frame_time: &mut Option<Instant>) -> Result<(), String> {
+        if self.controller.state().is_overview_mode() {
+            return Ok(());
+        }
         keyboard_hook::notify_overlay_closing();
         self.last_pointer_dip = None;
 
@@ -1744,6 +2408,10 @@ impl ShellApp {
     }
 
     fn on_alt_tab_cancel(&mut self, last_frame_time: &mut Option<Instant>) {
+        if self.controller.state().is_overview_interactive() {
+            self.on_overview_escape(last_frame_time);
+            return;
+        }
         keyboard_hook::notify_overlay_closing();
         self.last_pointer_dip = None;
 
@@ -1753,6 +2421,699 @@ impl ShellApp {
                 self.begin_vsync_segment("strip_close", last_frame_time);
             }
         }
+    }
+
+    fn on_overview_toggle_hotkey(
+        &mut self,
+        last_frame_time: &mut Option<Instant>,
+    ) -> Result<(), String> {
+        match self.controller.state() {
+            OverlayState::Hidden => {
+                self.open_overview_session(true, last_frame_time)?;
+            }
+            OverlayState::OpeningOverview | OverlayState::Overview => {
+                self.begin_close_overview(last_frame_time);
+            }
+            OverlayState::ClosingOverview => {
+                if self.controller.reopen_overview_from_closing() {
+                    self.overview_nav_hotkeys = Some(OverviewNavHotkeysGuard::register());
+                    keyboard_hook::notify_overview_active(true);
+                    tracing::debug!("Reversed ClosingOverview back into OpeningOverview");
+                }
+            }
+            OverlayState::Opening | OverlayState::Open | OverlayState::Closing => {
+                // Cleanly switch from Floating Dock straight into Overview.
+                if self.perf_tracker.as_ref().is_some_and(|t| t.frame_count > 0) {
+                    self.finish_vsync_segment("switched_strip_to_overview", last_frame_time);
+                }
+                self.open_overview_session(false, last_frame_time)?;
+            }
+            OverlayState::Transitioning | OverlayState::TransitioningOverview => {
+                // Avoid interrupting a mid-flight activation handoff.
+            }
+        }
+        Ok(())
+    }
+
+    fn open_overview_session(
+        &mut self,
+        sync_work_area: bool,
+        last_frame_time: &mut Option<Instant>,
+    ) -> Result<(), String> {
+        if sync_work_area {
+            self.sync_work_area_while_hidden()?;
+        }
+        self.renderer.refresh_wallpaper_cache();
+
+        self.dual_swap = None;
+        self.clear_overview_runtime_state();
+        self.clear_cards_and_thumbnails();
+        self.layouts_buf.clear();
+        self.last_pointer_dip = None;
+
+        let dest_hwnd = self.window.hwnd();
+        let pl = self.window.placement();
+        let work = pl.monitor_work_rect;
+        let work_w_px = pl.width_px as i32;
+        let work_h_px = pl.height_px as i32;
+        let dpi_scale = self.renderer.dpi_scale();
+
+        let entries = enumerate_switcher_windows(dest_hwnd);
+        self.cards = entries
+            .into_iter()
+            .take(MAX_SWITCHER_CARDS)
+            .map(|entry| SwitcherCard {
+                entry,
+                thumbnail: None,
+            })
+            .collect();
+
+        // Register DWM thumbnails in REVERSE Z-order (backmost -> frontmost / index 0 last)
+        // because DWM composites the most recently registered thumbnail on top.
+        // `self.cards` keeps its original front-to-back order so the grid layout stays unchanged.
+        for idx in (0..self.cards.len()).rev() {
+            let hwnd = self.cards[idx].entry.hwnd;
+            self.cards[idx].thumbnail = DwmThumbnail::register(dest_hwnd, hwnd);
+        }
+
+        let source_sizes: Vec<Option<(i32, i32)>> = self
+            .cards
+            .iter()
+            .map(|card| {
+                card.thumbnail
+                    .as_ref()
+                    .and_then(DwmThumbnail::source_size)
+                    .or_else(|| {
+                        if card.entry.is_minimized {
+                            None
+                        } else {
+                            let rc = get_window_target_rect(card.entry.hwnd, work);
+                            let w = rc.right - rc.left;
+                            let h = rc.bottom - rc.top;
+                            (w > 0 && h > 0).then_some((w, h))
+                        }
+                    })
+            })
+            .collect();
+
+        self.controller.set_viewport_size_dip(
+            self.renderer.viewport_width_dip(),
+            self.renderer.viewport_height_dip(),
+        );
+        self.controller.begin_overview(&source_sizes);
+
+        self.overview_starts.clear();
+        self.overview_starts.reserve(self.cards.len());
+        for (idx, card) in self.cards.iter().enumerate() {
+            let slot_thumb_px = self
+                .controller
+                .overview_slots()
+                .get(idx)
+                .map(|s| rect_f_to_physical_rect(s.thumb_rect, dpi_scale))
+                .unwrap_or_default();
+            let start_rect_px = if card.entry.is_minimized {
+                minimized_start_rect_px(slot_thumb_px, work_w_px, work_h_px)
+            } else {
+                let screen_rc = get_window_target_rect(card.entry.hwnd, work);
+                screen_rect_to_overlay_client(screen_rc, work.left, work.top)
+            };
+            self.overview_starts.push(OverviewCardStart {
+                start_rect_px,
+                relayout_from_px: slot_thumb_px,
+                was_visible_before_filter: true,
+                is_minimized: card.entry.is_minimized,
+                search_title_lower: card.entry.title.to_lowercase(),
+                search_class_lower: query_window_class_name_lower(card.entry.hwnd),
+            });
+        }
+
+        self.overview_nav_hotkeys = Some(OverviewNavHotkeysGuard::register());
+        keyboard_hook::notify_overview_active(true);
+
+        let _ = self.render_overview_step(0.0, false)?;
+        self.window.show_no_activate();
+
+        tracing::info!(
+            cards = self.cards.len(),
+            "Opened GNOME-Style Overview"
+        );
+        self.begin_vsync_segment("overview_open", last_frame_time);
+        Ok(())
+    }
+
+    fn on_overview_escape(&mut self, last_frame_time: &mut Option<Instant>) {
+        if !self.controller.state().is_overview_interactive() {
+            return;
+        }
+        if !self.overview_search_query.is_empty() {
+            self.overview_search_query.clear();
+            self.apply_overview_search_filter(last_frame_time);
+        } else {
+            self.begin_close_overview(last_frame_time);
+        }
+    }
+
+    fn on_overview_search_char(&mut self, ch: char, last_frame_time: &mut Option<Instant>) {
+        if !self.controller.state().is_overview_interactive() {
+            return;
+        }
+        if self.overview_search_query.chars().count() >= MAX_OVERVIEW_SEARCH_LEN {
+            return;
+        }
+        if ch == ' '
+            && (self.overview_search_query.is_empty() || self.overview_search_query.ends_with(' '))
+        {
+            return;
+        }
+        self.overview_search_query.push(ch);
+        self.apply_overview_search_filter(last_frame_time);
+    }
+
+    fn on_overview_search_backspace(&mut self, last_frame_time: &mut Option<Instant>) {
+        if !self.controller.state().is_overview_interactive() {
+            return;
+        }
+        if self.overview_search_query.pop().is_some() {
+            self.apply_overview_search_filter(last_frame_time);
+        }
+    }
+
+    fn apply_overview_search_filter(&mut self, last_frame_time: &mut Option<Instant>) {
+        let was_animating = self.controller.has_active_animation();
+        let progress = self.controller.overview_progress();
+        let dpi_scale = self.renderer.dpi_scale();
+
+        // Snapshot each card's instantaneous on-screen rect & visibility BEFORE changing filter.
+        self.build_overview_render_items(progress);
+        for (card_idx, item) in self.overview_items_buf.iter().enumerate() {
+            if let Some(start) = self.overview_starts.get_mut(card_idx) {
+                start.relayout_from_px = item.thumb_rect_px;
+                start.was_visible_before_filter = item.visible;
+            }
+        }
+
+        let query = self.overview_search_query.as_str();
+        let matching_indices: Vec<usize> = self
+            .overview_starts
+            .iter()
+            .enumerate()
+            .filter(|(_, meta)| {
+                matches_overview_search(&meta.search_title_lower, &meta.search_class_lower, query)
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+
+        self.overview_search_utf16.clear();
+        self.overview_search_utf16
+            .extend(self.overview_search_query.encode_utf16());
+
+        self.last_pointer_dip = None;
+        self.controller.apply_overview_filter(matching_indices);
+
+        // For cards re-appearing from hidden (e.g. after Backspace), start them slightly scaled
+        // down around their new centered slot so they glide cleanly into place.
+        let filtered = self.controller.overview_filtered_indices();
+        let slots = self.controller.overview_slots();
+        for (vis_idx, &card_idx) in filtered.iter().enumerate() {
+            if let (Some(start), Some(slot)) = (
+                self.overview_starts.get_mut(card_idx),
+                slots.get(vis_idx),
+            ) {
+                if !start.was_visible_before_filter {
+                    let reappear_dip =
+                        scale_rect_around_center(slot.thumb_rect, OVERVIEW_REAPPEAR_START_SCALE);
+                    start.relayout_from_px = rect_f_to_physical_rect(reappear_dip, dpi_scale);
+                }
+            }
+        }
+
+        tracing::debug!(
+            query = %self.overview_search_query,
+            matches = self.controller.overview_filtered_indices().len(),
+            total = self.cards.len(),
+            "Updated GNOME Overview live search filter"
+        );
+
+        if !was_animating && self.controller.has_active_animation() {
+            self.begin_vsync_segment("overview_filter", last_frame_time);
+        }
+    }
+
+    fn begin_close_overview(&mut self, last_frame_time: &mut Option<Instant>) {
+        if !self.controller.state().is_overview_interactive() {
+            return;
+        }
+        let was_idle = !self.controller.has_active_animation();
+        self.overview_nav_hotkeys = None;
+        // Keep `OVERVIEW_ACTIVE = true` throughout `ClosingOverview` so Start Menu stays blocked
+        // until `SettledOverviewHidden` hides the overlay.
+        self.last_pointer_dip = None;
+
+        if self.controller.close_overview() {
+            tracing::debug!("Closing GNOME Overview smoothly");
+            if was_idle {
+                self.begin_vsync_segment("overview_close", last_frame_time);
+            }
+        }
+    }
+
+    fn on_overview_nav(
+        &mut self,
+        direction: GridDirection,
+        last_frame_time: &mut Option<Instant>,
+    ) {
+        if !self.controller.state().is_overview_interactive() {
+            return;
+        }
+        let was_animating = self.controller.has_active_animation();
+        self.last_pointer_dip = None;
+        if self.controller.navigate_overview(direction) && !was_animating {
+            self.begin_vsync_segment("overview_nav", last_frame_time);
+        }
+    }
+
+    fn on_overview_confirm(
+        &mut self,
+        last_frame_time: &mut Option<Instant>,
+    ) -> Result<(), String> {
+        if !self.controller.state().is_overview_interactive() {
+            return Ok(());
+        }
+        let target_card = self
+            .controller
+            .overview_focused_card_index()
+            .or_else(|| self.controller.overview_card_index_for_slot(0));
+        if let Some(incoming_index) = target_card {
+            self.start_overview_transition(incoming_index, last_frame_time)?;
+        } else if self.cards.is_empty() {
+            self.begin_close_overview(last_frame_time);
+        }
+        Ok(())
+    }
+
+    fn on_overview_mouse_event(
+        &mut self,
+        event: MouseEvent,
+        last_frame_time: &mut Option<Instant>,
+    ) -> Result<(), String> {
+        let was_animating = self.controller.has_active_animation();
+        let dpi_scale = self.renderer.dpi_scale();
+
+        match event {
+            MouseEvent::Move { x_px, y_px } => {
+                let x_dip = (x_px as f32) / dpi_scale;
+                let y_dip = (y_px as f32) / dpi_scale;
+                self.last_pointer_dip = Some((x_dip, y_dip));
+
+                if !was_animating {
+                    let hit =
+                        hit_test_overview_grid(self.controller.overview_slots(), x_dip, y_dip);
+                    self.controller.set_overview_hovered_index(hit);
+                }
+            }
+            MouseEvent::Leave => {
+                self.last_pointer_dip = None;
+                self.controller.set_overview_hovered_index(None);
+            }
+            MouseEvent::LeftDown { x_px, y_px } => {
+                let x_dip = (x_px as f32) / dpi_scale;
+                let y_dip = (y_px as f32) / dpi_scale;
+                if self.controller.overview_search_bar_rect().contains(x_dip, y_dip) {
+                    return Ok(());
+                }
+                if let Some(clicked_slot) =
+                    hit_test_overview_grid(self.controller.overview_slots(), x_dip, y_dip)
+                {
+                    if let Some(card_idx) = self.controller.overview_card_index_for_slot(clicked_slot)
+                    {
+                        self.start_overview_transition(card_idx, last_frame_time)?;
+                    }
+                } else {
+                    self.begin_close_overview(last_frame_time);
+                }
+                return Ok(());
+            }
+            MouseEvent::Wheel { .. } => {}
+        }
+
+        if !was_animating && self.controller.has_active_animation() {
+            self.begin_vsync_segment("overview_hover", last_frame_time);
+        }
+        Ok(())
+    }
+
+    fn start_overview_transition(
+        &mut self,
+        incoming_index: usize,
+        last_frame_time: &mut Option<Instant>,
+    ) -> Result<(), String> {
+        let Some(incoming_hwnd) = self.cards.get(incoming_index).map(|c| c.entry.hwnd) else {
+            return Ok(());
+        };
+
+        let progress = self.controller.overview_progress();
+        let workspace_rect_dip = rect_f_to_d2d_rect(self.controller.overview_workspace_rect());
+        self.build_overview_render_items(progress);
+        let start_rects_px: Vec<RECT> = self
+            .overview_items_buf
+            .iter()
+            .map(|item| item.thumb_rect_px)
+            .collect();
+        let start_opacities: Vec<u8> = self
+            .overview_items_buf
+            .iter()
+            .map(|item| if item.visible { item.opacity } else { 0 })
+            .collect();
+        let start_canvas_alpha = progress.clamp(0.0, 1.0);
+
+        if incoming_index >= start_rects_px.len() {
+            return Ok(());
+        }
+
+        if self.perf_tracker.as_ref().is_some_and(|t| t.frame_count > 0) {
+            self.finish_vsync_segment("handed_off_to_overview_select", last_frame_time);
+        }
+
+        self.overview_nav_hotkeys = None;
+        self.last_pointer_dip = None;
+
+        let dest_hwnd = self.window.hwnd();
+        let pl = self.window.placement();
+        let work = pl.monitor_work_rect;
+        let viewport_h_px = pl.height_px as i32;
+
+        // Because Overview thumbnails are registered in reverse order (index 0 is topmost in DWM),
+        // any selected window with `incoming_index > 0` sits underneath newer thumbnails.
+        // Re-register only the selected thumbnail so DWM composites it on the topmost layer
+        // above all fading-out sibling thumbnails before animating to its target bounds.
+        if incoming_index != 0 {
+            if let Some(new_thumb) = DwmThumbnail::register(dest_hwnd, incoming_hwnd) {
+                new_thumb.update_dest_rect(start_rects_px[incoming_index], viewport_h_px, u8::MAX);
+                self.cards[incoming_index].thumbnail = Some(new_thumb);
+            }
+        }
+
+        let incoming_target_screen = get_window_target_rect(incoming_hwnd, work);
+        let incoming_end_px =
+            screen_rect_to_overlay_client(incoming_target_screen, work.left, work.top);
+
+        let _ = self.controller.begin_overview_transition(incoming_index);
+        self.overview_transition = Some(ActiveOverviewTransition {
+            incoming_index,
+            incoming_hwnd,
+            start_rects_px,
+            start_opacities,
+            incoming_end_px,
+            start_canvas_alpha,
+            workspace_rect_dip,
+        });
+
+        tracing::info!(
+            incoming_index,
+            ?incoming_hwnd,
+            ?incoming_end_px,
+            "Started GNOME Overview window-selection transition"
+        );
+
+        let _ = self.render_active_overview_transition_step(0.0, false)?;
+        self.begin_vsync_segment("overview_select", last_frame_time);
+        Ok(())
+    }
+
+    fn build_overview_render_items(&mut self, progress: f32) {
+        let scale = self.renderer.dpi_scale();
+        let p = progress.clamp(0.0, 1.0);
+        let relayout_t = self.controller.overview_relayout_progress();
+        let focused_card_idx = self.controller.overview_focused_card_index();
+        let slots = self.controller.overview_slots();
+        let filtered = self.controller.overview_filtered_indices();
+        let count = self
+            .cards
+            .len()
+            .min(self.overview_starts.len())
+            .min(MAX_SWITCHER_CARDS);
+
+        let mut card_to_slot = [None; MAX_SWITCHER_CARDS];
+        for (vis_idx, &card_idx) in filtered.iter().enumerate() {
+            if card_idx < count && vis_idx < slots.len() {
+                card_to_slot[card_idx] = Some(vis_idx);
+            }
+        }
+
+        self.overview_items_buf.clear();
+        self.overview_items_buf.reserve(count);
+
+        for card_idx in 0..count {
+            let Some(vis_idx) = card_to_slot[card_idx] else {
+                self.overview_items_buf.push(OverviewRenderItem {
+                    thumb_rect_px: RECT::default(),
+                    thumb_rect_dip: D2D_RECT_F::default(),
+                    pill_rect_dip: D2D_RECT_F::default(),
+                    opacity: 0,
+                    emphasis: 0.0,
+                    is_selected: false,
+                    visible: false,
+                });
+                continue;
+            };
+
+            let slot = slots[vis_idx];
+            let start = &self.overview_starts[card_idx];
+            let emphasis = self.controller.card_emphasis(card_idx).clamp(0.0, 1.0);
+            let hover_scale = 1.0 + OVERVIEW_HOVER_SCALE_GAIN * emphasis * p;
+            let scaled_thumb_dip = scale_rect_around_center(slot.thumb_rect, hover_scale);
+            let target_thumb_px = rect_f_to_physical_rect(scaled_thumb_dip, scale);
+
+            let grid_rect_px = if relayout_t < 0.9995 {
+                lerp_rect(start.relayout_from_px, target_thumb_px, relayout_t)
+            } else {
+                target_thumb_px
+            };
+            let thumb_rect_px = if progress < 0.9995 {
+                lerp_rect(start.start_rect_px, grid_rect_px, progress)
+            } else {
+                grid_rect_px
+            };
+            let thumb_rect_dip = physical_rect_to_d2d_rect(thumb_rect_px, scale);
+
+            let pill_w = slot.pill_rect.width();
+            let thumb_cx_dip = (thumb_rect_dip.left + thumb_rect_dip.right) * 0.5;
+            let pill_top = thumb_rect_dip.bottom + OVERVIEW_TITLE_GAP_DIP;
+            let pill_rect_dip = D2D_RECT_F {
+                left: thumb_cx_dip - pill_w * 0.5,
+                top: pill_top,
+                right: thumb_cx_dip + pill_w * 0.5,
+                bottom: pill_top + OVERVIEW_TITLE_HEIGHT_DIP,
+            };
+
+            let base_opacity = if start.is_minimized {
+                spring_progress_to_opacity(progress)
+            } else {
+                u8::MAX
+            };
+            let opacity = if !start.was_visible_before_filter && relayout_t < 0.9995 {
+                let fade = relayout_t.clamp(0.0, 1.0);
+                ((f32::from(base_opacity)) * fade).round() as u8
+            } else {
+                base_opacity
+            };
+
+            self.overview_items_buf.push(OverviewRenderItem {
+                thumb_rect_px,
+                thumb_rect_dip,
+                pill_rect_dip,
+                opacity,
+                emphasis,
+                is_selected: focused_card_idx == Some(card_idx),
+                visible: true,
+            });
+        }
+    }
+
+    fn render_overview_step(
+        &mut self,
+        progress: f32,
+        wait_for_vblank: bool,
+    ) -> Result<PresentOutcome, String> {
+        let p = progress.clamp(0.0, 1.0);
+        let ui_alpha = ((p - 0.30) / 0.70).clamp(0.0, 1.0);
+        let workspace_rect_dip = rect_f_to_d2d_rect(self.controller.overview_workspace_rect());
+        let search_bar_rect_dip = rect_f_to_d2d_rect(self.controller.overview_search_bar_rect());
+        let visible_match_count = self.controller.overview_filtered_indices().len();
+        self.build_overview_render_items(progress);
+        self.renderer.render_overview_frame(
+            p,
+            ui_alpha,
+            workspace_rect_dip,
+            search_bar_rect_dip,
+            &self.overview_search_utf16,
+            visible_match_count,
+            &self.cards,
+            &self.overview_items_buf,
+            wait_for_vblank,
+        )
+    }
+
+    /// Renders 1 exact final `t = 0.0` frame before `SW_HIDE` when `ClosingOverview` settles:
+    /// fullscreen wallpaper (`corner_radius = 0.0`), search pill hidden, and every non-minimized
+    /// window locked at its exact `DWMWA_EXTENDED_FRAME_BOUNDS` rect.
+    fn render_overview_final_close_frame(&mut self) -> Result<PresentOutcome, String> {
+        let scale = self.renderer.dpi_scale();
+        let workspace_rect_dip = rect_f_to_d2d_rect(self.controller.overview_workspace_rect());
+        let search_bar_rect_dip = rect_f_to_d2d_rect(self.controller.overview_search_bar_rect());
+        let count = self
+            .cards
+            .len()
+            .min(self.overview_starts.len())
+            .min(MAX_SWITCHER_CARDS);
+
+        self.overview_items_buf.clear();
+        self.overview_items_buf.reserve(count);
+        for card_idx in 0..count {
+            let start = &self.overview_starts[card_idx];
+            let visible = !start.is_minimized;
+            self.overview_items_buf.push(OverviewRenderItem {
+                thumb_rect_px: if visible {
+                    start.start_rect_px
+                } else {
+                    RECT::default()
+                },
+                thumb_rect_dip: if visible {
+                    physical_rect_to_d2d_rect(start.start_rect_px, scale)
+                } else {
+                    D2D_RECT_F::default()
+                },
+                pill_rect_dip: D2D_RECT_F::default(),
+                opacity: if visible { u8::MAX } else { 0 },
+                emphasis: 0.0,
+                is_selected: false,
+                visible,
+            });
+        }
+
+        self.renderer.render_overview_frame(
+            0.0,
+            0.0,
+            workspace_rect_dip,
+            search_bar_rect_dip,
+            &[],
+            count,
+            &self.cards,
+            &self.overview_items_buf,
+            true,
+        )
+    }
+
+    fn render_active_overview_transition_step(
+        &mut self,
+        t: f32,
+        wait_for_vblank: bool,
+    ) -> Result<PresentOutcome, String> {
+        let Some(tr) = &self.overview_transition else {
+            return Ok(PresentOutcome::Presented);
+        };
+
+        let count = self
+            .cards
+            .len()
+            .min(tr.start_rects_px.len())
+            .min(tr.start_opacities.len());
+        self.overview_transition_rects_buf.clear();
+        self.overview_transition_opacities_buf.clear();
+        self.overview_transition_rects_buf.reserve(count);
+        self.overview_transition_opacities_buf.reserve(count);
+
+        for idx in 0..count {
+            if idx == tr.incoming_index {
+                self.overview_transition_rects_buf.push(lerp_rect(
+                    tr.start_rects_px[idx],
+                    tr.incoming_end_px,
+                    t,
+                ));
+                self.overview_transition_opacities_buf.push(u8::MAX);
+            } else {
+                self.overview_transition_rects_buf
+                    .push(tr.start_rects_px[idx]);
+                self.overview_transition_opacities_buf
+                    .push(compute_overview_sibling_opacity(tr.start_opacities[idx], t));
+            }
+        }
+
+        // Zoom the Workspace Card smoothly back to fullscreen `rcWork` (`0.0` at `t = 1.0`)
+        // in lockstep with the critically damped selection spring.
+        let zoom_progress = (tr.start_canvas_alpha * (1.0 - t.clamp(0.0, 1.0))).clamp(0.0, 1.0);
+        self.renderer.render_overview_transition_frame(
+            zoom_progress,
+            tr.workspace_rect_dip,
+            &self.cards,
+            &self.overview_transition_rects_buf,
+            &self.overview_transition_opacities_buf,
+            tr.incoming_index,
+            wait_for_vblank,
+        )
+    }
+
+    fn finish_overview_transition_and_hide(&mut self) -> Result<(), String> {
+        let incoming_hwnd = self.overview_transition.as_ref().map(|t| t.incoming_hwnd);
+
+        // 1. Lock selected window at 100% target rect (t = 1.0), hide all sibling thumbnails,
+        //    and clear the GNOME canvas cleanly.
+        let _ = self.render_active_overview_transition_step(1.0, false)?;
+
+        // 2. Activate real target window underneath our permanent `rcWork` overlay.
+        if let Some(target_hwnd) = incoming_hwnd {
+            let _ = activate_window(target_hwnd, self.window.hwnd());
+            self.z_order_dirty_from_commit = true;
+        }
+
+        // 3. Reuse Milestone 1.5 zero-flicker handoff: wait for `GetForegroundWindow() == incoming_hwnd`
+        //    bounded to at most `MAX_FOREGROUND_HANDOFF_VBLANKS` (6) `DwmFlush()` cycles.
+        let mut total_flushes = 0u32;
+        let mut confirmed_flushes = 0u32;
+        while total_flushes < MAX_FOREGROUND_HANDOFF_VBLANKS {
+            self.renderer.wait_dwm_vblanks(1);
+            total_flushes += 1;
+
+            if let Some(target_hwnd) = incoming_hwnd {
+                if is_foreground_window(target_hwnd) {
+                    confirmed_flushes += 1;
+                    if confirmed_flushes >= MIN_CONFIRMED_FOREGROUND_VBLANKS {
+                        break;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+
+        // 4. `SW_HIDE`, unregister all thumbnails, and return to `Hidden` (0% CPU/GPU).
+        self.window.hide();
+        self.clear_overview_runtime_state();
+        self.clear_cards_and_thumbnails();
+        self.captured_outgoing = None;
+        self.last_pointer_dip = None;
+
+        let _ = self.renderer.render_frame(0.0, &[], &[], None, None, false)?;
+
+        tracing::debug!(
+            ?incoming_hwnd,
+            total_flushes,
+            foreground_confirmed = (confirmed_flushes > 0),
+            "GNOME Overview selection completed (t=1.0 -> foreground confirmed -> SW_HIDE -> unregistered all thumbnails); 0% CPU/GPU"
+        );
+        Ok(())
+    }
+
+    fn clear_overview_runtime_state(&mut self) {
+        keyboard_hook::notify_overview_active(false);
+        self.overview_nav_hotkeys = None;
+        self.overview_transition = None;
+        self.overview_starts.clear();
+        self.overview_items_buf.clear();
+        self.overview_search_query.clear();
+        self.overview_search_utf16.clear();
+        self.overview_transition_rects_buf.clear();
+        self.overview_transition_opacities_buf.clear();
     }
 
     fn activate_card_at(&mut self, index: Option<usize>) {
@@ -1776,8 +3137,10 @@ impl ShellApp {
                     .resize_with_dpi(pl.width_px, pl.height_px, pl.dpi)?;
             }
         }
-        self.controller
-            .set_viewport_height_dip(self.renderer.viewport_height_dip());
+        self.controller.set_viewport_size_dip(
+            self.renderer.viewport_width_dip(),
+            self.renderer.viewport_height_dip(),
+        );
         Ok(())
     }
 
@@ -2287,5 +3650,83 @@ mod tests {
         assert_eq!(hit_test_floating_cards(960.0, 540.0, 0.0, &layouts), None);
         assert_eq!(ctrl.cancel(), CancelOutcome::StartClosing { was_idle: true });
         assert_eq!(ctrl.state(), OverlayState::Closing);
+    }
+
+    #[test]
+    fn overview_lifecycle_navigates_cancels_and_selects_with_zero_overshoot() {
+        let mut ctrl = OverlayController::new();
+        ctrl.set_viewport_size_dip(1920.0, 1040.0);
+
+        let sizes = vec![Some((1920, 1080)); 5];
+        ctrl.begin_overview(&sizes);
+        assert_eq!(ctrl.state(), OverlayState::OpeningOverview);
+        assert_eq!(ctrl.overview_slots().len(), 5);
+        assert_eq!(ctrl.selected_index(), Some(0));
+
+        // Open settles cleanly into `Overview` with critically damped k=200.0.
+        let mut settled = false;
+        for _ in 0..180 {
+            if ctrl.tick(1.0 / 60.0) == TickOutcome::SettledOverview {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled);
+        assert_eq!(ctrl.state(), OverlayState::Overview);
+        assert!(!ctrl.has_active_animation());
+
+        // Keyboard navigation across centered 2D grid (Row 0: [0,1,2], Row 1: [3,4]).
+        assert!(ctrl.navigate_overview(GridDirection::Right));
+        assert_eq!(ctrl.selected_index(), Some(1));
+        assert!(ctrl.navigate_overview(GridDirection::Down));
+        assert!(matches!(ctrl.selected_index(), Some(3) | Some(4)));
+
+        // Live search filtering re-layouts smoothly and preserves card identity mapping.
+        assert!(matches_overview_search("google chrome", "chrome_widgetwin_1", "chr"));
+        assert!(matches_overview_search("lyco-shell - visual studio code", "chrome_widgetwin_1", "lyco code"));
+        assert!(!matches_overview_search("notepad", "notepad", "chrome"));
+
+        ctrl.apply_overview_filter(vec![1, 4]);
+        assert_eq!(ctrl.overview_slots().len(), 2);
+        assert_eq!(ctrl.overview_filtered_indices(), &[1, 4]);
+        assert!(ctrl.has_active_animation());
+        let mut relayout_settled = false;
+        for _ in 0..180 {
+            if ctrl.tick(1.0 / 60.0) == TickOutcome::SettledOverview {
+                relayout_settled = true;
+                break;
+            }
+        }
+        assert!(relayout_settled);
+        assert!((ctrl.overview_relayout_progress() - 1.0).abs() < 1e-3);
+
+        // Close and mid-flight reopen reversal.
+        assert!(ctrl.close_overview());
+        assert_eq!(ctrl.state(), OverlayState::ClosingOverview);
+        let _ = ctrl.tick(1.0 / 60.0);
+        assert!(ctrl.reopen_overview_from_closing());
+        assert_eq!(ctrl.state(), OverlayState::OpeningOverview);
+
+        // Select window 2 -> `TransitioningOverview` settles at t >= 0.999 into `Hidden`.
+        assert_eq!(ctrl.begin_overview_transition(2), Some(2));
+        assert_eq!(ctrl.state(), OverlayState::TransitioningOverview);
+
+        let mut completed = None;
+        for frame in 1..=60 {
+            match ctrl.tick(1.0 / 60.0) {
+                TickOutcome::AnimatingOverviewTransition(t) => {
+                    assert!(t > 0.0 && t < DUAL_SWAP_COMPLETE_PROGRESS && t <= 1.0);
+                }
+                TickOutcome::CompletedOverviewTransition { incoming_index } => {
+                    assert_eq!(incoming_index, Some(2));
+                    completed = Some(frame);
+                    break;
+                }
+                other => panic!("unexpected tick during Overview transition: {other:?}"),
+            }
+        }
+        assert!(completed.is_some(), "Overview selection transition did not finish");
+        assert_eq!(ctrl.state(), OverlayState::Hidden);
+        assert!(!ctrl.has_active_animation());
     }
 }

@@ -1,7 +1,9 @@
 use std::cmp::Ordering;
+use std::ffi::c_void;
 use std::mem::ManuallyDrop;
+use std::path::Path;
 
-use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, HMODULE, HWND, RECT};
+use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, GENERIC_READ, HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
@@ -10,8 +12,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Bitmap1,
-    ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1Image, ID2D1SolidColorBrush,
-    ID2D1StrokeStyle,
+    ID2D1BitmapBrush1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1Image,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL,
@@ -40,6 +42,15 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
     DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice,
     IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
+};
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICFormatConverter,
+    IWICImagingFactory, IWICPalette, WICBitmapDitherTypeNone, WICBitmapPaletteTypeMedianCut,
+    WICDecodeMetadataCacheOnDemand,
+};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::UI::WindowsAndMessaging::{
+    SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
 use windows::core::{BOOL, Interface, PCWSTR, w};
 
@@ -140,6 +151,19 @@ pub struct SwitcherCard {
     pub thumbnail: Option<DwmThumbnail>,
 }
 
+/// Per-card rendering data for one frame of GNOME-Style Overview (`OpeningOverview` /
+/// `Overview` / `ClosingOverview`).
+#[derive(Debug, Clone, Copy)]
+pub struct OverviewRenderItem {
+    pub thumb_rect_px: RECT,
+    pub thumb_rect_dip: D2D_RECT_F,
+    pub pill_rect_dip: D2D_RECT_F,
+    pub opacity: u8,
+    pub emphasis: f32,
+    pub is_selected: bool,
+    pub visible: bool,
+}
+
 /// Result of presenting a frame to the swapchain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresentOutcome {
@@ -152,6 +176,9 @@ pub enum PresentOutcome {
 ///
 /// Field declaration order enforces safe RAII drop ordering.
 pub struct GpuRenderer {
+    wallpaper_brush: Option<ID2D1BitmapBrush1>,
+    wallpaper_bitmap: Option<ID2D1Bitmap1>,
+    wallpaper_path: Option<String>,
     scrim_brush: ID2D1SolidColorBrush,
     shadow_brush: ID2D1SolidColorBrush,
     fallback_fill_brush: ID2D1SolidColorBrush,
@@ -163,6 +190,8 @@ pub struct GpuRenderer {
     text_muted_brush: ID2D1SolidColorBrush,
     title_text_format: IDWriteTextFormat,
     badge_text_format: IDWriteTextFormat,
+    search_placeholder_format: IDWriteTextFormat,
+    search_query_format: IDWriteTextFormat,
     _dwrite_factory: IDWriteFactory,
     target_bitmap: Option<ID2D1Bitmap1>,
     d2d_context: ID2D1DeviceContext,
@@ -272,6 +301,18 @@ impl GpuRenderer {
             9.5,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
+        let search_placeholder_format = create_trimmed_text_format(
+            &dwrite_factory,
+            ui_font_family,
+            13.0,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?;
+        let search_query_format = create_trimmed_text_format(
+            &dwrite_factory,
+            ui_font_family,
+            13.0,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        )?;
 
         let scrim_brush = create_brush(
             &d2d_context,
@@ -362,7 +403,10 @@ impl GpuRenderer {
             "Initialized Pure Floating Thumbnail DirectComposition + Direct2D + DirectWrite pipeline"
         );
 
-        Ok(Self {
+        let mut renderer = Self {
+            wallpaper_brush: None,
+            wallpaper_bitmap: None,
+            wallpaper_path: None,
             scrim_brush,
             shadow_brush,
             fallback_fill_brush,
@@ -374,6 +418,8 @@ impl GpuRenderer {
             text_muted_brush,
             title_text_format,
             badge_text_format,
+            search_placeholder_format,
+            search_query_format,
             _dwrite_factory: dwrite_factory,
             target_bitmap: Some(target_bitmap),
             d2d_context,
@@ -388,7 +434,47 @@ impl GpuRenderer {
             width_px,
             height_px,
             dpi,
-        })
+        };
+        renderer.refresh_wallpaper_cache();
+        Ok(renderer)
+    }
+
+    /// Checks the active Windows desktop wallpaper path and decodes it via WIC into a cached
+    /// `ID2D1Bitmap1` + `ID2D1BitmapBrush1` only on first load or when the wallpaper path changes.
+    pub fn refresh_wallpaper_cache(&mut self) {
+        let resolved_path = resolve_desktop_wallpaper_path();
+        if resolved_path == self.wallpaper_path {
+            return;
+        }
+
+        self.wallpaper_brush = None;
+        self.wallpaper_bitmap = None;
+        self.wallpaper_path = resolved_path.clone();
+
+        let Some(path) = resolved_path else {
+            tracing::debug!("No desktop wallpaper file found; Overview workspace card will use #1c1c22 fallback");
+            return;
+        };
+
+        match load_wallpaper_bitmap_wic(&self.d2d_context, &path) {
+            Ok((bitmap, brush)) => {
+                tracing::info!(path = %path, "Loaded and cached Windows desktop wallpaper for Overview");
+                self.wallpaper_bitmap = Some(bitmap);
+                self.wallpaper_brush = Some(brush);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %path,
+                    error = %err,
+                    "Failed to decode desktop wallpaper via WIC; falling back to #1c1c22 surface"
+                );
+            }
+        }
+    }
+
+    pub fn viewport_width_dip(&self) -> f32 {
+        let scale = (self.dpi as f32) / 96.0;
+        (self.width_px as f32) / scale
     }
 
     pub fn viewport_height_dip(&self) -> f32 {
@@ -680,6 +766,487 @@ impl GpuRenderer {
         })
     }
 
+    /// Renders one frame of GNOME-Style Overview (`OpeningOverview` / `Overview` / `ClosingOverview`):
+    /// - Matte dark gray full-screen canvas (`#26262a` / `rgba(38, 38, 42, 0.96)`).
+    /// - Top-center rounded Search Pill bar (`~320 x 36 DIP`) with `"Type to search..."` or live query.
+    /// - Centered rounded Workspace Card (`#1c1c22`, `corner_radius = 18 DIP`, subtle border `rgba(255,255,255,0.08)`).
+    /// - Visible window cards with subtle drop shadow, hover/selection border, and title pill underneath.
+    /// - Single-VBlank `Present(0, 0)` + `Commit()` + `DwmUpdateThumbnailProperties` + `DwmFlush()`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_overview_frame(
+        &self,
+        canvas_progress: f32,
+        ui_alpha: f32,
+        workspace_rect_dip: D2D_RECT_F,
+        search_bar_rect_dip: D2D_RECT_F,
+        search_query_utf16: &[u16],
+        visible_match_count: usize,
+        cards: &[SwitcherCard],
+        items: &[OverviewRenderItem],
+        wait_for_vblank: bool,
+    ) -> Result<PresentOutcome, String> {
+        let scale = (self.dpi as f32) / 96.0;
+        let overlay_w_dip = (self.width_px as f32) / scale;
+        let overlay_h_dip = (self.height_px as f32) / scale;
+        let canvas_p = canvas_progress.clamp(0.0, 1.0);
+        let ui_a = ui_alpha.clamp(0.0, 1.0);
+        let count = cards.len().min(items.len()).min(MAX_DRAW_ORDER_SLOTS);
+
+        let clear_transparent = D2D1_COLOR_F {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        };
+        let draw_text_opts =
+            D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
+
+        let mut draw_order_buf = [0usize; MAX_DRAW_ORDER_SLOTS];
+        let mut draw_count = 0usize;
+        for idx in 0..count {
+            if items[idx].visible {
+                draw_order_buf[draw_count] = idx;
+                draw_count += 1;
+            }
+        }
+        let draw_order = &mut draw_order_buf[..draw_count];
+        draw_order.sort_unstable_by(|&a, &b| {
+            match items[a].is_selected.cmp(&items[b].is_selected) {
+                Ordering::Equal => items[a]
+                    .emphasis
+                    .partial_cmp(&items[b].emphasis)
+                    .unwrap_or(Ordering::Equal),
+                ord => ord,
+            }
+        });
+
+        // SAFETY: Direct2D command recording on the main UI thread.
+        unsafe {
+            self.d2d_context.BeginDraw();
+            set_d2d_translation(&self.d2d_context, 0.0, 0.0);
+            self.d2d_context.Clear(Some(&clear_transparent));
+
+            // 1. 100% solid opaque matte dark gray outer canvas (`#26262a`, alpha = 1.0 from frame 0)
+            //    so real desktop windows behind the overlay never bleed through during zoom animations.
+            let full_rect = D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: overlay_w_dip,
+                bottom: overlay_h_dip,
+            };
+            self.scrim_brush.SetColor(&D2D1_COLOR_F {
+                r: 38.0 / 255.0,
+                g: 38.0 / 255.0,
+                b: 42.0 / 255.0,
+                a: 1.0,
+            });
+            self.d2d_context.FillRectangle(&full_rect, &self.scrim_brush);
+
+            // 2. Animated Workspace Card: zooms smoothly from fullscreen `rcWork` (radius 0.0 at t=0.0)
+            //    to the centered Workspace Card (radius 18.0 at t=1.0), matching GNOME's natural zoom-out.
+            let animated_ws_rect = lerp_d2d_rect(full_rect, workspace_rect_dip, canvas_p);
+            let animated_ws_radius = 18.0 * canvas_p;
+            self.draw_gnome_workspace_card(animated_ws_rect, animated_ws_radius, canvas_p);
+
+            // 3. Top-center GNOME Search Pill bar: fades in smoothly with a gentle slide down from top.
+            if canvas_p > 0.001 {
+                let search_slide_y = -14.0 * (1.0 - canvas_p);
+                let animated_search_rect = D2D_RECT_F {
+                    left: search_bar_rect_dip.left,
+                    top: search_bar_rect_dip.top + search_slide_y,
+                    right: search_bar_rect_dip.right,
+                    bottom: search_bar_rect_dip.bottom + search_slide_y,
+                };
+                self.draw_gnome_search_pill(
+                    animated_search_rect,
+                    search_query_utf16,
+                    canvas_p,
+                    draw_text_opts,
+                );
+            }
+
+            // 4. Empty state or visible Overview window card chrome inside Workspace Card.
+            if (cards.is_empty() || visible_match_count == 0) && ui_a > 0.005 {
+                let msg = if cards.is_empty() {
+                    w!("No open windows")
+                } else {
+                    w!("No matching windows")
+                };
+                let pill_w = 216.0_f32;
+                let pill_h = 34.0_f32;
+                let ws_cx = (workspace_rect_dip.left + workspace_rect_dip.right) * 0.5;
+                let ws_cy = (workspace_rect_dip.top + workspace_rect_dip.bottom) * 0.5;
+                let empty_pill = D2D_RECT_F {
+                    left: ws_cx - pill_w * 0.5,
+                    top: ws_cy - pill_h * 0.5,
+                    right: ws_cx + pill_w * 0.5,
+                    bottom: ws_cy + pill_h * 0.5,
+                };
+                self.title_pill_brush.SetColor(&D2D1_COLOR_F {
+                    r: 36.0 / 255.0,
+                    g: 36.0 / 255.0,
+                    b: 44.0 / 255.0,
+                    a: 0.85 * ui_a,
+                });
+                let rounded = D2D1_ROUNDED_RECT {
+                    rect: empty_pill,
+                    radiusX: 10.0,
+                    radiusY: 10.0,
+                };
+                self.d2d_context
+                    .FillRoundedRectangle(&rounded, &self.title_pill_brush);
+                self.text_muted_brush.SetColor(&D2D1_COLOR_F {
+                    r: 0.78,
+                    g: 0.81,
+                    b: 0.86,
+                    a: 0.86 * ui_a,
+                });
+                self.d2d_context.DrawText(
+                    msg.as_wide(),
+                    &self.search_placeholder_format,
+                    &empty_pill,
+                    &self.text_muted_brush,
+                    draw_text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            } else {
+                for &idx in &*draw_order {
+                    self.draw_overview_card_chrome(&cards[idx], &items[idx], ui_a, draw_text_opts);
+                }
+            }
+
+            self.d2d_context
+                .EndDraw(None, None)
+                .map_err(|err| format!("ID2D1DeviceContext::EndDraw (overview) failed: {err}"))?;
+        }
+
+        let viewport_h_px = self.height_px as i32;
+        self.present_commit_update_and_flush(wait_for_vblank, || {
+            for idx in 0..count {
+                if let Some(thumb) = &cards[idx].thumbnail {
+                    if items[idx].visible {
+                        thumb.update_dest_rect(
+                            items[idx].thumb_rect_px,
+                            viewport_h_px,
+                            items[idx].opacity,
+                        );
+                    } else {
+                        thumb.update_dest_rect(RECT::default(), viewport_h_px, 0);
+                    }
+                }
+            }
+        })
+    }
+
+    /// Renders one frame of `TransitioningOverview` (`t: 0.0 -> 1.0`):
+    /// - Fades out the GNOME matte canvas (`#26262a`) and centered Workspace Card (`#1c1c22`)
+    ///   smoothly (no D2D shadows or pills behind fast-scaling DWM thumbnails to avoid 1-frame
+    ///   D2D-vs-DWM desync).
+    /// - Updates all fading-out sibling thumbnails and the selected expanding thumbnail atomically
+    ///   in a single VBlank cycle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_overview_transition_frame(
+        &self,
+        canvas_alpha: f32,
+        workspace_rect_dip: D2D_RECT_F,
+        cards: &[SwitcherCard],
+        rects_px: &[RECT],
+        opacities: &[u8],
+        incoming_index: usize,
+        wait_for_vblank: bool,
+    ) -> Result<PresentOutcome, String> {
+        let scale = (self.dpi as f32) / 96.0;
+        let overlay_w_dip = (self.width_px as f32) / scale;
+        let overlay_h_dip = (self.height_px as f32) / scale;
+        let canvas_a = canvas_alpha.clamp(0.0, 1.0);
+        let count = cards.len().min(rects_px.len()).min(opacities.len());
+
+        let clear_transparent = D2D1_COLOR_F {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        };
+
+        // SAFETY: Direct2D command recording on the main UI thread.
+        unsafe {
+            self.d2d_context.BeginDraw();
+            set_d2d_translation(&self.d2d_context, 0.0, 0.0);
+            self.d2d_context.Clear(Some(&clear_transparent));
+
+            // Keep outer `#26262a` canvas 100% solid opaque while zooming the Workspace Card
+            // smoothly back out to full `rcWork` (`corner_radius = 0.0`) as `canvas_a: 1.0 -> 0.0`.
+            let full_rect = D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: overlay_w_dip,
+                bottom: overlay_h_dip,
+            };
+            self.scrim_brush.SetColor(&D2D1_COLOR_F {
+                r: 38.0 / 255.0,
+                g: 38.0 / 255.0,
+                b: 42.0 / 255.0,
+                a: 1.0,
+            });
+            self.d2d_context.FillRectangle(&full_rect, &self.scrim_brush);
+            let animated_ws_rect = lerp_d2d_rect(full_rect, workspace_rect_dip, canvas_a);
+            let animated_ws_radius = 18.0 * canvas_a;
+            self.draw_gnome_workspace_card(animated_ws_rect, animated_ws_radius, canvas_a);
+
+            if let Some(in_card) = cards.get(incoming_index) {
+                if in_card.thumbnail.is_none() {
+                    if let Some(&in_rect) = rects_px.get(incoming_index) {
+                        let incoming_dip = D2D_RECT_F {
+                            left: (in_rect.left as f32) / scale,
+                            top: (in_rect.top as f32) / scale,
+                            right: (in_rect.right as f32) / scale,
+                            bottom: (in_rect.bottom as f32) / scale,
+                        };
+                        self.fallback_fill_brush.SetColor(&D2D1_COLOR_F {
+                            r: 20.0 / 255.0,
+                            g: 20.0 / 255.0,
+                            b: 24.0 / 255.0,
+                            a: 0.90,
+                        });
+                        let fallback_rounded = D2D1_ROUNDED_RECT {
+                            rect: incoming_dip,
+                            radiusX: 6.0,
+                            radiusY: 6.0,
+                        };
+                        self.d2d_context
+                            .FillRoundedRectangle(&fallback_rounded, &self.fallback_fill_brush);
+                    }
+                }
+            }
+
+            self.d2d_context.EndDraw(None, None).map_err(|err| {
+                format!("ID2D1DeviceContext::EndDraw (overview-transition) failed: {err}")
+            })?;
+        }
+
+        let viewport_h_px = self.height_px as i32;
+        self.present_commit_update_and_flush(wait_for_vblank, || {
+            for idx in 0..count {
+                if idx == incoming_index {
+                    continue;
+                }
+                if let Some(thumb) = &cards[idx].thumbnail {
+                    thumb.update_dest_rect(rects_px[idx], viewport_h_px, opacities[idx]);
+                }
+            }
+            if incoming_index < count {
+                if let Some(thumb) = &cards[incoming_index].thumbnail {
+                    thumb.update_dest_rect(
+                        rects_px[incoming_index],
+                        viewport_h_px,
+                        opacities[incoming_index],
+                    );
+                }
+            }
+        })
+    }
+
+    /// Draws the GNOME Workspace Card at its animated `workspace_rect` and `corner_radius`:
+    /// - Wallpaper (or `#1c1c22` fallback) is always 100% solid opaque so it seamlessly matches
+    ///   the real desktop at `t = 0.0` (fullscreen, radius `0.0`) and zooms cleanly into the
+    ///   centered rounded card at `t = 1.0` (radius `18.0`).
+    /// - Soft elevation shadow, subtle `rgba(0, 0, 0, 0.15)` readability vignette, and hairline
+    ///   border `rgba(255, 255, 255, 0.08)` scale smoothly with `chrome_progress` (`0.0..=1.0`).
+    unsafe fn draw_gnome_workspace_card(
+        &self,
+        workspace_rect: D2D_RECT_F,
+        corner_radius: f32,
+        chrome_progress: f32,
+    ) {
+        let radius = corner_radius.max(0.0);
+        let chrome_t = chrome_progress.clamp(0.0, 1.0);
+
+        let card_rounded = D2D1_ROUNDED_RECT {
+            rect: workspace_rect,
+            radiusX: radius,
+            radiusY: radius,
+        };
+
+        unsafe {
+            if chrome_t > 0.005 {
+                self.draw_soft_drop_shadow(workspace_rect, radius, 0.35, chrome_t);
+            }
+
+            let mut drew_wallpaper = false;
+            if let (Some(bitmap), Some(brush)) = (&self.wallpaper_bitmap, &self.wallpaper_brush) {
+                let bmp_size = bitmap.GetSize();
+                let ws_w = (workspace_rect.right - workspace_rect.left).max(1.0);
+                let ws_h = (workspace_rect.bottom - workspace_rect.top).max(1.0);
+                if bmp_size.width > 0.0 && bmp_size.height > 0.0 {
+                    // Center-crop (aspect-fill) transform so the wallpaper fills the rounded card
+                    // without stretching or letterboxing.
+                    let fill_scale = (ws_w / bmp_size.width).max(ws_h / bmp_size.height);
+                    let drawn_w = bmp_size.width * fill_scale;
+                    let drawn_h = bmp_size.height * fill_scale;
+                    let tx = workspace_rect.left + (ws_w - drawn_w) * 0.5;
+                    let ty = workspace_rect.top + (ws_h - drawn_h) * 0.5;
+
+                    set_brush_scale_translate(brush, fill_scale, tx, ty);
+                    brush.SetOpacity(1.0);
+                    self.d2d_context.FillRoundedRectangle(&card_rounded, brush);
+
+                    // Subtle dark readability vignette (`rgba(0, 0, 0, 0.15)`) fades in with Overview
+                    // so t=0.0 matches the real desktop brightness 1:1.
+                    if chrome_t > 0.005 {
+                        self.shadow_brush.SetColor(&D2D1_COLOR_F {
+                            r: 0.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 0.15 * chrome_t,
+                        });
+                        self.d2d_context
+                            .FillRoundedRectangle(&card_rounded, &self.shadow_brush);
+                    }
+                    drew_wallpaper = true;
+                }
+            }
+
+            if !drew_wallpaper {
+                self.fallback_fill_brush.SetColor(&D2D1_COLOR_F {
+                    r: 28.0 / 255.0,
+                    g: 28.0 / 255.0,
+                    b: 34.0 / 255.0,
+                    a: 1.0,
+                });
+                self.d2d_context
+                    .FillRoundedRectangle(&card_rounded, &self.fallback_fill_brush);
+            }
+
+            if chrome_t > 0.005 {
+                self.title_pill_border_brush.SetColor(&D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 0.08 * chrome_t,
+                });
+                let border_rounded = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: workspace_rect.left + 0.5,
+                        top: workspace_rect.top + 0.5,
+                        right: workspace_rect.right - 0.5,
+                        bottom: workspace_rect.bottom - 0.5,
+                    },
+                    radiusX: (radius - 0.5).max(0.0),
+                    radiusY: (radius - 0.5).max(0.0),
+                };
+                self.d2d_context.DrawRoundedRectangle(
+                    &border_rounded,
+                    &self.title_pill_border_brush,
+                    1.0,
+                    None::<&ID2D1StrokeStyle>,
+                );
+            }
+        }
+    }
+
+    /// Draws the top-center GNOME Search Pill bar (`~320 x 36 DIP`) with `"Type to search..."`
+    /// placeholder or live typed search query text.
+    unsafe fn draw_gnome_search_pill(
+        &self,
+        pill_rect: D2D_RECT_F,
+        search_query_utf16: &[u16],
+        alpha: f32,
+        draw_text_opts: windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS,
+    ) {
+        let a = alpha.clamp(0.0, 1.0);
+        if a <= 0.001 {
+            return;
+        }
+        let radius = ((pill_rect.bottom - pill_rect.top) * 0.5).max(8.0);
+        let has_query = !search_query_utf16.is_empty();
+
+        unsafe {
+            self.draw_pill_shadow(pill_rect, if has_query { 0.35 } else { 0.0 }, a);
+
+            let (bg_r, bg_g, bg_b) = if has_query {
+                (22.0 / 255.0, 22.0 / 255.0, 28.0 / 255.0)
+            } else {
+                (28.0 / 255.0, 28.0 / 255.0, 34.0 / 255.0)
+            };
+            self.title_pill_brush.SetColor(&D2D1_COLOR_F {
+                r: bg_r,
+                g: bg_g,
+                b: bg_b,
+                a: 0.94 * a,
+            });
+            let rounded = D2D1_ROUNDED_RECT {
+                rect: pill_rect,
+                radiusX: radius,
+                radiusY: radius,
+            };
+            self.d2d_context
+                .FillRoundedRectangle(&rounded, &self.title_pill_brush);
+
+            let border_a = if has_query { 0.28 } else { 0.12 } * a;
+            self.title_pill_border_brush.SetColor(&D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: border_a,
+            });
+            let border_rounded = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: pill_rect.left + 0.5,
+                    top: pill_rect.top + 0.5,
+                    right: pill_rect.right - 0.5,
+                    bottom: pill_rect.bottom - 0.5,
+                },
+                radiusX: (radius - 0.5).max(1.0),
+                radiusY: (radius - 0.5).max(1.0),
+            };
+            self.d2d_context.DrawRoundedRectangle(
+                &border_rounded,
+                &self.title_pill_border_brush,
+                1.0,
+                None::<&ID2D1StrokeStyle>,
+            );
+
+            let text_rect = D2D_RECT_F {
+                left: pill_rect.left + 16.0,
+                top: pill_rect.top,
+                right: (pill_rect.right - 16.0).max(pill_rect.left + 20.0),
+                bottom: pill_rect.bottom,
+            };
+
+            if has_query {
+                self.text_title_brush.SetColor(&D2D1_COLOR_F {
+                    r: 0.96,
+                    g: 0.97,
+                    b: 0.99,
+                    a: 0.96 * a,
+                });
+                self.d2d_context.DrawText(
+                    search_query_utf16,
+                    &self.search_query_format,
+                    &text_rect,
+                    &self.text_title_brush,
+                    draw_text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            } else {
+                self.text_muted_brush.SetColor(&D2D1_COLOR_F {
+                    r: 0.78,
+                    g: 0.80,
+                    b: 0.85,
+                    a: 0.62 * a,
+                });
+                self.d2d_context.DrawText(
+                    w!("Type to search...").as_wide(),
+                    &self.search_placeholder_format,
+                    &text_rect,
+                    &self.text_muted_brush,
+                    draw_text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+    }
+
     /// True single-VBlank DirectComposition + DWM thumbnail synchronization:
     /// 1. `Present(0, 0)` hands the rendered backbuffer to DirectComposition without DXGI stall.
     /// 2. `IDCompositionDevice::Commit()` flushes swapchain & visual updates atomically.
@@ -946,6 +1513,206 @@ impl GpuRenderer {
         }
     }
 
+    /// Draws drop shadow, subtle focus border, optional fallback surface, and floating title
+    /// pill for a single Overview grid card.
+    unsafe fn draw_overview_card_chrome(
+        &self,
+        card: &SwitcherCard,
+        item: &OverviewRenderItem,
+        ui_alpha: f32,
+        draw_text_opts: windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS,
+    ) {
+        let e = item.emphasis.clamp(0.0, 1.0);
+        let thumb_rect = item.thumb_rect_dip;
+        let pill_rect = item.pill_rect_dip;
+        let thumb_alpha = (f32::from(item.opacity) / 255.0).clamp(0.0, 1.0);
+
+        unsafe {
+            if ui_alpha > 0.005 {
+                self.draw_soft_drop_shadow(
+                    thumb_rect,
+                    THUMB_SHADOW_RADIUS_DIP,
+                    e,
+                    ui_alpha * thumb_alpha,
+                );
+            }
+
+            if card.thumbnail.is_none() && thumb_alpha > 0.005 {
+                self.fallback_fill_brush.SetColor(&D2D1_COLOR_F {
+                    r: 22.0 / 255.0,
+                    g: 22.0 / 255.0,
+                    b: 28.0 / 255.0,
+                    a: 0.86 * thumb_alpha,
+                });
+                let fallback_rounded = D2D1_ROUNDED_RECT {
+                    rect: thumb_rect,
+                    radiusX: FALLBACK_BOX_RADIUS_DIP,
+                    radiusY: FALLBACK_BOX_RADIUS_DIP,
+                };
+                self.d2d_context
+                    .FillRoundedRectangle(&fallback_rounded, &self.fallback_fill_brush);
+
+                self.text_muted_brush.SetColor(&D2D1_COLOR_F {
+                    r: 0.78,
+                    g: 0.81,
+                    b: 0.86,
+                    a: 0.72 * thumb_alpha,
+                });
+                self.d2d_context.DrawText(
+                    w!("Preview unavailable").as_wide(),
+                    &self.badge_text_format,
+                    &thumb_rect,
+                    &self.text_muted_brush,
+                    draw_text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+
+            // Subtle hairline border around every card (0.10 at rest -> 0.62 on hover/selection)
+            // hugging outside `thumb_rect` so DWM live thumbnails never occlude it.
+            if ui_alpha > 0.005 {
+                let border_alpha = match compute_active_thumb_border_alpha(item.is_selected, e) {
+                    Some(active_a) => (active_a + 0.07 * e).min(0.62),
+                    None => 0.10,
+                };
+                let stroke_w = if item.is_selected || e > 0.1 {
+                    1.5
+                } else {
+                    1.0
+                };
+                self.thumb_border_brush.SetColor(&D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: (border_alpha * ui_alpha * thumb_alpha).clamp(0.0, 1.0),
+                });
+                let outset = stroke_w * 0.5;
+                let border_rounded = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: thumb_rect.left - outset,
+                        top: thumb_rect.top - outset,
+                        right: thumb_rect.right + outset,
+                        bottom: thumb_rect.bottom + outset,
+                    },
+                    radiusX: THUMB_SHADOW_RADIUS_DIP + outset,
+                    radiusY: THUMB_SHADOW_RADIUS_DIP + outset,
+                };
+                self.d2d_context.DrawRoundedRectangle(
+                    &border_rounded,
+                    &self.thumb_border_brush,
+                    stroke_w,
+                    None::<&ID2D1StrokeStyle>,
+                );
+            }
+
+            if ui_alpha <= 0.005 {
+                return;
+            }
+
+            // Floating title pill cleanly positioned below `thumb_rect`.
+            self.draw_pill_shadow(pill_rect, e, ui_alpha);
+
+            self.title_pill_brush.SetColor(&D2D1_COLOR_F {
+                r: 18.0 / 255.0,
+                g: 18.0 / 255.0,
+                b: 24.0 / 255.0,
+                a: (0.78 + 0.14 * e) * ui_alpha,
+            });
+            let pill_rounded = D2D1_ROUNDED_RECT {
+                rect: pill_rect,
+                radiusX: TITLE_PILL_CORNER_RADIUS_DIP,
+                radiusY: TITLE_PILL_CORNER_RADIUS_DIP,
+            };
+            self.d2d_context
+                .FillRoundedRectangle(&pill_rounded, &self.title_pill_brush);
+
+            let pill_border_alpha = (0.10 + 0.24 * e) * ui_alpha;
+            self.title_pill_border_brush.SetColor(&D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: pill_border_alpha.clamp(0.0, 1.0),
+            });
+            let pill_border_rounded = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: pill_rect.left + 0.5,
+                    top: pill_rect.top + 0.5,
+                    right: pill_rect.right - 0.5,
+                    bottom: pill_rect.bottom - 0.5,
+                },
+                radiusX: (TITLE_PILL_CORNER_RADIUS_DIP - 0.5).max(1.0),
+                radiusY: (TITLE_PILL_CORNER_RADIUS_DIP - 0.5).max(1.0),
+            };
+            self.d2d_context.DrawRoundedRectangle(
+                &pill_border_rounded,
+                &self.title_pill_border_brush,
+                1.0,
+                None::<&ID2D1StrokeStyle>,
+            );
+
+            let text_right = if card.entry.is_minimized {
+                let badge_rect = D2D_RECT_F {
+                    left: (pill_rect.right - 34.0).max(pill_rect.left + 4.0),
+                    top: pill_rect.top + 3.0,
+                    right: pill_rect.right - 4.0,
+                    bottom: (pill_rect.bottom - 3.0).max(pill_rect.top + 11.0),
+                };
+                self.badge_fill_brush.SetColor(&D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: (0.12 + 0.08 * e) * ui_alpha,
+                });
+                let badge_rounded = D2D1_ROUNDED_RECT {
+                    rect: badge_rect,
+                    radiusX: 3.0,
+                    radiusY: 3.0,
+                };
+                self.d2d_context
+                    .FillRoundedRectangle(&badge_rounded, &self.badge_fill_brush);
+
+                self.text_muted_brush.SetColor(&D2D1_COLOR_F {
+                    r: 0.86,
+                    g: 0.89,
+                    b: 0.94,
+                    a: 0.88 * ui_alpha,
+                });
+                self.d2d_context.DrawText(
+                    w!("MIN").as_wide(),
+                    &self.badge_text_format,
+                    &badge_rect,
+                    &self.text_muted_brush,
+                    draw_text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+                (badge_rect.left - 5.0).max(pill_rect.left + 8.0)
+            } else {
+                pill_rect.right - 8.0
+            };
+
+            let title_text_rect = D2D_RECT_F {
+                left: pill_rect.left + 8.0,
+                top: pill_rect.top,
+                right: text_right.max(pill_rect.left + 12.0),
+                bottom: pill_rect.bottom,
+            };
+            self.text_title_brush.SetColor(&D2D1_COLOR_F {
+                r: 0.96,
+                g: 0.97,
+                b: 0.99,
+                a: (0.82 + 0.18 * e) * ui_alpha,
+            });
+            self.d2d_context.DrawText(
+                card.entry.display_title_utf16(),
+                &self.title_text_format,
+                &title_text_rect,
+                &self.text_title_brush,
+                draw_text_opts,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
     /// Subtle compact shadow beneath the separate floating title pill.
     unsafe fn draw_pill_shadow(&self, pill_rect: D2D_RECT_F, emphasis: f32, slide_alpha: f32) {
         let e = emphasis.clamp(0.0, 1.0);
@@ -1145,6 +1912,18 @@ fn create_trimmed_text_format(
     }
 }
 
+/// Linearly interpolates each edge of a Direct2D DIP rectangle between `from` (`t = 0.0`) and `to` (`t = 1.0`).
+#[inline]
+fn lerp_d2d_rect(from: D2D_RECT_F, to: D2D_RECT_F, t: f32) -> D2D_RECT_F {
+    let tc = t.clamp(0.0, 1.0);
+    D2D_RECT_F {
+        left: from.left + (to.left - from.left) * tc,
+        top: from.top + (to.top - from.top) * tc,
+        right: from.right + (to.right - from.right) * tc,
+        bottom: from.bottom + (to.bottom - from.bottom) * tc,
+    }
+}
+
 /// Applies a 2D translation matrix (`m11 = 1, m22 = 1, m31 = x, m32 = y`) to `dc`.
 ///
 /// Uses type inference from `ID2D1RenderTarget::SetTransform` so we construct the exact
@@ -1162,6 +1941,115 @@ unsafe fn set_d2d_translation(dc: &ID2D1DeviceContext, x: f32, y: f32) {
     matrix.m31 = x;
     matrix.m32 = y;
     unsafe { dc.SetTransform(&matrix) };
+}
+
+/// Applies a uniform 2D scale + translation transform to a Direct2D bitmap brush for
+/// center-crop (aspect-fill) rendering.
+unsafe fn set_brush_scale_translate(
+    brush: &ID2D1BitmapBrush1,
+    scale: f32,
+    tx: f32,
+    ty: f32,
+) {
+    let mut matrix = Default::default();
+    if false {
+        unsafe { brush.SetTransform(&matrix) };
+    }
+    matrix.m11 = scale;
+    matrix.m12 = 0.0;
+    matrix.m21 = 0.0;
+    matrix.m22 = scale;
+    matrix.m31 = tx;
+    matrix.m32 = ty;
+    unsafe { brush.SetTransform(&matrix) };
+}
+
+/// Queries the active Windows desktop wallpaper path via `SPI_GETDESKWALLPAPER`, falling back
+/// to `%APPDATA%\Microsoft\Windows\Themes\TranscodedWallpaper` when empty or missing.
+fn resolve_desktop_wallpaper_path() -> Option<String> {
+    let mut buf = [0u16; 512];
+    // SAFETY: `buf` is a valid mutable UTF-16 buffer whose length is passed as `uiparam`.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETDESKWALLPAPER,
+            buf.len() as u32,
+            Some(buf.as_mut_ptr().cast::<c_void>()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok();
+
+    if ok {
+        let nul_pos = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let path = String::from_utf16_lossy(&buf[..nul_pos]).trim().to_owned();
+        if !path.is_empty() && Path::new(&path).is_file() {
+            return Some(path);
+        }
+    }
+
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let transcoded = format!("{appdata}\\Microsoft\\Windows\\Themes\\TranscodedWallpaper");
+        if Path::new(&transcoded).is_file() {
+            return Some(transcoded);
+        }
+    }
+
+    None
+}
+
+/// Decodes a wallpaper image file with WIC (`GUID_WICPixelFormat32bppPBGRA`) and uploads it
+/// to Direct2D as a cached `ID2D1Bitmap1` + `ID2D1BitmapBrush1`.
+fn load_wallpaper_bitmap_wic(
+    d2d_context: &ID2D1DeviceContext,
+    path: &str,
+) -> Result<(ID2D1Bitmap1, ID2D1BitmapBrush1), String> {
+    let path_wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+
+    // SAFETY: COM is initialized on the main UI thread via `ComGuard`; all WIC/D2D COM pointers
+    // are owned by RAII wrappers and validated via `Result`.
+    unsafe {
+        let wic_factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                .map_err(|err| format!("CoCreateInstance(CLSID_WICImagingFactory) failed: {err}"))?;
+
+        let decoder = wic_factory
+            .CreateDecoderFromFilename(
+                PCWSTR(path_wide.as_ptr()),
+                None,
+                GENERIC_READ,
+                WICDecodeMetadataCacheOnDemand,
+            )
+            .map_err(|err| format!("CreateDecoderFromFilename failed: {err}"))?;
+
+        let frame = decoder
+            .GetFrame(0)
+            .map_err(|err| format!("IWICBitmapDecoder::GetFrame(0) failed: {err}"))?;
+
+        let converter: IWICFormatConverter = wic_factory
+            .CreateFormatConverter()
+            .map_err(|err| format!("CreateFormatConverter failed: {err}"))?;
+
+        converter
+            .Initialize(
+                &frame,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None::<&IWICPalette>,
+                0.0,
+                WICBitmapPaletteTypeMedianCut,
+            )
+            .map_err(|err| format!("IWICFormatConverter::Initialize failed: {err}"))?;
+
+        let bitmap: ID2D1Bitmap1 = d2d_context
+            .CreateBitmapFromWicBitmap(&converter, None)
+            .map_err(|err| format!("CreateBitmapFromWicBitmap failed: {err}"))?;
+
+        let brush: ID2D1BitmapBrush1 = d2d_context
+            .CreateBitmapBrush(&bitmap, None, None)
+            .map_err(|err| format!("CreateBitmapBrush failed: {err}"))?;
+
+        Ok((bitmap, brush))
+    }
 }
 
 fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext), String> {

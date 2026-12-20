@@ -1,5 +1,18 @@
 #![forbid(unsafe_code)]
 
+pub mod layout;
+
+pub use layout::{
+    GridDirection, OVERVIEW_CELL_GAP_DIP, OVERVIEW_FALLBACK_ASPECT, OVERVIEW_INNER_PADDING_DIP,
+    OVERVIEW_SEARCH_BAR_HEIGHT_DIP, OVERVIEW_SEARCH_BAR_WIDTH_DIP, OVERVIEW_TITLE_GAP_DIP,
+    OVERVIEW_TITLE_HEIGHT_DIP, OVERVIEW_WORKSPACE_CORNER_RADIUS_DIP,
+    OVERVIEW_WORKSPACE_MARGIN_BOTTOM_DIP, OVERVIEW_WORKSPACE_MARGIN_TOP_DIP,
+    OVERVIEW_WORKSPACE_MARGIN_X_RATIO, OverviewGridConfig, OverviewGridSlot, RectF,
+    compute_overview_grid, compute_overview_grid_dimensions, compute_overview_search_bar_rect,
+    compute_overview_spread_layout, compute_overview_workspace_rect, hit_test_overview_grid,
+    navigate_overview_grid, scale_rect_around_center,
+};
+
 /// Maximum allowed time step per frame (1/30 s) to keep numerical integration
 /// stable during frame hitches or debugger pauses.
 pub const MAX_DT_SECONDS: f32 = 1.0 / 30.0;

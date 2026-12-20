@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_LMENU, VK_MENU, VK_RMENU, VK_SHIFT, VK_TAB, VK_UP,
+    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_LMENU, VK_LWIN, VK_MENU, VK_RMENU, VK_RWIN, VK_SHIFT,
+    VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_INJECTED, PostMessageW,
@@ -20,6 +21,7 @@ pub const WM_APP_ALTTAB_CANCEL: u32 = WM_APP + 3;
 /// Lock-free state shared with `low_level_keyboard_proc` (which runs on the main UI thread).
 static TARGET_OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static OVERLAY_ACTIVE: AtomicBool = AtomicBool::new(false);
+static OVERVIEW_ACTIVE: AtomicBool = AtomicBool::new(false);
 static COMMIT_ON_ALT_RELEASE: AtomicBool = AtomicBool::new(false);
 static ALT_KEY_DOWN: AtomicBool = AtomicBool::new(false);
 
@@ -32,6 +34,9 @@ pub enum SwitcherEvent {
     AltTabCommit,
     /// `Esc` was pressed while the switcher was active: close without changing focus.
     AltTabCancel,
+    /// `VK_LWIN` (`Super`) was pressed while Overview was active: close Overview smoothly while
+    /// swallowing the Windows key so Start Menu never opens.
+    OverviewSuperClose,
 }
 
 impl SwitcherEvent {
@@ -41,7 +46,13 @@ impl SwitcherEvent {
                 reverse: wparam.0 != 0,
             }),
             WM_APP_ALTTAB_COMMIT => Some(Self::AltTabCommit),
-            WM_APP_ALTTAB_CANCEL => Some(Self::AltTabCancel),
+            WM_APP_ALTTAB_CANCEL => {
+                if wparam.0 != 0 {
+                    Some(Self::OverviewSuperClose)
+                } else {
+                    Some(Self::AltTabCancel)
+                }
+            }
             _ => None,
         }
     }
@@ -54,10 +65,20 @@ pub fn notify_overlay_opened_manual() {
     COMMIT_ON_ALT_RELEASE.store(false, Ordering::Release);
 }
 
-/// Clears active interception flags whenever the overlay begins closing or hides.
+/// Clears active interception flags whenever the floating dock begins closing or hides.
 pub fn notify_overlay_closing() {
     OVERLAY_ACTIVE.store(false, Ordering::Release);
     COMMIT_ON_ALT_RELEASE.store(false, Ordering::Release);
+}
+
+/// Arms or disarms Overview-mode Windows-key (`VK_LWIN` / `VK_RWIN`) interception so Start Menu
+/// can never open over `OpeningOverview`, `Overview`, or `ClosingOverview`.
+pub fn notify_overview_active(active: bool) {
+    OVERVIEW_ACTIVE.store(active, Ordering::Release);
+    if active {
+        OVERLAY_ACTIVE.store(false, Ordering::Release);
+        COMMIT_ON_ALT_RELEASE.store(false, Ordering::Release);
+    }
 }
 
 /// RAII guard for `SetWindowsHookExW(WH_KEYBOARD_LL, ...)`.
@@ -75,6 +96,7 @@ impl KeyboardHookGuard {
         // Reset shared atomic state before installing hook.
         ALT_KEY_DOWN.store(false, Ordering::Release);
         OVERLAY_ACTIVE.store(false, Ordering::Release);
+        OVERVIEW_ACTIVE.store(false, Ordering::Release);
         COMMIT_ON_ALT_RELEASE.store(false, Ordering::Release);
         TARGET_OVERLAY_HWND.store(overlay_hwnd.0 as isize, Ordering::Release);
 
@@ -103,6 +125,7 @@ impl Drop for KeyboardHookGuard {
     fn drop(&mut self) {
         TARGET_OVERLAY_HWND.store(0, Ordering::Release);
         OVERLAY_ACTIVE.store(false, Ordering::Release);
+        OVERVIEW_ACTIVE.store(false, Ordering::Release);
         COMMIT_ON_ALT_RELEASE.store(false, Ordering::Release);
         ALT_KEY_DOWN.store(false, Ordering::Release);
 
@@ -132,6 +155,7 @@ struct HookKeyInput {
 struct HookSessionState {
     alt_down: bool,
     overlay_active: bool,
+    overview_active: bool,
     commit_on_alt_release: bool,
 }
 
@@ -153,6 +177,26 @@ fn evaluate_hook_key(state: &mut HookSessionState, input: HookKeyInput) -> HookD
 
     let is_keydown = input.msg == WM_KEYDOWN || input.msg == WM_SYSKEYDOWN;
     let is_keyup = input.msg == WM_KEYUP || input.msg == WM_SYSKEYUP;
+
+    // While Overview is active (`OpeningOverview`, `Overview`, or `ClosingOverview`), swallow
+    // both `VK_LWIN` and `VK_RWIN` (keydown + keyup) so Windows Start Menu never pops up.
+    // Pressing `VK_LWIN` also closes Overview smoothly like GNOME's Super key.
+    if state.overview_active {
+        let is_lwin = input.vk_code == u32::from(VK_LWIN.0);
+        let is_rwin = input.vk_code == u32::from(VK_RWIN.0);
+        if is_lwin || is_rwin {
+            let post_event = if is_lwin && is_keydown {
+                Some(SwitcherEvent::OverviewSuperClose)
+            } else {
+                None
+            };
+            return HookDecision {
+                post_event,
+                swallow_key: true,
+            };
+        }
+    }
+
     let is_alt_vk = input.vk_code == u32::from(VK_LMENU.0)
         || input.vk_code == u32::from(VK_RMENU.0)
         || input.vk_code == u32::from(VK_MENU.0);
@@ -256,6 +300,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
         let mut session = HookSessionState {
             alt_down: ALT_KEY_DOWN.load(Ordering::Relaxed),
             overlay_active: OVERLAY_ACTIVE.load(Ordering::Acquire),
+            overview_active: OVERVIEW_ACTIVE.load(Ordering::Acquire),
             commit_on_alt_release: COMMIT_ON_ALT_RELEASE.load(Ordering::Acquire),
         };
 
@@ -291,6 +336,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 }
                 SwitcherEvent::AltTabCommit => (WM_APP_ALTTAB_COMMIT, WPARAM(0)),
                 SwitcherEvent::AltTabCancel => (WM_APP_ALTTAB_CANCEL, WPARAM(0)),
+                SwitcherEvent::OverviewSuperClose => (WM_APP_ALTTAB_CANCEL, WPARAM(1)),
             };
             // SAFETY: Non-blocking asynchronous `PostMessageW` to the static overlay HWND.
             let _ = unsafe { PostMessageW(Some(target_hwnd), msg_id, msg_wparam, LPARAM(0)) };
@@ -411,6 +457,7 @@ mod tests {
         let mut state = HookSessionState {
             alt_down: true,
             overlay_active: true,
+            overview_active: false,
             commit_on_alt_release: true,
         };
 
@@ -475,5 +522,54 @@ mod tests {
         );
         assert_eq!(alt_up.post_event, None);
         assert!(!alt_up.swallow_key);
+    }
+
+    #[test]
+    fn swallows_win_keys_and_closes_overview_on_lwin_when_overview_active() {
+        let mut state = HookSessionState {
+            alt_down: false,
+            overlay_active: false,
+            overview_active: true,
+            commit_on_alt_release: false,
+        };
+
+        let lwin_down = evaluate_hook_key(
+            &mut state,
+            HookKeyInput {
+                msg: WM_KEYDOWN,
+                vk_code: u32::from(VK_LWIN.0),
+                flags: 0,
+                shift_down: false,
+                ctrl_down_with_shift: false,
+            },
+        );
+        assert_eq!(lwin_down.post_event, Some(SwitcherEvent::OverviewSuperClose));
+        assert!(lwin_down.swallow_key);
+
+        let lwin_up = evaluate_hook_key(
+            &mut state,
+            HookKeyInput {
+                msg: WM_KEYUP,
+                vk_code: u32::from(VK_LWIN.0),
+                flags: 0,
+                shift_down: false,
+                ctrl_down_with_shift: false,
+            },
+        );
+        assert_eq!(lwin_up.post_event, None);
+        assert!(lwin_up.swallow_key);
+
+        let rwin_down = evaluate_hook_key(
+            &mut state,
+            HookKeyInput {
+                msg: WM_KEYDOWN,
+                vk_code: u32::from(VK_RWIN.0),
+                flags: 0,
+                shift_down: false,
+                ctrl_down_with_shift: false,
+            },
+        );
+        assert_eq!(rwin_down.post_event, None);
+        assert!(rwin_down.swallow_key);
     }
 }
