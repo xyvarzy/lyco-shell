@@ -1,9 +1,13 @@
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::mem::ManuallyDrop;
+use std::mem::{ManuallyDrop, size_of};
 use std::path::Path;
 
-use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, GENERIC_READ, HMODULE, HWND, RECT};
+use windows::Win32::Foundation::{
+    CloseHandle, DXGI_STATUS_OCCLUDED, GENERIC_READ, HANDLE, HMODULE, HWND, LPARAM, LRESULT, RECT,
+    WPARAM,
+};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
@@ -11,9 +15,9 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
     D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Bitmap1,
-    ID2D1BitmapBrush1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1Image,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+    D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1Device,
+    ID2D1DeviceContext, ID2D1Factory1, ID2D1Image, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL,
@@ -48,12 +52,20 @@ use windows::Win32::Graphics::Imaging::{
     IWICImagingFactory, IWICPalette, WICBitmapDitherTypeNone, WICBitmapPaletteTypeMedianCut,
     WICDecodeMetadataCacheOnDemand,
 };
+use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-use windows::Win32::UI::WindowsAndMessaging::{
-    SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows::core::{BOOL, Interface, PCWSTR, w};
+use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DestroyIcon, GCLP_HICON, GetClassLongPtrW, GetWindowThreadProcessId, HICON, ICON_BIG,
+    ICON_SMALL2, SMTO_ABORTIFHUNG, SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SendMessageTimeoutW, SystemParametersInfoW, WM_GETICON,
+};
+use windows::core::{BOOL, Interface, PCWSTR, PWSTR, w};
 
+use crate::win32::desktops::VirtualDesktopState;
 use crate::win32::enum_windows::WindowEntry;
 use crate::win32::thumbnail::DwmThumbnail;
 
@@ -151,6 +163,257 @@ pub struct SwitcherCard {
     pub thumbnail: Option<DwmThumbnail>,
 }
 
+/// Interactive target inside the GNOME Overview bottom Virtual Desktop strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopStripTarget {
+    Desktop(usize),
+    AddDesktop,
+}
+
+/// Computed DIP pill rectangle and target identity for one item in the bottom Desktop Strip.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DesktopStripPill {
+    pub rect: D2D_RECT_F,
+    pub target: DesktopStripTarget,
+}
+
+/// Computes horizontally centered Virtual Desktop pills (`Desktop 1`, `Desktop 2`, ...) plus
+/// a trailing `+` pill positioned at the TOP right beneath the Search Bar pill.
+pub fn compute_desktop_strip_pills(
+    overlay_w_dip: f32,
+    search_bar_bottom_dip: f32,
+    workspace_top_dip: f32,
+    desktop_count: usize,
+) -> Vec<DesktopStripPill> {
+    const PILL_H: f32 = 26.0;
+    const DEFAULT_DESKTOP_W: f32 = 104.0;
+    const ADD_BTN_W: f32 = 30.0;
+    const GAP: f32 = 8.0;
+
+    let count = desktop_count.max(1);
+    let band_h = (workspace_top_dip - search_bar_bottom_dip).max(PILL_H);
+    let pill_h = PILL_H.min((band_h - 6.0).max(20.0));
+    let top = search_bar_bottom_dip + ((band_h - pill_h) * 0.5).max(4.0);
+    let bottom = top + pill_h;
+
+    let max_bar_w = (overlay_w_dip - 64.0).max(160.0);
+    let total_gaps = (count as f32) * GAP;
+    let avail_for_desktops = (max_bar_w - ADD_BTN_W - total_gaps).max(56.0);
+    let desktop_w = (avail_for_desktops / (count as f32))
+        .min(DEFAULT_DESKTOP_W)
+        .max(56.0);
+
+    let total_w = (count as f32) * desktop_w + ADD_BTN_W + total_gaps;
+    let mut x = ((overlay_w_dip - total_w) * 0.5).max(16.0);
+
+    let mut pills = Vec::with_capacity(count + 1);
+    for idx in 0..count {
+        pills.push(DesktopStripPill {
+            rect: D2D_RECT_F {
+                left: x,
+                top,
+                right: x + desktop_w,
+                bottom,
+            },
+            target: DesktopStripTarget::Desktop(idx),
+        });
+        x += desktop_w + GAP;
+    }
+
+    pills.push(DesktopStripPill {
+        rect: D2D_RECT_F {
+            left: x,
+            top,
+            right: x + ADD_BTN_W,
+            bottom,
+        },
+        target: DesktopStripTarget::AddDesktop,
+    });
+
+    pills
+}
+
+/// Hit-tests pointer coordinates `(x_dip, y_dip)` against the Overview top Desktop Strip.
+pub fn hit_test_desktop_strip(
+    pills: &[DesktopStripPill],
+    x_dip: f32,
+    y_dip: f32,
+) -> Option<DesktopStripTarget> {
+    pills.iter().find_map(|pill| {
+        if x_dip >= pill.rect.left
+            && x_dip <= pill.rect.right
+            && y_dip >= pill.rect.top
+            && y_dip <= pill.rect.bottom
+        {
+            Some(pill.target)
+        } else {
+            None
+        }
+    })
+}
+
+/// macOS-style Bottom App Pill Dock constants (in DIPs).
+pub const APP_DOCK_BASE_ICON_SIZE_DIP: f32 = 34.0;
+pub const APP_DOCK_MAX_ICON_SIZE_DIP: f32 = 48.0;
+pub const APP_DOCK_INFLUENCE_RADIUS_DIP: f32 = 90.0;
+pub const APP_DOCK_PROXIMITY_Y_DIP: f32 = 24.0;
+
+/// Single open-application icon slot inside the GNOME Overview bottom App Pill Dock.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AppDockItem {
+    pub card_index: usize,
+    pub icon_rect: D2D_RECT_F,
+    pub hit_rect: D2D_RECT_F,
+    pub rest_center_x: f32,
+}
+
+/// Computed DIP geometry of the bottom-center GNOME App Pill Dock.
+#[derive(Debug, Clone, Default)]
+pub struct AppDockLayout {
+    pub container_rect: D2D_RECT_F,
+    pub items: Vec<AppDockItem>,
+}
+
+impl AppDockLayout {
+    /// Returns `true` if `(x_dip, y_dip)` falls inside the pill container or any lifted
+    /// magnified icon's hit box.
+    pub fn contains_point(&self, x_dip: f32, y_dip: f32) -> bool {
+        if self.items.is_empty() {
+            return false;
+        }
+        let in_pill = x_dip >= self.container_rect.left
+            && x_dip <= self.container_rect.right
+            && y_dip >= self.container_rect.top
+            && y_dip <= self.container_rect.bottom;
+        in_pill || self.hit_test_item(x_dip, y_dip).is_some()
+    }
+
+    /// Returns `true` if `(x_dip, y_dip)` is within the vertical & horizontal proximity band
+    /// that activates macOS Dock magnification.
+    pub fn is_in_magnification_zone(&self, x_dip: f32, y_dip: f32) -> bool {
+        if self.items.is_empty() {
+            return false;
+        }
+        x_dip >= self.container_rect.left - APP_DOCK_INFLUENCE_RADIUS_DIP * 0.5
+            && x_dip <= self.container_rect.right + APP_DOCK_INFLUENCE_RADIUS_DIP * 0.5
+            && y_dip >= self.container_rect.top - APP_DOCK_PROXIMITY_Y_DIP
+            && y_dip <= self.container_rect.bottom + APP_DOCK_PROXIMITY_Y_DIP
+    }
+
+    /// Hit-tests `(x_dip, y_dip)` against each magnified icon's bounding rect.
+    pub fn hit_test_item(&self, x_dip: f32, y_dip: f32) -> Option<usize> {
+        self.items.iter().find_map(|item| {
+            if x_dip >= item.hit_rect.left
+                && x_dip <= item.hit_rect.right
+                && y_dip >= item.hit_rect.top
+                && y_dip <= item.hit_rect.bottom
+            {
+                Some(item.card_index)
+            } else {
+                None
+            }
+        })
+    }
+}
+
+/// Computes the dynamic bottom-aligned macOS-style App Pill Dock centered in the bottom margin
+/// of `rcWork`:
+/// - Stable container pill height (`base_size + 20.0` = `54.0 DIP`), `corner_radius = 20.0 DIP`.
+/// - Dynamic container width adapting to `sum(base_size * scales[i]) + gaps + 2 * pad_x`.
+/// - Icons are bottom-aligned on a fixed baseline so magnified icons lift smoothly above the pill.
+pub fn compute_app_dock_layout(
+    overlay_w_dip: f32,
+    overlay_h_dip: f32,
+    workspace_bottom_dip: f32,
+    scales: &[f32],
+) -> AppDockLayout {
+    let card_count = scales.len();
+    if card_count == 0 {
+        return AppDockLayout::default();
+    }
+
+    const PAD_X: f32 = 16.0;
+    const GAP: f32 = 12.0;
+    const BASE_SIZE: f32 = APP_DOCK_BASE_ICON_SIZE_DIP;
+    const PILL_H: f32 = BASE_SIZE + 20.0; // 54.0 DIP stable pill height
+
+    let bottom_band = (overlay_h_dip - workspace_bottom_dip).max(PILL_H);
+    let pill_h = PILL_H.min((bottom_band - 4.0).max(44.0));
+    let pill_bottom = (overlay_h_dip - 6.0).max(workspace_bottom_dip + pill_h);
+    let pill_top = pill_bottom - pill_h;
+    // Fixed baseline leaves 12 DIP below each icon for the running indicator dot.
+    let icon_baseline_y = pill_bottom - 12.0;
+
+    let max_dock_w = (overlay_w_dip - 48.0).max(120.0);
+    let max_content_w = (max_dock_w - 2.0 * PAD_X).max(40.0);
+
+    let rest_total_w =
+        (card_count as f32) * BASE_SIZE + ((card_count.saturating_sub(1)) as f32) * GAP;
+    let rest_shrink = (max_content_w / rest_total_w).min(1.0);
+    let rest_icon_w = (BASE_SIZE * rest_shrink).max(20.0);
+    let rest_gap = (GAP * rest_shrink).max(6.0);
+    let rest_content_w =
+        (card_count as f32) * rest_icon_w + ((card_count.saturating_sub(1)) as f32) * rest_gap;
+    let rest_start_x = ((overlay_w_dip - (rest_content_w + 2.0 * PAD_X)) * 0.5).max(16.0) + PAD_X;
+
+    let mut raw_scaled_sum = 0.0_f32;
+    for &s in scales {
+        let clamped_s = if s.is_finite() { s.clamp(1.0, 2.0) } else { 1.0 };
+        raw_scaled_sum += BASE_SIZE * clamped_s;
+    }
+    let raw_total_w = raw_scaled_sum + ((card_count.saturating_sub(1)) as f32) * GAP;
+    let shrink = (max_content_w / raw_total_w).min(1.0);
+    let gap = (GAP * shrink).max(6.0);
+    let content_w = raw_scaled_sum * shrink + ((card_count.saturating_sub(1)) as f32) * gap;
+
+    let dock_w = content_w + 2.0 * PAD_X;
+    let dock_left = ((overlay_w_dip - dock_w) * 0.5).max(16.0);
+    let container_rect = D2D_RECT_F {
+        left: dock_left,
+        top: pill_top,
+        right: dock_left + dock_w,
+        bottom: pill_bottom,
+    };
+
+    let mut x = dock_left + PAD_X;
+    let mut items = Vec::with_capacity(card_count);
+    for (card_index, &s) in scales.iter().enumerate() {
+        let clamped_s = if s.is_finite() { s.clamp(1.0, 2.0) } else { 1.0 };
+        let icon_size = (BASE_SIZE * clamped_s * shrink).max(20.0);
+        let icon_bottom = icon_baseline_y;
+        let icon_top = icon_bottom - icon_size;
+
+        let icon_rect = D2D_RECT_F {
+            left: x,
+            top: icon_top,
+            right: x + icon_size,
+            bottom: icon_bottom,
+        };
+        let half_gap = gap * 0.5;
+        let hit_rect = D2D_RECT_F {
+            left: (x - half_gap).max(container_rect.left),
+            top: icon_top.min(container_rect.top),
+            right: (x + icon_size + half_gap).min(container_rect.right),
+            bottom: container_rect.bottom,
+        };
+        let rest_center_x =
+            rest_start_x + (card_index as f32) * (rest_icon_w + rest_gap) + rest_icon_w * 0.5;
+
+        items.push(AppDockItem {
+            card_index,
+            icon_rect,
+            hit_rect,
+            rest_center_x,
+        });
+        x += icon_size + gap;
+    }
+
+    AppDockLayout {
+        container_rect,
+        items,
+    }
+}
+
 /// Per-card rendering data for one frame of GNOME-Style Overview (`OpeningOverview` /
 /// `Overview` / `ClosingOverview`).
 #[derive(Debug, Clone, Copy)]
@@ -176,6 +439,7 @@ pub enum PresentOutcome {
 ///
 /// Field declaration order enforces safe RAII drop ordering.
 pub struct GpuRenderer {
+    icon_cache: HashMap<isize, Option<ID2D1Bitmap1>>,
     wallpaper_brush: Option<ID2D1BitmapBrush1>,
     wallpaper_bitmap: Option<ID2D1Bitmap1>,
     wallpaper_path: Option<String>,
@@ -404,6 +668,7 @@ impl GpuRenderer {
         );
 
         let mut renderer = Self {
+            icon_cache: HashMap::new(),
             wallpaper_brush: None,
             wallpaper_bitmap: None,
             wallpaper_path: None,
@@ -469,6 +734,26 @@ impl GpuRenderer {
                     "Failed to decode desktop wallpaper via WIC; falling back to #1c1c22 surface"
                 );
             }
+        }
+    }
+
+    /// Extracts and caches `ID2D1Bitmap1` application icons (via `WM_GETICON` -> `GCLP_HICON` ->
+    /// `SHGetFileInfoW` -> WIC `CreateBitmapFromHICON`) for all `hwnds` not yet present in cache.
+    pub fn warm_window_icons(&mut self, hwnds: &[HWND]) {
+        // Keep cache bounded by pruning closed HWNDs when it grows large.
+        if self.icon_cache.len() > 64 {
+            self.icon_cache
+                .retain(|&key, _| hwnds.iter().any(|h| (h.0 as isize) == key));
+        }
+
+        for &hwnd in hwnds {
+            let key = hwnd.0 as isize;
+            if key == 0 || self.icon_cache.contains_key(&key) {
+                continue;
+            }
+            let bitmap = extract_window_hicon(hwnd)
+                .and_then(|icon| hicon_to_d2d_bitmap(&self.d2d_context, icon.hicon()).ok());
+            self.icon_cache.insert(key, bitmap);
         }
     }
 
@@ -781,6 +1066,11 @@ impl GpuRenderer {
         search_bar_rect_dip: D2D_RECT_F,
         search_query_utf16: &[u16],
         visible_match_count: usize,
+        desktops: &VirtualDesktopState,
+        desktop_pills: &[DesktopStripPill],
+        hovered_desktop: Option<DesktopStripTarget>,
+        app_dock: &AppDockLayout,
+        hovered_dock_card: Option<usize>,
         cards: &[SwitcherCard],
         items: &[OverviewRenderItem],
         wait_for_vblank: bool,
@@ -848,18 +1138,28 @@ impl GpuRenderer {
             let animated_ws_radius = 18.0 * canvas_p;
             self.draw_gnome_workspace_card(animated_ws_rect, animated_ws_radius, canvas_p);
 
-            // 3. Top-center GNOME Search Pill bar: fades in smoothly with a gentle slide down from top.
+            // 3. Top-center GNOME Search Pill bar + Top Desktop Strip right below it.
             if canvas_p > 0.001 {
-                let search_slide_y = -14.0 * (1.0 - canvas_p);
+                let top_slide_y = -14.0 * (1.0 - canvas_p);
                 let animated_search_rect = D2D_RECT_F {
                     left: search_bar_rect_dip.left,
-                    top: search_bar_rect_dip.top + search_slide_y,
+                    top: search_bar_rect_dip.top + top_slide_y,
                     right: search_bar_rect_dip.right,
-                    bottom: search_bar_rect_dip.bottom + search_slide_y,
+                    bottom: search_bar_rect_dip.bottom + top_slide_y,
                 };
                 self.draw_gnome_search_pill(
                     animated_search_rect,
                     search_query_utf16,
+                    canvas_p,
+                    draw_text_opts,
+                );
+
+                // 3b. Top-center Virtual Desktop strip right underneath the Search Bar.
+                self.draw_gnome_desktop_strip(
+                    desktops,
+                    desktop_pills,
+                    hovered_desktop,
+                    top_slide_y,
                     canvas_p,
                     draw_text_opts,
                 );
@@ -913,6 +1213,20 @@ impl GpuRenderer {
                 for &idx in &*draw_order {
                     self.draw_overview_card_chrome(&cards[idx], &items[idx], ui_a, draw_text_opts);
                 }
+            }
+
+            // 5. Bottom-center macOS-magnified App Pill Dock + floating tooltip drawn AFTER
+            //    the Workspace Card and window card chrome so lifted icons & tooltips never clip.
+            if canvas_p > 0.001 {
+                let dock_slide_y = 14.0 * (1.0 - canvas_p);
+                self.draw_gnome_app_dock(
+                    app_dock,
+                    cards,
+                    hovered_dock_card,
+                    dock_slide_y,
+                    canvas_p,
+                    draw_text_opts,
+                );
             }
 
             self.d2d_context
@@ -1240,6 +1554,369 @@ impl GpuRenderer {
                     &self.search_placeholder_format,
                     &text_rect,
                     &self.text_muted_brush,
+                    draw_text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+    }
+
+    /// Draws the centered bottom Virtual Desktop strip (`Desktop 1`, `Desktop 2`, ..., `+`)
+    /// with active highlight and hover feedback.
+    unsafe fn draw_gnome_desktop_strip(
+        &self,
+        desktops: &VirtualDesktopState,
+        desktop_pills: &[DesktopStripPill],
+        hovered_desktop: Option<DesktopStripTarget>,
+        slide_y_dip: f32,
+        alpha: f32,
+        draw_text_opts: windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS,
+    ) {
+        let a = alpha.clamp(0.0, 1.0);
+        if a <= 0.001 || desktop_pills.is_empty() {
+            return;
+        }
+
+        for pill in desktop_pills {
+            let rect = D2D_RECT_F {
+                left: pill.rect.left,
+                top: pill.rect.top + slide_y_dip,
+                right: pill.rect.right,
+                bottom: pill.rect.bottom + slide_y_dip,
+            };
+            let radius = ((rect.bottom - rect.top) * 0.5).max(8.0);
+            let is_active = matches!(
+                pill.target,
+                DesktopStripTarget::Desktop(idx) if idx == desktops.active_index
+            );
+            let is_hovered = hovered_desktop == Some(pill.target);
+
+            let (fill_color, border_color, border_w, text_color) = if is_active {
+                (
+                    D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 0.20 * a,
+                    },
+                    D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 0.58 * a,
+                    },
+                    1.25_f32,
+                    D2D1_COLOR_F {
+                        r: 0.98,
+                        g: 0.99,
+                        b: 1.0,
+                        a: 0.98 * a,
+                    },
+                )
+            } else if is_hovered {
+                (
+                    D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 0.12 * a,
+                    },
+                    D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 0.34 * a,
+                    },
+                    1.0_f32,
+                    D2D1_COLOR_F {
+                        r: 0.96,
+                        g: 0.97,
+                        b: 0.99,
+                        a: 0.96 * a,
+                    },
+                )
+            } else {
+                (
+                    D2D1_COLOR_F {
+                        r: 28.0 / 255.0,
+                        g: 28.0 / 255.0,
+                        b: 34.0 / 255.0,
+                        a: 0.88 * a,
+                    },
+                    D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 0.12 * a,
+                    },
+                    1.0_f32,
+                    D2D1_COLOR_F {
+                        r: 0.80,
+                        g: 0.82,
+                        b: 0.87,
+                        a: 0.80 * a,
+                    },
+                )
+            };
+
+            unsafe {
+                self.title_pill_brush.SetColor(&fill_color);
+                let rounded = D2D1_ROUNDED_RECT {
+                    rect,
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                self.d2d_context
+                    .FillRoundedRectangle(&rounded, &self.title_pill_brush);
+
+                self.title_pill_border_brush.SetColor(&border_color);
+                let inset = border_w * 0.5;
+                let border_rounded = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: rect.left + inset,
+                        top: rect.top + inset,
+                        right: rect.right - inset,
+                        bottom: rect.bottom - inset,
+                    },
+                    radiusX: (radius - inset).max(1.0),
+                    radiusY: (radius - inset).max(1.0),
+                };
+                self.d2d_context.DrawRoundedRectangle(
+                    &border_rounded,
+                    &self.title_pill_border_brush,
+                    border_w,
+                    None::<&ID2D1StrokeStyle>,
+                );
+
+                self.text_title_brush.SetColor(&text_color);
+                match pill.target {
+                    DesktopStripTarget::Desktop(idx) => {
+                        if let Some(info) = desktops.desktops.get(idx) {
+                            let text_rect = D2D_RECT_F {
+                                left: rect.left + 8.0,
+                                top: rect.top,
+                                right: (rect.right - 8.0).max(rect.left + 10.0),
+                                bottom: rect.bottom,
+                            };
+                            self.d2d_context.DrawText(
+                                &info.name_utf16,
+                                &self.search_placeholder_format,
+                                &text_rect,
+                                &self.text_title_brush,
+                                draw_text_opts,
+                                DWRITE_MEASURING_MODE_NATURAL,
+                            );
+                        }
+                    }
+                    DesktopStripTarget::AddDesktop => {
+                        self.d2d_context.DrawText(
+                            w!("+").as_wide(),
+                            &self.search_placeholder_format,
+                            &rect,
+                            &self.text_title_brush,
+                            draw_text_opts,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Draws the bottom-center GNOME App Pill Dock (`#1e1e24` alpha `0.85`, `corner_radius = 20 DIP`)
+    /// containing cached application icons, running dots, hover highlight, and hover tooltip.
+    unsafe fn draw_gnome_app_dock(
+        &self,
+        dock: &AppDockLayout,
+        cards: &[SwitcherCard],
+        hovered_dock_card: Option<usize>,
+        slide_y_dip: f32,
+        alpha: f32,
+        draw_text_opts: windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS,
+    ) {
+        const DOCK_RADIUS: f32 = 20.0;
+        let a = alpha.clamp(0.0, 1.0);
+        if a <= 0.001 || dock.items.is_empty() {
+            return;
+        }
+
+        let container = D2D_RECT_F {
+            left: dock.container_rect.left,
+            top: dock.container_rect.top + slide_y_dip,
+            right: dock.container_rect.right,
+            bottom: dock.container_rect.bottom + slide_y_dip,
+        };
+
+        unsafe {
+            self.draw_soft_drop_shadow(container, DOCK_RADIUS, 0.25, a);
+
+            // Translucent dark pill background (`#1e1e24`, alpha 0.85) + crisp hairline border.
+            self.title_pill_brush.SetColor(&D2D1_COLOR_F {
+                r: 30.0 / 255.0,
+                g: 30.0 / 255.0,
+                b: 36.0 / 255.0,
+                a: 0.85 * a,
+            });
+            let dock_rounded = D2D1_ROUNDED_RECT {
+                rect: container,
+                radiusX: DOCK_RADIUS,
+                radiusY: DOCK_RADIUS,
+            };
+            self.d2d_context
+                .FillRoundedRectangle(&dock_rounded, &self.title_pill_brush);
+
+            self.title_pill_border_brush.SetColor(&D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.14 * a,
+            });
+            let border_rounded = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: container.left + 0.5,
+                    top: container.top + 0.5,
+                    right: container.right - 0.5,
+                    bottom: container.bottom - 0.5,
+                },
+                radiusX: DOCK_RADIUS - 0.5,
+                radiusY: DOCK_RADIUS - 0.5,
+            };
+            self.d2d_context.DrawRoundedRectangle(
+                &border_rounded,
+                &self.title_pill_border_brush,
+                1.0,
+                None::<&ID2D1StrokeStyle>,
+            );
+
+            let mut hovered_tooltip: Option<(f32, f32, &SwitcherCard)> = None;
+
+            for item in &dock.items {
+                let Some(card) = cards.get(item.card_index) else {
+                    continue;
+                };
+                let icon_rect = D2D_RECT_F {
+                    left: item.icon_rect.left,
+                    top: item.icon_rect.top + slide_y_dip,
+                    right: item.icon_rect.right,
+                    bottom: item.icon_rect.bottom + slide_y_dip,
+                };
+                let is_hovered = hovered_dock_card == Some(item.card_index);
+
+                if is_hovered {
+                    let cx = (icon_rect.left + icon_rect.right) * 0.5;
+                    hovered_tooltip = Some((cx, icon_rect.top, card));
+                }
+
+                // Draw cached WIC `ID2D1Bitmap1` icon or clean rounded fallback tile (no white hover box).
+                let key = card.entry.hwnd.0 as isize;
+                if let Some(Some(icon_bmp)) = self.icon_cache.get(&key) {
+                    self.d2d_context.DrawBitmap(
+                        icon_bmp,
+                        Some(&icon_rect),
+                        a,
+                        D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                        None,
+                        None,
+                    );
+                } else {
+                    self.badge_fill_brush.SetColor(&D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 0.14 * a,
+                    });
+                    let fallback = D2D1_ROUNDED_RECT {
+                        rect: icon_rect,
+                        radiusX: 8.0,
+                        radiusY: 8.0,
+                    };
+                    self.d2d_context
+                        .FillRoundedRectangle(&fallback, &self.badge_fill_brush);
+                }
+
+                // Small running indicator dot centered below each open application icon.
+                let dot_cx = (icon_rect.left + icon_rect.right) * 0.5;
+                let dot_top = (container.bottom - 8.5).max(icon_rect.bottom + 3.0);
+                let dot_r = 2.0_f32;
+                let dot = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: dot_cx - dot_r,
+                        top: dot_top,
+                        right: dot_cx + dot_r,
+                        bottom: dot_top + dot_r * 2.0,
+                    },
+                    radiusX: dot_r,
+                    radiusY: dot_r,
+                };
+                self.text_title_brush.SetColor(&D2D1_COLOR_F {
+                    r: 0.94,
+                    g: 0.96,
+                    b: 1.0,
+                    a: (if is_hovered { 0.98 } else { 0.72 }) * a,
+                });
+                self.d2d_context
+                    .FillRoundedRectangle(&dot, &self.text_title_brush);
+            }
+
+            // Compact floating tooltip label positioned ~10 DIP above the peak of the magnified icon.
+            if let Some((cx, icon_top, card)) = hovered_tooltip {
+                let tip_w = 188.0_f32;
+                let tip_h = 24.0_f32;
+                let scale = (self.dpi as f32) / 96.0;
+                let overlay_w_dip = (self.width_px as f32) / scale;
+                let tip_left =
+                    (cx - tip_w * 0.5).clamp(12.0, (overlay_w_dip - tip_w - 12.0).max(12.0));
+                let tip_bottom = icon_top - 10.0;
+                let tip_rect = D2D_RECT_F {
+                    left: tip_left,
+                    top: tip_bottom - tip_h,
+                    right: tip_left + tip_w,
+                    bottom: tip_bottom,
+                };
+                self.title_pill_brush.SetColor(&D2D1_COLOR_F {
+                    r: 20.0 / 255.0,
+                    g: 20.0 / 255.0,
+                    b: 26.0 / 255.0,
+                    a: 0.92 * a,
+                });
+                let tip_rounded = D2D1_ROUNDED_RECT {
+                    rect: tip_rect,
+                    radiusX: 7.0,
+                    radiusY: 7.0,
+                };
+                self.d2d_context
+                    .FillRoundedRectangle(&tip_rounded, &self.title_pill_brush);
+
+                self.title_pill_border_brush.SetColor(&D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 0.16 * a,
+                });
+                self.d2d_context.DrawRoundedRectangle(
+                    &tip_rounded,
+                    &self.title_pill_border_brush,
+                    1.0,
+                    None::<&ID2D1StrokeStyle>,
+                );
+
+                let text_rect = D2D_RECT_F {
+                    left: tip_rect.left + 8.0,
+                    top: tip_rect.top,
+                    right: tip_rect.right - 8.0,
+                    bottom: tip_rect.bottom,
+                };
+                self.text_title_brush.SetColor(&D2D1_COLOR_F {
+                    r: 0.96,
+                    g: 0.97,
+                    b: 0.99,
+                    a: 0.96 * a,
+                });
+                self.d2d_context.DrawText(
+                    card.entry.display_title_utf16(),
+                    &self.search_placeholder_format,
+                    &text_rect,
+                    &self.text_title_brush,
                     draw_text_opts,
                     DWRITE_MEASURING_MODE_NATURAL,
                 );
@@ -2049,6 +2726,169 @@ fn load_wallpaper_bitmap_wic(
             .map_err(|err| format!("CreateBitmapBrush failed: {err}"))?;
 
         Ok((bitmap, brush))
+    }
+}
+
+/// RAII wrapper distinguishing borrowed window `HICON`s (`WM_GETICON` / `GetClassLongPtrW`,
+/// which MUST NOT be destroyed) from owned `HICON`s returned by `SHGetFileInfoW`.
+enum ExtractedIcon {
+    Borrowed(HICON),
+    Owned(HICON),
+}
+
+impl ExtractedIcon {
+    const fn hicon(&self) -> HICON {
+        match *self {
+            Self::Borrowed(h) | Self::Owned(h) => h,
+        }
+    }
+}
+
+impl Drop for ExtractedIcon {
+    fn drop(&mut self) {
+        if let Self::Owned(h) = *self {
+            if !h.is_invalid() {
+                // SAFETY: Only destroys icons freshly allocated by `SHGetFileInfoW`.
+                unsafe {
+                    let _ = DestroyIcon(h);
+                }
+            }
+        }
+    }
+}
+
+struct ProcessHandleGuard(HANDLE);
+
+impl Drop for ProcessHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: Closes process handle returned by `OpenProcess`.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Extracts an `HICON` for `hwnd` using the 4-step fallback chain:
+/// 1) `SendMessageTimeoutW(WM_GETICON, ICON_BIG, 50ms)`
+/// 2) `SendMessageTimeoutW(WM_GETICON, ICON_SMALL2, 50ms)`
+/// 3) `GetClassLongPtrW(GCLP_HICON)`
+/// 4) Process executable path -> `SHGetFileInfoW(..., SHGFI_ICON | SHGFI_LARGEICON)`
+fn extract_window_hicon(hwnd: HWND) -> Option<ExtractedIcon> {
+    if hwnd.is_invalid() {
+        return None;
+    }
+
+    for icon_kind in [ICON_BIG, ICON_SMALL2] {
+        let mut raw_icon: usize = 0;
+        // SAFETY: Non-blocking `SendMessageTimeoutW` with 50ms timeout avoids hanging on frozen apps.
+        let ok = unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                WM_GETICON,
+                WPARAM(icon_kind as usize),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                50,
+                Some(&mut raw_icon),
+            )
+        };
+        if ok != LRESULT(0) && raw_icon != 0 {
+            return Some(ExtractedIcon::Borrowed(HICON(raw_icon as *mut c_void)));
+        }
+    }
+
+    // SAFETY: Queries window class icon handle (borrowed, owned by window class).
+    let class_icon = unsafe { GetClassLongPtrW(hwnd, GCLP_HICON) };
+    if class_icon != 0 {
+        return Some(ExtractedIcon::Borrowed(HICON(class_icon as *mut c_void)));
+    }
+
+    // Fallback 4: resolve process executable path and ask Shell for its large icon.
+    let exe_wide = query_process_exe_path_wide(hwnd)?;
+    let mut sfi = SHFILEINFOW::default();
+    // SAFETY: `exe_wide` is NUL-terminated; `sfi` receives an owned `HICON` when `SHGFI_ICON` succeeds.
+    let res = unsafe {
+        SHGetFileInfoW(
+            PCWSTR(exe_wide.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut sfi),
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON,
+        )
+    };
+    if res != 0 && !sfi.hIcon.is_invalid() {
+        Some(ExtractedIcon::Owned(sfi.hIcon))
+    } else {
+        None
+    }
+}
+
+fn query_process_exe_path_wide(hwnd: HWND) -> Option<Vec<u16>> {
+    let mut pid: u32 = 0;
+    // SAFETY: Queries owning process ID of `hwnd`.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == 0 {
+        return None;
+    }
+
+    // SAFETY: Requests minimal read-only query permission to inspect the executable image path.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let guard = ProcessHandleGuard(handle);
+
+    let mut buf = vec![0u16; 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: `buf` is valid writable UTF-16 storage of length `len`.
+    unsafe {
+        QueryFullProcessImageNameW(guard.0, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+    }
+    .ok()?;
+
+    let used = (len as usize).min(buf.len());
+    if used == 0 {
+        return None;
+    }
+    buf.truncate(used);
+    buf.push(0);
+    Some(buf)
+}
+
+/// Converts a Win32 `HICON` into a Direct2D `ID2D1Bitmap1` via WIC (`GUID_WICPixelFormat32bppPBGRA`).
+fn hicon_to_d2d_bitmap(
+    d2d_context: &ID2D1DeviceContext,
+    hicon: HICON,
+) -> Result<ID2D1Bitmap1, String> {
+    // SAFETY: COM is initialized on the UI thread; all WIC/D2D interfaces are RAII-owned.
+    unsafe {
+        let wic_factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                .map_err(|err| format!("CoCreateInstance(CLSID_WICImagingFactory) failed: {err}"))?;
+
+        let wic_bmp = wic_factory
+            .CreateBitmapFromHICON(hicon)
+            .map_err(|err| format!("CreateBitmapFromHICON failed: {err}"))?;
+
+        let converter: IWICFormatConverter = wic_factory
+            .CreateFormatConverter()
+            .map_err(|err| format!("CreateFormatConverter failed: {err}"))?;
+
+        converter
+            .Initialize(
+                &wic_bmp,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None::<&IWICPalette>,
+                0.0,
+                WICBitmapPaletteTypeMedianCut,
+            )
+            .map_err(|err| format!("IWICFormatConverter::Initialize (icon) failed: {err}"))?;
+
+        d2d_context
+            .CreateBitmapFromWicBitmap(&converter, None)
+            .map_err(|err| format!("CreateBitmapFromWicBitmap (icon) failed: {err}"))
     }
 }
 

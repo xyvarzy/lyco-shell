@@ -1,4 +1,5 @@
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -10,6 +11,7 @@ use crate::anim::{
     compute_overview_spread_layout, compute_overview_workspace_rect, hit_test_overview_grid,
     navigate_overview_grid, scale_rect_around_center,
 };
+use crate::win32::desktops::{self, VirtualDesktopState};
 use crate::win32::enum_windows::{
     activate_window, capture_foreground_outgoing_window, default_selected_index,
     enumerate_switcher_windows, get_window_target_rect,
@@ -17,11 +19,14 @@ use crate::win32::enum_windows::{
 use crate::win32::hotkey::{HotkeyAction, HotkeyGuard, OverviewNavHotkeysGuard};
 use crate::win32::keyboard_hook::{self, KeyboardHookGuard, SwitcherEvent};
 use crate::win32::renderer::{
-    BASE_CARD_GAP_DIP, BASE_MARGIN_LEFT_DIP, CardLayoutDip, EMPHASIS_SCALE_GAIN,
-    EMPHASIS_SHIFT_X_DIP, FALLBACK_THUMB_HEIGHT_DIP, FALLBACK_THUMB_WIDTH_DIP, GpuRenderer,
-    LIST_PADDING_Y_DIP, MAX_THUMB_HEIGHT_DIP, MAX_THUMB_WIDTH_DIP, OverviewRenderItem,
-    PresentOutcome, SwitcherCard, TITLE_PILL_GAP_DIP, TITLE_PILL_HEIGHT_DIP,
-    compute_slide_offset_x_dip, preview_slot_to_physical_rect, spring_progress_to_opacity,
+    APP_DOCK_BASE_ICON_SIZE_DIP, APP_DOCK_INFLUENCE_RADIUS_DIP, APP_DOCK_MAX_ICON_SIZE_DIP,
+    AppDockLayout, BASE_CARD_GAP_DIP, BASE_MARGIN_LEFT_DIP, CardLayoutDip, DesktopStripPill,
+    DesktopStripTarget, EMPHASIS_SCALE_GAIN, EMPHASIS_SHIFT_X_DIP, FALLBACK_THUMB_HEIGHT_DIP,
+    FALLBACK_THUMB_WIDTH_DIP, GpuRenderer, LIST_PADDING_Y_DIP, MAX_THUMB_HEIGHT_DIP,
+    MAX_THUMB_WIDTH_DIP, OverviewRenderItem, PresentOutcome, SwitcherCard, TITLE_PILL_GAP_DIP,
+    TITLE_PILL_HEIGHT_DIP, compute_app_dock_layout, compute_desktop_strip_pills,
+    compute_slide_offset_x_dip, hit_test_desktop_strip, preview_slot_to_physical_rect,
+    spring_progress_to_opacity,
 };
 use crate::win32::thumbnail::{
     DwmThumbnail, fit_aspect_ratio_rect, fit_aspect_ratio_size_dip,
@@ -74,6 +79,10 @@ const OVERVIEW_MINIMIZED_START_SCALE: f32 = 0.78;
 const OVERVIEW_REAPPEAR_START_SCALE: f32 = 0.84;
 /// Maximum character length accepted in the Overview live search pill.
 const MAX_OVERVIEW_SEARCH_LEN: usize = 64;
+/// Settling epsilon for macOS-style Bottom App Dock icon magnification scales.
+const DOCK_MAG_SETTLE_EPS: f32 = 0.002;
+/// Exponential smoothing factor per 60Hz frame (`~0.22`) for silky Dock icon magnification.
+const DOCK_MAG_LERP_60HZ: f32 = 0.22;
 
 /// Progress threshold (`t >= 0.999`) at which Dual-Swap locks `incoming` at 100% target rect
 /// and hands off cleanly to the real foreground window B.
@@ -84,6 +93,8 @@ const DUAL_SWAP_SETTLE_POS_EPS: f32 = 0.001;
 /// Maximum `DwmFlush()` cycles (~41 ms at 144Hz) while confirming `GetForegroundWindow() == incoming_hwnd`
 /// after `activate_window` before hiding the overlay.
 const MAX_FOREGROUND_HANDOFF_VBLANKS: u32 = 6;
+/// Extended `DwmFlush()` cap when restoring a previously minimized window (`SW_RESTORE` + foreground).
+const MAX_MINIMIZED_HANDOFF_VBLANKS: u32 = 10;
 /// Minimum confirmed foreground `DwmFlush()` cycles (within `MAX_FOREGROUND_HANDOFF_VBLANKS`)
 /// so `dwm.exe` finishes compositing the newly promoted window behind the overlay before `SW_HIDE`.
 const MIN_CONFIRMED_FOREGROUND_VBLANKS: u32 = 2;
@@ -262,6 +273,20 @@ pub const fn target_overview_emphasis(card_index: usize, focus_index: Option<usi
     match focus_index {
         Some(focus) if focus == card_index => 1.0,
         _ => 0.0,
+    }
+}
+
+/// Computes the macOS-style cosine magnification target scale (`1.0 ..= max_size / base_size`)
+/// for a Bottom App Dock icon given horizontal cursor distance `|cursor_x - icon_center_x|`.
+pub fn compute_dock_magnification_target(cursor_x: f32, icon_center_x: f32) -> f32 {
+    let dx = (cursor_x - icon_center_x).abs();
+    if dx < APP_DOCK_INFLUENCE_RADIUS_DIP {
+        let factor =
+            0.5 * (1.0 + (std::f32::consts::PI * dx / APP_DOCK_INFLUENCE_RADIUS_DIP).cos());
+        let max_gain = (APP_DOCK_MAX_ICON_SIZE_DIP / APP_DOCK_BASE_ICON_SIZE_DIP) - 1.0;
+        1.0 + max_gain * factor
+    } else {
+        1.0
     }
 }
 
@@ -661,6 +686,8 @@ pub struct OverlayController {
     overview_all_source_sizes: Vec<Option<(i32, i32)>>,
     overview_filtered_indices: Vec<usize>,
     overview_slots: Vec<OverviewGridSlot>,
+    dock_current_scales: Vec<f32>,
+    dock_target_scales: Vec<f32>,
     outgoing_window_id: Option<usize>,
     transition_target_index: Option<usize>,
     overview_transition_target: Option<usize>,
@@ -691,6 +718,8 @@ impl OverlayController {
             overview_all_source_sizes: Vec::new(),
             overview_filtered_indices: Vec::new(),
             overview_slots: Vec::new(),
+            dock_current_scales: Vec::new(),
+            dock_target_scales: Vec::new(),
             outgoing_window_id: None,
             transition_target_index: None,
             overview_transition_target: None,
@@ -732,6 +761,58 @@ impl OverlayController {
 
     pub fn overview_slots(&self) -> &[OverviewGridSlot] {
         &self.overview_slots
+    }
+
+    pub fn dock_current_scales(&self) -> &[f32] {
+        &self.dock_current_scales
+    }
+
+    pub fn has_active_dock_magnification(&self) -> bool {
+        self.dock_current_scales
+            .iter()
+            .zip(self.dock_target_scales.iter())
+            .any(|(&cur, &tgt)| (cur - tgt).abs() > DOCK_MAG_SETTLE_EPS)
+    }
+
+    pub fn set_dock_target_scales_from_cursor(
+        &mut self,
+        cursor_x: Option<f32>,
+        rest_centers_x: &[f32],
+    ) {
+        if let Some(cx) = cursor_x {
+            for (idx, tgt) in self.dock_target_scales.iter_mut().enumerate() {
+                if let Some(&icon_cx) = rest_centers_x.get(idx) {
+                    *tgt = compute_dock_magnification_target(cx, icon_cx);
+                } else {
+                    *tgt = 1.0;
+                }
+            }
+        } else {
+            for tgt in &mut self.dock_target_scales {
+                *tgt = 1.0;
+            }
+        }
+    }
+
+    fn step_dock_magnification(&mut self, dt: f32) {
+        if self.dock_current_scales.is_empty() || dt <= 0.0 || !dt.is_finite() {
+            return;
+        }
+        let alpha = (1.0 - (1.0 - DOCK_MAG_LERP_60HZ).powf(dt * 60.0)).clamp(0.0, 1.0);
+        for (cur, &tgt) in self
+            .dock_current_scales
+            .iter_mut()
+            .zip(self.dock_target_scales.iter())
+        {
+            if (*cur - tgt).abs() <= DOCK_MAG_SETTLE_EPS {
+                *cur = tgt;
+            } else {
+                *cur += (tgt - *cur) * alpha;
+                if (*cur - tgt).abs() <= DOCK_MAG_SETTLE_EPS {
+                    *cur = tgt;
+                }
+            }
+        }
     }
 
     pub fn overview_filtered_indices(&self) -> &[usize] {
@@ -810,6 +891,9 @@ impl OverlayController {
                     .overview_relayout_spring
                     .is_settled(SETTLE_POS_EPS, SETTLE_VEL_EPS)
                 {
+                    return true;
+                }
+                if self.has_active_dock_magnification() {
                     return true;
                 }
                 self.card_springs
@@ -1139,6 +1223,8 @@ impl OverlayController {
         self.overview_spring = Spring::new(overview_open_spring_config(), 0.0);
         self.overview_spring.set_target(1.0);
         self.overview_relayout_spring = Spring::new(overview_relayout_spring_config(), 1.0);
+        self.dock_current_scales = vec![1.0; count];
+        self.dock_target_scales = vec![1.0; count];
         self.state = OverlayState::OpeningOverview;
     }
 
@@ -1192,6 +1278,9 @@ impl OverlayController {
         self.hovered_index = None;
         for sp in &mut self.card_springs {
             sp.set_target(0.0);
+        }
+        for tgt in &mut self.dock_target_scales {
+            *tgt = 1.0;
         }
         self.overview_spring.set_target(0.0);
         self.state = OverlayState::ClosingOverview;
@@ -1258,6 +1347,10 @@ impl OverlayController {
         }
     }
 
+    pub fn reset_to_hidden_immediate(&mut self) {
+        self.reset_to_hidden_clean();
+    }
+
     fn reset_to_hidden_clean(&mut self) {
         self.state = OverlayState::Hidden;
         self.slide_spring = Spring::new(strip_slide_spring_config(), 0.0);
@@ -1272,6 +1365,8 @@ impl OverlayController {
         self.overview_all_source_sizes.clear();
         self.overview_filtered_indices.clear();
         self.overview_slots.clear();
+        self.dock_current_scales.clear();
+        self.dock_target_scales.clear();
         self.outgoing_window_id = None;
         self.transition_target_index = None;
         self.overview_transition_target = None;
@@ -1320,6 +1415,8 @@ impl OverlayController {
             {
                 self.overview_relayout_spring.snap_to_target();
             }
+
+            self.step_dock_magnification(dt);
 
             for sp in &mut self.card_springs {
                 sp.step(dt);
@@ -1525,9 +1622,12 @@ struct OverviewCardStart {
 struct ActiveOverviewTransition {
     incoming_index: usize,
     incoming_hwnd: HWND,
+    incoming_was_minimized: bool,
     start_rects_px: Vec<RECT>,
+    end_rects_px: Vec<RECT>,
     start_opacities: Vec<u8>,
-    incoming_end_px: RECT,
+    is_minimized: Vec<bool>,
+    was_visible: Vec<bool>,
     start_canvas_alpha: f32,
     workspace_rect_dip: D2D_RECT_F,
 }
@@ -1547,6 +1647,11 @@ pub struct ShellApp {
     layouts_buf: Vec<CardLayoutDip>,
     overview_starts: Vec<OverviewCardStart>,
     overview_items_buf: Vec<OverviewRenderItem>,
+    overview_desktops: VirtualDesktopState,
+    overview_desktop_pills: Vec<DesktopStripPill>,
+    overview_hovered_desktop: Option<DesktopStripTarget>,
+    overview_app_dock: AppDockLayout,
+    overview_hovered_dock_card: Option<usize>,
     overview_search_query: String,
     overview_search_utf16: Vec<u16>,
     overview_transition: Option<ActiveOverviewTransition>,
@@ -1596,6 +1701,11 @@ impl ShellApp {
             layouts_buf: Vec::new(),
             overview_starts: Vec::new(),
             overview_items_buf: Vec::new(),
+            overview_desktops: VirtualDesktopState::default(),
+            overview_desktop_pills: Vec::new(),
+            overview_hovered_desktop: None,
+            overview_app_dock: AppDockLayout::default(),
+            overview_hovered_dock_card: None,
             overview_search_query: String::new(),
             overview_search_utf16: Vec::new(),
             overview_transition: None,
@@ -1929,8 +2039,20 @@ impl ShellApp {
     fn refresh_hover_under_stationary_pointer(&mut self) {
         if self.controller.state().is_overview_interactive() {
             if let Some((x_dip, y_dip)) = self.last_pointer_dip {
-                let hit = hit_test_overview_grid(self.controller.overview_slots(), x_dip, y_dip);
-                self.controller.set_overview_hovered_index(hit);
+                self.rebuild_overview_app_dock();
+                self.update_overview_dock_magnification(Some((x_dip, y_dip)));
+                let desktop_hit =
+                    hit_test_desktop_strip(&self.overview_desktop_pills, x_dip, y_dip);
+                let dock_hit = self.overview_app_dock.hit_test_item(x_dip, y_dip);
+                self.overview_hovered_desktop = desktop_hit;
+                self.overview_hovered_dock_card = dock_hit;
+                if desktop_hit.is_some() || self.overview_app_dock.contains_point(x_dip, y_dip) {
+                    self.controller.set_overview_hovered_index(None);
+                } else {
+                    let hit =
+                        hit_test_overview_grid(self.controller.overview_slots(), x_dip, y_dip);
+                    self.controller.set_overview_hovered_index(hit);
+                }
             }
             return;
         }
@@ -2522,6 +2644,32 @@ impl ShellApp {
         );
         self.controller.begin_overview(&source_sizes);
 
+        // Warm cached `HICON -> ID2D1Bitmap1` application icons once on Overview open.
+        let card_hwnds: Vec<HWND> = self.cards.iter().map(|c| c.entry.hwnd).collect();
+        self.renderer.warm_window_icons(&card_hwnds);
+
+        let overlay_w = self.renderer.viewport_width_dip();
+        let overlay_h = self.renderer.viewport_height_dip();
+        let ws_rect = self.controller.overview_workspace_rect();
+        let search_rect = self.overview_top_search_bar_rect();
+
+        self.overview_desktops = desktops::query_virtual_desktops();
+        self.overview_desktop_pills = compute_desktop_strip_pills(
+            overlay_w,
+            search_rect.bottom,
+            ws_rect.top,
+            self.overview_desktops.desktops.len(),
+        );
+        self.overview_hovered_desktop = None;
+
+        self.overview_app_dock = compute_app_dock_layout(
+            overlay_w,
+            overlay_h,
+            ws_rect.bottom,
+            self.controller.dock_current_scales(),
+        );
+        self.overview_hovered_dock_card = None;
+
         self.overview_starts.clear();
         self.overview_starts.reserve(self.cards.len());
         for (idx, card) in self.cards.iter().enumerate() {
@@ -2725,20 +2873,73 @@ impl ShellApp {
                 let y_dip = (y_px as f32) / dpi_scale;
                 self.last_pointer_dip = Some((x_dip, y_dip));
 
-                if !was_animating {
+                self.rebuild_overview_app_dock();
+                self.update_overview_dock_magnification(Some((x_dip, y_dip)));
+
+                let desktop_hit =
+                    hit_test_desktop_strip(&self.overview_desktop_pills, x_dip, y_dip);
+                let dock_hit = self.overview_app_dock.hit_test_item(x_dip, y_dip);
+                let chrome_hover_changed = self.overview_hovered_desktop != desktop_hit
+                    || self.overview_hovered_dock_card != dock_hit;
+                self.overview_hovered_desktop = desktop_hit;
+                self.overview_hovered_dock_card = dock_hit;
+
+                if desktop_hit.is_some() || self.overview_app_dock.contains_point(x_dip, y_dip) {
+                    self.controller.set_overview_hovered_index(None);
+                } else if !was_animating {
                     let hit =
                         hit_test_overview_grid(self.controller.overview_slots(), x_dip, y_dip);
                     self.controller.set_overview_hovered_index(hit);
                 }
+
+                if !was_animating && !self.controller.has_active_animation() && chrome_hover_changed
+                {
+                    let _ = self.render_overview_step(self.controller.overview_progress(), false)?;
+                }
             }
             MouseEvent::Leave => {
                 self.last_pointer_dip = None;
+                let desktop_changed = self.overview_hovered_desktop.take().is_some();
+                let dock_changed = self.overview_hovered_dock_card.take().is_some();
+                self.update_overview_dock_magnification(None);
                 self.controller.set_overview_hovered_index(None);
+                if !was_animating
+                    && !self.controller.has_active_animation()
+                    && (desktop_changed || dock_changed)
+                {
+                    let _ = self.render_overview_step(self.controller.overview_progress(), false)?;
+                }
             }
             MouseEvent::LeftDown { x_px, y_px } => {
                 let x_dip = (x_px as f32) / dpi_scale;
                 let y_dip = (y_px as f32) / dpi_scale;
-                if self.controller.overview_search_bar_rect().contains(x_dip, y_dip) {
+                if self.overview_top_search_bar_rect().contains(x_dip, y_dip) {
+                    return Ok(());
+                }
+                if let Some(target) =
+                    hit_test_desktop_strip(&self.overview_desktop_pills, x_dip, y_dip)
+                {
+                    match target {
+                        DesktopStripTarget::Desktop(target_idx) => {
+                            let current_idx = self.overview_desktops.active_index;
+                            if target_idx != current_idx {
+                                self.close_overview_immediately_for_desktop_switch(last_frame_time)?;
+                                desktops::switch_desktop(current_idx, target_idx);
+                            }
+                        }
+                        DesktopStripTarget::AddDesktop => {
+                            desktops::create_desktop();
+                            thread::sleep(Duration::from_millis(120));
+                            self.open_overview_session(false, last_frame_time)?;
+                        }
+                    }
+                    return Ok(());
+                }
+                self.rebuild_overview_app_dock();
+                if self.overview_app_dock.contains_point(x_dip, y_dip) {
+                    if let Some(card_idx) = self.overview_app_dock.hit_test_item(x_dip, y_dip) {
+                        self.start_overview_transition(card_idx, last_frame_time)?;
+                    }
                     return Ok(());
                 }
                 if let Some(clicked_slot) =
@@ -2767,28 +2968,60 @@ impl ShellApp {
         incoming_index: usize,
         last_frame_time: &mut Option<Instant>,
     ) -> Result<(), String> {
-        let Some(incoming_hwnd) = self.cards.get(incoming_index).map(|c| c.entry.hwnd) else {
+        let Some((incoming_hwnd, incoming_was_minimized)) = self
+            .cards
+            .get(incoming_index)
+            .map(|c| (c.entry.hwnd, c.entry.is_minimized))
+        else {
             return Ok(());
         };
 
         let progress = self.controller.overview_progress();
         let workspace_rect_dip = rect_f_to_d2d_rect(self.controller.overview_workspace_rect());
         self.build_overview_render_items(progress);
-        let start_rects_px: Vec<RECT> = self
+        let count = self
             .overview_items_buf
-            .iter()
-            .map(|item| item.thumb_rect_px)
-            .collect();
-        let start_opacities: Vec<u8> = self
-            .overview_items_buf
-            .iter()
-            .map(|item| if item.visible { item.opacity } else { 0 })
-            .collect();
-        let start_canvas_alpha = progress.clamp(0.0, 1.0);
-
-        if incoming_index >= start_rects_px.len() {
+            .len()
+            .min(self.overview_starts.len());
+        if incoming_index >= count {
             return Ok(());
         }
+
+        let pl = self.window.placement();
+        let work = pl.monitor_work_rect;
+        let incoming_target_screen = get_window_target_rect(incoming_hwnd, work);
+        let incoming_end_px =
+            screen_rect_to_overlay_client(incoming_target_screen, work.left, work.top);
+
+        let mut start_rects_px = Vec::with_capacity(count);
+        let mut end_rects_px = Vec::with_capacity(count);
+        let mut start_opacities = Vec::with_capacity(count);
+        let mut is_minimized = Vec::with_capacity(count);
+        let mut was_visible = Vec::with_capacity(count);
+
+        for idx in 0..count {
+            let item = &self.overview_items_buf[idx];
+            let start_meta = &self.overview_starts[idx];
+            let end_rect = if idx == incoming_index {
+                incoming_end_px
+            } else {
+                // Non-minimized siblings return cleanly to their exact desktop `DWMWA_EXTENDED_FRAME_BOUNDS`.
+                start_meta.start_rect_px
+            };
+            let start_rect = if item.visible {
+                item.thumb_rect_px
+            } else {
+                // Filtered-out card (e.g. hidden by live search) starts from its desktop bounds.
+                end_rect
+            };
+            start_rects_px.push(start_rect);
+            end_rects_px.push(end_rect);
+            start_opacities.push(if item.visible { item.opacity } else { 0 });
+            is_minimized.push(start_meta.is_minimized);
+            was_visible.push(item.visible);
+        }
+
+        let start_canvas_alpha = progress.clamp(0.0, 1.0);
 
         if self.perf_tracker.as_ref().is_some_and(|t| t.frame_count > 0) {
             self.finish_vsync_segment("handed_off_to_overview_select", last_frame_time);
@@ -2798,14 +3031,11 @@ impl ShellApp {
         self.last_pointer_dip = None;
 
         let dest_hwnd = self.window.hwnd();
-        let pl = self.window.placement();
-        let work = pl.monitor_work_rect;
         let viewport_h_px = pl.height_px as i32;
 
         // Because Overview thumbnails are registered in reverse order (index 0 is topmost in DWM),
-        // any selected window with `incoming_index > 0` sits underneath newer thumbnails.
-        // Re-register only the selected thumbnail so DWM composites it on the topmost layer
-        // above all fading-out sibling thumbnails before animating to its target bounds.
+        // all non-minimized siblings already preserve their exact native desktop Z-order.
+        // Promote ONLY `incoming_index` to the topmost DWM layer if it is not already index 0.
         if incoming_index != 0 {
             if let Some(new_thumb) = DwmThumbnail::register(dest_hwnd, incoming_hwnd) {
                 new_thumb.update_dest_rect(start_rects_px[incoming_index], viewport_h_px, u8::MAX);
@@ -2813,17 +3043,16 @@ impl ShellApp {
             }
         }
 
-        let incoming_target_screen = get_window_target_rect(incoming_hwnd, work);
-        let incoming_end_px =
-            screen_rect_to_overlay_client(incoming_target_screen, work.left, work.top);
-
         let _ = self.controller.begin_overview_transition(incoming_index);
         self.overview_transition = Some(ActiveOverviewTransition {
             incoming_index,
             incoming_hwnd,
+            incoming_was_minimized,
             start_rects_px,
+            end_rects_px,
             start_opacities,
-            incoming_end_px,
+            is_minimized,
+            was_visible,
             start_canvas_alpha,
             workspace_rect_dip,
         });
@@ -2831,6 +3060,7 @@ impl ShellApp {
         tracing::info!(
             incoming_index,
             ?incoming_hwnd,
+            incoming_was_minimized,
             ?incoming_end_px,
             "Started GNOME Overview window-selection transition"
         );
@@ -2930,6 +3160,58 @@ impl ShellApp {
         }
     }
 
+    /// Cleanly hides the Overview overlay, unregisters all DWM thumbnails, and resets state
+    /// to `Hidden` right before injecting a Virtual Desktop switch via `SendInput`.
+    fn close_overview_immediately_for_desktop_switch(
+        &mut self,
+        last_frame_time: &mut Option<Instant>,
+    ) -> Result<(), String> {
+        self.finish_vsync_segment("desktop_switch_close", last_frame_time);
+        self.window.hide();
+        self.clear_overview_runtime_state();
+        self.clear_cards_and_thumbnails();
+        self.controller.reset_to_hidden_immediate();
+        self.last_pointer_dip = None;
+        let _ = self.renderer.render_frame(0.0, &[], &[], None, None, false)?;
+        Ok(())
+    }
+
+    /// Top-aligned Search Bar pill rect leaving clean room right below it for the Top Desktop Strip.
+    fn overview_top_search_bar_rect(&self) -> RectF {
+        let base = self.controller.overview_search_bar_rect();
+        let h = base.height();
+        let top = 14.0_f32.min(base.top);
+        RectF::new(base.left, top, base.right, top + h)
+    }
+
+    fn rebuild_overview_app_dock(&mut self) {
+        let overlay_w = self.renderer.viewport_width_dip();
+        let overlay_h = self.renderer.viewport_height_dip();
+        let ws_bottom = self.controller.overview_workspace_rect().bottom;
+        self.overview_app_dock = compute_app_dock_layout(
+            overlay_w,
+            overlay_h,
+            ws_bottom,
+            self.controller.dock_current_scales(),
+        );
+    }
+
+    fn update_overview_dock_magnification(&mut self, pointer_dip: Option<(f32, f32)>) {
+        if let Some((x_dip, y_dip)) = pointer_dip {
+            if self.overview_app_dock.is_in_magnification_zone(x_dip, y_dip) {
+                let mut rest_centers = [0.0_f32; MAX_SWITCHER_CARDS];
+                let count = self.overview_app_dock.items.len().min(MAX_SWITCHER_CARDS);
+                for (i, item) in self.overview_app_dock.items.iter().take(count).enumerate() {
+                    rest_centers[i] = item.rest_center_x;
+                }
+                self.controller
+                    .set_dock_target_scales_from_cursor(Some(x_dip), &rest_centers[..count]);
+                return;
+            }
+        }
+        self.controller.set_dock_target_scales_from_cursor(None, &[]);
+    }
+
     fn render_overview_step(
         &mut self,
         progress: f32,
@@ -2938,8 +3220,9 @@ impl ShellApp {
         let p = progress.clamp(0.0, 1.0);
         let ui_alpha = ((p - 0.30) / 0.70).clamp(0.0, 1.0);
         let workspace_rect_dip = rect_f_to_d2d_rect(self.controller.overview_workspace_rect());
-        let search_bar_rect_dip = rect_f_to_d2d_rect(self.controller.overview_search_bar_rect());
+        let search_bar_rect_dip = rect_f_to_d2d_rect(self.overview_top_search_bar_rect());
         let visible_match_count = self.controller.overview_filtered_indices().len();
+        self.rebuild_overview_app_dock();
         self.build_overview_render_items(progress);
         self.renderer.render_overview_frame(
             p,
@@ -2948,6 +3231,11 @@ impl ShellApp {
             search_bar_rect_dip,
             &self.overview_search_utf16,
             visible_match_count,
+            &self.overview_desktops,
+            &self.overview_desktop_pills,
+            self.overview_hovered_desktop,
+            &self.overview_app_dock,
+            self.overview_hovered_dock_card,
             &self.cards,
             &self.overview_items_buf,
             wait_for_vblank,
@@ -2998,6 +3286,11 @@ impl ShellApp {
             search_bar_rect_dip,
             &[],
             count,
+            &self.overview_desktops,
+            &self.overview_desktop_pills,
+            None,
+            &self.overview_app_dock,
+            None,
             &self.cards,
             &self.overview_items_buf,
             true,
@@ -3017,7 +3310,10 @@ impl ShellApp {
             .cards
             .len()
             .min(tr.start_rects_px.len())
-            .min(tr.start_opacities.len());
+            .min(tr.end_rects_px.len())
+            .min(tr.start_opacities.len())
+            .min(tr.is_minimized.len())
+            .min(tr.was_visible.len());
         self.overview_transition_rects_buf.clear();
         self.overview_transition_opacities_buf.clear();
         self.overview_transition_rects_buf.reserve(count);
@@ -3027,15 +3323,32 @@ impl ShellApp {
             if idx == tr.incoming_index {
                 self.overview_transition_rects_buf.push(lerp_rect(
                     tr.start_rects_px[idx],
-                    tr.incoming_end_px,
+                    tr.end_rects_px[idx],
                     t,
                 ));
                 self.overview_transition_opacities_buf.push(u8::MAX);
-            } else {
+            } else if tr.is_minimized[idx] {
+                // Only minimized sibling windows fade out smoothly to opacity 0.
                 self.overview_transition_rects_buf
                     .push(tr.start_rects_px[idx]);
                 self.overview_transition_opacities_buf
                     .push(compute_overview_sibling_opacity(tr.start_opacities[idx], t));
+            } else if tr.was_visible[idx] {
+                // Non-minimized sibling windows stay at full opacity (255) and glide back
+                // to their exact desktop `DWMWA_EXTENDED_FRAME_BOUNDS` in lockstep with wallpaper zoom.
+                self.overview_transition_rects_buf.push(lerp_rect(
+                    tr.start_rects_px[idx],
+                    tr.end_rects_px[idx],
+                    t,
+                ));
+                self.overview_transition_opacities_buf.push(u8::MAX);
+            } else {
+                // Non-minimized sibling that was hidden by a live search filter fades smoothly
+                // back in at its exact desktop position so it never pops in at `SW_HIDE`.
+                self.overview_transition_rects_buf
+                    .push(tr.end_rects_px[idx]);
+                self.overview_transition_opacities_buf
+                    .push(spring_progress_to_opacity(t));
             }
         }
 
@@ -3055,22 +3368,31 @@ impl ShellApp {
 
     fn finish_overview_transition_and_hide(&mut self) -> Result<(), String> {
         let incoming_hwnd = self.overview_transition.as_ref().map(|t| t.incoming_hwnd);
+        let incoming_was_minimized = self
+            .overview_transition
+            .as_ref()
+            .is_some_and(|t| t.incoming_was_minimized);
 
-        // 1. Lock selected window at 100% target rect (t = 1.0), hide all sibling thumbnails,
-        //    and clear the GNOME canvas cleanly.
+        // 1. Lock selected window & all non-minimized siblings at 100% target desktop bounds
+        //    (t = 1.0), hide minimized siblings, and lock wallpaper at fullscreen `rcWork`.
         let _ = self.render_active_overview_transition_step(1.0, false)?;
 
-        // 2. Activate real target window underneath our permanent `rcWork` overlay.
+        // 2. Activate (and restore if minimized) real target window underneath our `rcWork` overlay.
         if let Some(target_hwnd) = incoming_hwnd {
             let _ = activate_window(target_hwnd, self.window.hwnd());
             self.z_order_dirty_from_commit = true;
         }
 
-        // 3. Reuse Milestone 1.5 zero-flicker handoff: wait for `GetForegroundWindow() == incoming_hwnd`
-        //    bounded to at most `MAX_FOREGROUND_HANDOFF_VBLANKS` (6) `DwmFlush()` cycles.
+        // 3. Zero-flicker handoff: wait for `GetForegroundWindow() == incoming_hwnd`,
+        //    allowing up to 10 `DwmFlush()` cycles if the target window was minimized (`SW_RESTORE`).
+        let max_flushes = if incoming_was_minimized {
+            MAX_MINIMIZED_HANDOFF_VBLANKS
+        } else {
+            MAX_FOREGROUND_HANDOFF_VBLANKS
+        };
         let mut total_flushes = 0u32;
         let mut confirmed_flushes = 0u32;
-        while total_flushes < MAX_FOREGROUND_HANDOFF_VBLANKS {
+        while total_flushes < max_flushes {
             self.renderer.wait_dwm_vblanks(1);
             total_flushes += 1;
 
@@ -3110,6 +3432,10 @@ impl ShellApp {
         self.overview_transition = None;
         self.overview_starts.clear();
         self.overview_items_buf.clear();
+        self.overview_desktop_pills.clear();
+        self.overview_hovered_desktop = None;
+        self.overview_app_dock = AppDockLayout::default();
+        self.overview_hovered_dock_card = None;
         self.overview_search_query.clear();
         self.overview_search_utf16.clear();
         self.overview_transition_rects_buf.clear();

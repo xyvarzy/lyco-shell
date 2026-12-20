@@ -1,3 +1,4 @@
+pub mod desktops;
 pub mod enum_windows;
 pub mod hotkey;
 pub mod keyboard_hook;

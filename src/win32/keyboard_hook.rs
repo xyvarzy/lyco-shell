@@ -297,6 +297,12 @@ unsafe extern "system" fn low_level_keyboard_proc(
         // SAFETY: For `WH_KEYBOARD_LL` with `HC_ACTION`, `lparam` points to a valid `KBDLLHOOKSTRUCT`.
         let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
 
+        // Immediately forward injected input (e.g. `SendInput` Win+Ctrl+Left/Right/D for Virtual
+        // Desktop switching) straight to `CallNextHookEx` so our Win-key guard never blocks it.
+        if (kb.flags.0 & LLKHF_INJECTED.0) != 0 {
+            return unsafe { CallNextHookEx(None, ncode, wparam, lparam) };
+        }
+
         let mut session = HookSessionState {
             alt_down: ALT_KEY_DOWN.load(Ordering::Relaxed),
             overlay_active: OVERLAY_ACTIVE.load(Ordering::Acquire),
