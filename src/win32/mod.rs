@@ -1,0 +1,119 @@
+pub mod hotkey;
+pub mod renderer;
+pub mod window;
+
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage, WM_HOTKEY,
+    WM_QUIT,
+};
+
+use self::hotkey::HotkeyAction;
+
+/// Activates `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` for crisp multi-monitor rendering.
+pub fn enable_per_monitor_dpi_v2() {
+    // SAFETY: Safe process-wide Win32 DPI awareness call invoked at startup before creating HWNDs.
+    match unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) } {
+        Ok(()) => tracing::info!("Enabled DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2"),
+        Err(err) => {
+            // Can return E_ACCESSDENIED if already set via manifest; log and continue safely.
+            tracing::warn!(
+                error = %err,
+                "SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2) returned an error (possibly already set)"
+            );
+        }
+    }
+}
+
+/// RAII guard for apartment-threaded COM initialization on the main UI thread.
+pub struct ComGuard {
+    should_uninit: bool,
+}
+
+impl ComGuard {
+    pub fn init_apartment_threaded() -> Result<Self, String> {
+        // SAFETY: Initializes COM STA on the current thread.
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        if hr.is_ok() {
+            Ok(Self {
+                should_uninit: true,
+            })
+        } else {
+            Err(format!(
+                "CoInitializeEx(COINIT_APARTMENTTHREADED) failed: {hr:?}"
+            ))
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            // SAFETY: Balances a successful `CoInitializeEx` on the same thread.
+            unsafe { CoUninitialize() };
+            tracing::debug!("Uninitialized COM on UI thread");
+        }
+    }
+}
+
+/// Event yielded by the Win32 message queue to the shell state machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PumpEvent {
+    /// No message was handled or a normal window message was dispatched.
+    Dispatched,
+    /// A global hotkey chord fired.
+    Hotkey(HotkeyAction),
+    /// `WM_QUIT` or fatal `GetMessageW` error signaled exit.
+    Quit,
+}
+
+/// Blocks in the OS kernel (`GetMessageW`) consuming 0% CPU until at least one Win32 message
+/// arrives, then translates/dispatches it and returns the resulting [`PumpEvent`].
+pub fn wait_and_dispatch_one() -> PumpEvent {
+    let mut msg = MSG::default();
+    // SAFETY: Blocks on the calling thread's Win32 message queue; `msg` is valid stack storage.
+    let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+    if ret.0 <= 0 {
+        if ret.0 < 0 {
+            tracing::error!("GetMessageW returned -1; terminating message loop");
+        }
+        return PumpEvent::Quit;
+    }
+
+    handle_fetched_message(&msg)
+}
+
+/// Non-blockingly polls and removes at most one pending message via `PeekMessageW(..., PM_REMOVE)`.
+/// Returns `None` immediately if the thread queue is empty.
+pub fn poll_and_dispatch_one() -> Option<PumpEvent> {
+    let mut msg = MSG::default();
+    // SAFETY: Non-blocking poll of the calling thread's Win32 message queue.
+    let has_msg = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool();
+    if !has_msg {
+        return None;
+    }
+    if msg.message == WM_QUIT {
+        return Some(PumpEvent::Quit);
+    }
+
+    Some(handle_fetched_message(&msg))
+}
+
+fn handle_fetched_message(msg: &MSG) -> PumpEvent {
+    if msg.message == WM_HOTKEY {
+        let hotkey_id = msg.wParam.0 as i32;
+        if let Some(action) = HotkeyAction::from_id(hotkey_id) {
+            return PumpEvent::Hotkey(action);
+        }
+    }
+
+    // SAFETY: Standard Win32 message translation and dispatch to `WndProc`.
+    unsafe {
+        let _ = TranslateMessage(msg);
+        DispatchMessageW(msg);
+    }
+    PumpEvent::Dispatched
+}

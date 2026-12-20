@@ -1,3 +1,111 @@
-fn main() {
-    println!("Hello, world!");
+pub mod anim;
+pub mod shell;
+pub mod win32;
+
+use std::backtrace::Backtrace;
+use std::fs::OpenOptions;
+use std::process::ExitCode;
+use std::sync::Mutex;
+
+use tracing_subscriber::Layer;
+use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+
+const LOG_FILE_PATH: &str = "lyco-shell.log";
+
+fn main() -> ExitCode {
+    init_logging();
+    install_panic_hook();
+    win32::enable_per_monitor_dpi_v2();
+
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        "Starting lyco-shell (Milestone 1.1)"
+    );
+
+    let mut app = match shell::ShellApp::init() {
+        Ok(app) => app,
+        Err(err) => {
+            tracing::error!(error = %err, "Failed to initialize lyco-shell");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Err(err) = app.run() {
+        tracing::error!(error = %err, "lyco-shell exited with runtime error");
+        return ExitCode::FAILURE;
+    }
+
+    tracing::info!("lyco-shell exited cleanly");
+    ExitCode::SUCCESS
+}
+
+/// Initializes `tracing-subscriber` outputting to both `stderr` and `lyco-shell.log`
+/// (with ANSI escape sequences strictly disabled in the file layer).
+fn init_logging() {
+    let stderr_layer = tracing_subscriber::fmt::layer()
+        .with_writer(std::io::stderr)
+        .with_target(true)
+        .with_filter(LevelFilter::INFO);
+
+    let file_layer = match OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(LOG_FILE_PATH)
+    {
+        Ok(file) => Some(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(Mutex::new(file))
+                .with_target(true)
+                .with_filter(LevelFilter::DEBUG),
+        ),
+        Err(err) => {
+            eprintln!("lyco-shell: failed to open `{LOG_FILE_PATH}` for logging: {err}");
+            None
+        }
+    };
+
+    tracing_subscriber::registry()
+        .with(stderr_layer)
+        .with(file_layer)
+        .init();
+}
+
+/// Installs a panic hook that records any panic payload, source location, thread name,
+/// and backtrace through `tracing` so crashes are persisted in `lyco-shell.log`.
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|panic_info| {
+        let payload = if let Some(msg) = panic_info.payload().downcast_ref::<&str>() {
+            *msg
+        } else if let Some(msg) = panic_info.payload().downcast_ref::<String>() {
+            msg.as_str()
+        } else {
+            "non-string panic payload"
+        };
+
+        let thread = std::thread::current();
+        let thread_name = thread.name().unwrap_or("unnamed");
+        let backtrace = Backtrace::force_capture();
+
+        if let Some(loc) = panic_info.location() {
+            tracing::error!(
+                thread = thread_name,
+                file = loc.file(),
+                line = loc.line(),
+                column = loc.column(),
+                panic = payload,
+                %backtrace,
+                "Unhandled panic captured"
+            );
+        } else {
+            tracing::error!(
+                thread = thread_name,
+                panic = payload,
+                %backtrace,
+                "Unhandled panic captured (unknown location)"
+            );
+        }
+    }));
 }
