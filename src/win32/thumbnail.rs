@@ -13,6 +13,7 @@ pub struct DwmThumbnail {
     handle: isize,
     source_hwnd: HWND,
     source_size: Option<(i32, i32)>,
+    last_applied: Cell<Option<(RECT, u8, bool)>>,
     warned_update_error: Cell<bool>,
 }
 
@@ -51,6 +52,7 @@ impl DwmThumbnail {
             handle,
             source_hwnd,
             source_size,
+            last_applied: Cell::new(None),
             warned_update_error: Cell::new(false),
         })
     }
@@ -71,7 +73,24 @@ impl DwmThumbnail {
         opacity: u8,
     ) {
         let rc_dest = fit_aspect_ratio_rect(slot_destination_px, self.source_size);
+        self.update_dest_rect(rc_dest, viewport_height_px, opacity);
+    }
+
+    /// Updates the live thumbnail directly to `rc_dest` (in physical overlay client pixels),
+    /// used during Stage-Manager Dual-Swap where `rc_dest` is interpolated directly toward
+    /// the target window's actual screen rectangle.
+    pub fn update_dest_rect(&self, rc_dest: RECT, viewport_height_px: i32, opacity: u8) {
         let visible = is_thumbnail_visible_in_viewport(rc_dest, viewport_height_px, opacity);
+        // When hidden (`!visible`), normalize `rc_dest` and `opacity` in the cache key so
+        // off-screen scrolled cards don't emit redundant DWM IPC calls every 144Hz frame.
+        let cache_state = if visible {
+            (rc_dest, opacity, true)
+        } else {
+            (RECT::default(), 0, false)
+        };
+        if self.last_applied.get() == Some(cache_state) {
+            return;
+        }
 
         let props = DWM_THUMBNAIL_PROPERTIES {
             dwFlags: DWM_TNP_RECTDESTINATION
@@ -94,6 +113,8 @@ impl DwmThumbnail {
                     "DwmUpdateThumbnailProperties failed; source window may have closed"
                 );
             }
+        } else {
+            self.last_applied.set(Some(cache_state));
         }
     }
 }

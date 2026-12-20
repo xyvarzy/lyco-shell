@@ -3,13 +3,15 @@ use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, RECT};
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow,
-    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SW_RESTORE,
-    SetForegroundWindow, ShowWindow, WS_EX_TOOLWINDOW,
+    GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SW_RESTORE,
+    SetForegroundWindow, ShowWindow, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED, WS_EX_TOOLWINDOW,
 };
 use windows::core::BOOL;
 
@@ -213,6 +215,142 @@ pub fn activate_window(hwnd: HWND, overlay_hwnd: HWND) -> bool {
             "SetForegroundWindow failed (possibly UIPI/elevated target or foreground lock)"
         );
         false
+    }
+}
+
+/// Captures the active foreground application window (and its target screen `RECT` inside
+/// `monitor_rect`) prior to Alt+Tab so Stage-Manager Dual-Swap can animate it outgoing.
+/// Returns `None` if no eligible application window is in the foreground (e.g. desktop shell).
+pub fn capture_foreground_outgoing_window(
+    self_overlay_hwnd: HWND,
+    monitor_rect: RECT,
+) -> Option<(HWND, RECT)> {
+    // SAFETY: Read-only Win32 query for the current foreground HWND.
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.is_invalid() || fg == self_overlay_hwnd {
+        return None;
+    }
+
+    // Ensure the foreground HWND is a genuine switcher-eligible app window (not Progman/Taskbar)
+    // and is not minimized.
+    if unsafe { IsIconic(fg) }.as_bool() {
+        return None;
+    }
+    let entry = inspect_hwnd(fg, self_overlay_hwnd, std::process::id())?;
+    let rect = get_window_target_rect(entry.hwnd, monitor_rect);
+    Some((entry.hwnd, rect))
+}
+
+/// Computes the landing screen `RECT` of `hwnd` for Dual-Swap transitions:
+/// - Non-minimized (`!IsIconic`): uses `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)` for
+///   all non-minimized windows (maximized and floating), falling back to `GetWindowRect(hwnd)`
+///   only if `DwmGetWindowAttribute` fails.
+/// - Minimized (`IsIconic`): uses `WINDOWPLACEMENT::rcNormalPosition` via `GetWindowPlacement`
+///   (or full `monitor_rect` if `WPF_RESTORETOMAXIMIZED` is set), falling back to a centered
+///   75% `monitor_rect` if unavailable or invalid.
+pub fn get_window_target_rect(hwnd: HWND, monitor_rect: RECT) -> RECT {
+    if hwnd.is_invalid() || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return centered_fallback_rect(monitor_rect);
+    }
+
+    // SAFETY: `IsIconic` safely queries minimized state on `hwnd`.
+    if !unsafe { IsIconic(hwnd) }.as_bool() {
+        let mut extended_rect = RECT::default();
+        // SAFETY: `extended_rect` is a stack `RECT` with exact byte size `size_of::<RECT>()`.
+        if unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut extended_rect as *mut RECT).cast::<c_void>(),
+                size_of::<RECT>() as u32,
+            )
+        }
+        .is_ok()
+            && extended_rect.right > extended_rect.left
+            && extended_rect.bottom > extended_rect.top
+        {
+            return extended_rect;
+        }
+
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok()
+            && rect.right > rect.left
+            && rect.bottom > rect.top
+        {
+            return rect;
+        }
+        return centered_fallback_rect(monitor_rect);
+    }
+
+    let mut wp = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `wp` has `length` initialized to `size_of::<WINDOWPLACEMENT>()`.
+    if unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_ok() {
+        if (wp.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0 {
+            return monitor_rect;
+        }
+        let normal = wp.rcNormalPosition;
+        if normal.right > normal.left && normal.bottom > normal.top {
+            return clamp_or_fit_rect_to_monitor(normal, monitor_rect);
+        }
+    }
+
+    centered_fallback_rect(monitor_rect)
+}
+
+/// Clamps `rect` to `monitor_rect` boundaries (trimming invisible maximized borders), or centers
+/// it inside `monitor_rect` if the window lives entirely on a different monitor.
+pub fn clamp_or_fit_rect_to_monitor(rect: RECT, monitor_rect: RECT) -> RECT {
+    let mon_w = (monitor_rect.right - monitor_rect.left).max(1);
+    let mon_h = (monitor_rect.bottom - monitor_rect.top).max(1);
+
+    let clamped_left = rect.left.max(monitor_rect.left);
+    let clamped_top = rect.top.max(monitor_rect.top);
+    let clamped_right = rect.right.min(monitor_rect.right);
+    let clamped_bottom = rect.bottom.min(monitor_rect.bottom);
+
+    let clamped_w = clamped_right - clamped_left;
+    let clamped_h = clamped_bottom - clamped_top;
+
+    // Keep clamped intersection if a meaningful portion of the window lies on this monitor.
+    if clamped_w >= 120.min(mon_w) && clamped_h >= 80.min(mon_h) {
+        return RECT {
+            left: clamped_left,
+            top: clamped_top,
+            right: clamped_right,
+            bottom: clamped_bottom,
+        };
+    }
+
+    // Window was positioned on a different monitor: preserve its size (clamped to `monitor_rect`)
+    // and center it cleanly on `monitor_rect`.
+    let w = (rect.right - rect.left).clamp(120.min(mon_w), mon_w);
+    let h = (rect.bottom - rect.top).clamp(80.min(mon_h), mon_h);
+    let left = monitor_rect.left + (mon_w - w) / 2;
+    let top = monitor_rect.top + (mon_h - h) / 2;
+    RECT {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    }
+}
+
+/// Returns a centered rectangle occupying 75% of `monitor_rect`.
+pub fn centered_fallback_rect(monitor_rect: RECT) -> RECT {
+    let mon_w = (monitor_rect.right - monitor_rect.left).max(1);
+    let mon_h = (monitor_rect.bottom - monitor_rect.top).max(1);
+    let w = (((mon_w as f32) * 0.75).round() as i32).clamp(1, mon_w);
+    let h = (((mon_h as f32) * 0.75).round() as i32).clamp(1, mon_h);
+    let left = monitor_rect.left + (mon_w - w) / 2;
+    let top = monitor_rect.top + (mon_h - h) / 2;
+    RECT {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
     }
 }
 
@@ -519,5 +657,30 @@ mod tests {
         assert_eq!(default_selected_index(1), Some(0));
         assert_eq!(default_selected_index(2), Some(1));
         assert_eq!(default_selected_index(6), Some(1));
+    }
+
+    #[test]
+    fn clamps_and_falls_back_target_window_rects_inside_monitor() {
+        let monitor = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        // Maximized window with 8px invisible border trims flush to monitor
+        let maximized_raw = RECT {
+            left: -8,
+            top: -8,
+            right: 1928,
+            bottom: 1040,
+        };
+        assert_eq!(clamp_or_fit_rect_to_monitor(maximized_raw, monitor), monitor);
+
+        // Centered 75% fallback rect
+        let fallback = centered_fallback_rect(monitor);
+        assert_eq!(fallback.right - fallback.left, 1440);
+        assert_eq!(fallback.bottom - fallback.top, 774);
+        assert_eq!(fallback.left, 240);
+        assert_eq!(fallback.top, 129);
     }
 }

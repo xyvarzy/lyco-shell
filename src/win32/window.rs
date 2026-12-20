@@ -4,10 +4,10 @@ use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Once;
 
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
-    MonitorFromWindow, ValidateRect,
+    ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
@@ -15,12 +15,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetForegroundWindow,
-    HWND_TOPMOST, IDC_ARROW, LoadCursorW, MA_NOACTIVATE, PostQuitMessage, RegisterClassExW,
-    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetWindowPos, ShowWindow, WM_CLOSE, WM_DESTROY,
-    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow, HWND_TOPMOST, IDC_ARROW,
+    LoadCursorW, MA_NOACTIVATE, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow, WM_CLOSE,
+    WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -32,10 +32,6 @@ const OVERLAY_CLASS_NAME: PCWSTR = w!("LycoShellOverlayWindow");
 
 /// Standard Win32 `WM_MOUSELEAVE` message constant (`0x02A3`, emitted by `TrackMouseEvent(TME_LEAVE)`).
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
-
-/// Static overlay host width in DIPs (`410.0` DIPs fits magnified `1.10x` cards shifted `+12 DIP`
-/// plus their soft drop shadows without clipping).
-pub const OVERLAY_WIDTH_DIP: f32 = 410.0;
 
 static REGISTER_CLASS_ONCE: Once = Once::new();
 
@@ -85,7 +81,9 @@ fn push_mouse_event(event: MouseEvent) {
     });
 }
 
-/// Physical pixel geometry and DPI of the static overlay window on the active monitor.
+/// Permanent physical pixel geometry and DPI of the overlay window covering the primary
+/// monitor's Work Area (`MONITORINFO::rcWork`) so the Windows Taskbar is never covered
+/// and no `SetWindowPos` resize or `ResizeBuffers` is needed between strip and Dual-Swap modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OverlayPlacement {
     pub x: i32,
@@ -93,12 +91,13 @@ pub struct OverlayPlacement {
     pub width_px: u32,
     pub height_px: u32,
     pub dpi: u32,
+    pub monitor_work_rect: RECT,
 }
 
 impl OverlayPlacement {
-    /// Computes the static left-edge overlay placement matching the active monitor's `rcWork`.
-    pub fn for_active_monitor() -> Result<Self, String> {
-        let hmon = active_monitor_handle();
+    /// Queries the primary monitor's Work Area (`MONITORINFO::rcWork`) and effective DPI.
+    pub fn for_primary_work_area() -> Result<Self, String> {
+        let hmon = primary_monitor_handle();
 
         let mut monitor_info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
@@ -106,7 +105,7 @@ impl OverlayPlacement {
         };
         // SAFETY: `monitor_info` is properly sized and initialized on stack.
         if !unsafe { GetMonitorInfoW(hmon, &mut monitor_info) }.as_bool() {
-            return Err("GetMonitorInfoW failed for active monitor".to_owned());
+            return Err("GetMonitorInfoW failed for primary monitor".to_owned());
         }
 
         let mut dpi_x: u32 = 96;
@@ -119,44 +118,44 @@ impl OverlayPlacement {
             dpi_x = 96;
         }
         let dpi = dpi_x.max(48);
-        let scale = (dpi as f32) / 96.0;
 
         let work = monitor_info.rcWork;
         let work_width = (work.right - work.left).max(1) as u32;
         let work_height = (work.bottom - work.top).max(1) as u32;
-        let overlay_width = ((OVERLAY_WIDTH_DIP * scale).round() as u32).clamp(1, work_width);
 
         Ok(Self {
             x: work.left,
             y: work.top,
-            width_px: overlay_width,
+            width_px: work_width,
             height_px: work_height,
             dpi,
+            monitor_work_rect: work,
         })
     }
 }
 
-fn active_monitor_handle() -> HMONITOR {
-    let mut cursor = POINT::default();
-    // SAFETY: `cursor` is a valid stack pointer.
-    if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
-        // SAFETY: `MonitorFromPoint` always returns a valid `HMONITOR` with `MONITOR_DEFAULTTOPRIMARY`.
-        let hmon = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY) };
-        if !hmon.0.is_null() {
-            return hmon;
-        }
+/// Converts a screen-space `RECT` into physical client coordinates of the `rcWork` overlay
+/// by subtracting `(rcWork.left, rcWork.top)`.
+pub const fn screen_rect_to_overlay_client(
+    screen_rect: RECT,
+    origin_x: i32,
+    origin_y: i32,
+) -> RECT {
+    RECT {
+        left: screen_rect.left - origin_x,
+        top: screen_rect.top - origin_y,
+        right: screen_rect.right - origin_x,
+        bottom: screen_rect.bottom - origin_y,
     }
+}
 
-    // SAFETY: Querying foreground window and its nearest/primary monitor is read-only.
-    let fg = unsafe { GetForegroundWindow() };
-    if !fg.0.is_null() {
-        let hmon = unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTOPRIMARY) };
-        if !hmon.0.is_null() {
-            return hmon;
-        }
-    }
+/// Checks whether `target` is currently the Win32 foreground window (`GetForegroundWindow() == target`).
+pub fn is_foreground_window(target: HWND) -> bool {
+    !target.is_invalid() && unsafe { GetForegroundWindow() } == target
+}
 
-    // SAFETY: Fallback to primary monitor at origin.
+fn primary_monitor_handle() -> HMONITOR {
+    // SAFETY: In Win32 virtual screen coordinates, `(0, 0)` is always the primary monitor origin.
     unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) }
 }
 
@@ -250,11 +249,10 @@ impl OverlayWindow {
         self.placement
     }
 
-    /// Updates the static window placement ONLY while hidden (before an animation starts)
-    /// if the active monitor or resolution changed. Never called per-frame.
-    ///
-    /// Returns `Ok(true)` if pixel dimensions or DPI changed so the GPU swapchain can resize.
-    pub fn sync_placement_while_hidden(
+    /// Updates the `rcWork` bounds ONLY while hidden if the user changed display resolution,
+    /// DPI scaling, or Taskbar position/size in Windows Settings. Never called during Alt+Tab
+    /// or `Transitioning`.
+    pub fn sync_work_area_while_hidden(
         &mut self,
         new_placement: OverlayPlacement,
     ) -> Result<bool, String> {
@@ -266,7 +264,7 @@ impl OverlayWindow {
             || self.placement.height_px != new_placement.height_px
             || self.placement.dpi != new_placement.dpi;
 
-        // SAFETY: Repositions the hidden static host window once before showing it.
+        // SAFETY: Hidden work-area sync when OS display/taskbar geometry changed.
         unsafe {
             SetWindowPos(
                 self.hwnd,
@@ -278,17 +276,28 @@ impl OverlayWindow {
                 SWP_NOACTIVATE,
             )
         }
-        .map_err(|err| format!("SetWindowPos while hidden failed: {err}"))?;
+        .map_err(|err| format!("SetWindowPos(rcWork sync) failed: {err}"))?;
 
         self.placement = new_placement;
-        tracing::debug!(?new_placement, "Updated static overlay placement for active monitor");
+        tracing::info!(?new_placement, "Updated permanent rcWork overlay placement");
         Ok(buffer_changed)
     }
 
+    /// Shows the permanent `rcWork` overlay and asserts `HWND_TOPMOST` without resizing or
+    /// stealing focus (`SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE`).
     pub fn show_no_activate(&self) {
         // SAFETY: `self.hwnd` is valid for the lifetime of `OverlayWindow`.
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE,
+            );
         }
     }
 

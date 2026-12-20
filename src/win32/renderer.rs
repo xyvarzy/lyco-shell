@@ -31,6 +31,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory,
     IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
 };
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN,
     DXGI_SAMPLE_DESC,
@@ -74,6 +75,7 @@ const THUMB_SHADOW_RADIUS_DIP: f32 = 2.0;
 const THUMB_ACTIVE_BORDER_STROKE_DIP: f32 = 1.25;
 const FALLBACK_BOX_RADIUS_DIP: f32 = 4.0;
 const SHADOW_CULL_MARGIN_DIP: f32 = 24.0;
+const MAX_DRAW_ORDER_SLOTS: usize = 32;
 
 /// Per-frame computed DIP geometry of a borderless floating window preview (`thumb_rect`)
 /// paired with its separate compact floating title pill (`pill_rect`), before `slide_offset_x_dip`.
@@ -150,6 +152,7 @@ pub enum PresentOutcome {
 ///
 /// Field declaration order enforces safe RAII drop ordering.
 pub struct GpuRenderer {
+    scrim_brush: ID2D1SolidColorBrush,
     shadow_brush: ID2D1SolidColorBrush,
     fallback_fill_brush: ID2D1SolidColorBrush,
     thumb_border_brush: ID2D1SolidColorBrush,
@@ -203,7 +206,8 @@ impl GpuRenderer {
                 Quality: 0,
             },
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount: 2,
+            // Triple-buffered flip queue prevents DXGI backbuffer starvation on 120/144/240Hz DWM pipelines.
+            BufferCount: 3,
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
             AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
@@ -269,6 +273,15 @@ impl GpuRenderer {
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
 
+        let scrim_brush = create_brush(
+            &d2d_context,
+            D2D1_COLOR_F {
+                r: 12.0 / 255.0,
+                g: 12.0 / 255.0,
+                b: 16.0 / 255.0,
+                a: 0.80,
+            },
+        )?;
         let shadow_brush = create_brush(
             &d2d_context,
             D2D1_COLOR_F {
@@ -350,6 +363,7 @@ impl GpuRenderer {
         );
 
         Ok(Self {
+            scrim_brush,
             shadow_brush,
             fallback_fill_brush,
             thumb_border_brush,
@@ -386,15 +400,17 @@ impl GpuRenderer {
         (self.dpi as f32) / 96.0
     }
 
-    /// Resizes the swapchain buffers and updates DPI when the static host window changes
-    /// monitors while hidden.
-    pub fn resize(&mut self, width_px: u32, height_px: u32, dpi: u32) -> Result<(), String> {
+    /// Dynamically resizes the DXGI swapchain buffers (`width_px × height_px`), releasing the
+    /// Direct2D backbuffer target beforehand and committing DirectComposition afterward.
+    pub fn resize(&mut self, width_px: u32, height_px: u32) -> Result<(), String> {
         let width_px = width_px.max(1);
         let height_px = height_px.max(1);
-        let dpi = dpi.max(48);
+        if self.width_px == width_px && self.height_px == height_px {
+            return Ok(());
+        }
 
         // Must release all Direct2D references to the backbuffer before `ResizeBuffers`.
-        // SAFETY: Clears the active target before dropping `self.target_bitmap`.
+        // SAFETY: Unbinds and drops `ID2D1Bitmap1` before resizing swapchain buffers.
         unsafe { self.d2d_context.SetTarget(None::<&ID2D1Image>) };
         self.target_bitmap = None;
 
@@ -408,22 +424,35 @@ impl GpuRenderer {
                 DXGI_SWAP_CHAIN_FLAG(0),
             )
         }
-        .map_err(|err| format!("IDXGISwapChain1::ResizeBuffers failed: {err}"))?;
+        .map_err(|err| format!("IDXGISwapChain1::ResizeBuffers({width_px}x{height_px}) failed: {err}"))?;
 
-        unsafe { self.d2d_context.SetDpi(dpi as f32, dpi as f32) };
-        let bitmap = create_target_bitmap(&self.d2d_context, &self.swap_chain, dpi)?;
+        let bitmap = create_target_bitmap(&self.d2d_context, &self.swap_chain, self.dpi)?;
         unsafe { self.d2d_context.SetTarget(&bitmap) };
         self.target_bitmap = Some(bitmap);
 
         self.width_px = width_px;
         self.height_px = height_px;
-        self.dpi = dpi;
+        self.commit_composition()?;
         Ok(())
     }
 
+    /// Resizes the swapchain buffers and updates DPI when the overlay moves to a monitor
+    /// with a different scaling factor.
+    pub fn resize_with_dpi(&mut self, width_px: u32, height_px: u32, dpi: u32) -> Result<(), String> {
+        let dpi = dpi.max(48);
+        if self.dpi != dpi {
+            self.dpi = dpi;
+            unsafe { self.d2d_context.SetDpi(dpi as f32, dpi as f32) };
+            // Force target bitmap recreation with updated DPI even if pixel dimensions match.
+            self.width_px = 0;
+        }
+        self.resize(width_px, height_px)
+    }
+
     /// Renders pure borderless floating window previews (`thumb_rect` shadow + optional active
-    /// hairline border + separate compact floating title pill underneath), with zero wrapper
-    /// card boxes, then updates all live DWM thumbnails in physical pixels before `Present`.
+    /// hairline border + separate compact floating title pill underneath), updates live DWM
+    /// thumbnails, and presents via `Present(0, 0)` + `IDCompositionDevice::Commit()`, optionally
+    /// synchronizing to the display's native refresh rate (`60/120/144Hz+`) via `DwmFlush()`.
     pub fn render_frame(
         &self,
         slide_progress: f32,
@@ -431,14 +460,14 @@ impl GpuRenderer {
         layouts: &[CardLayoutDip],
         selected_index: Option<usize>,
         focus_index: Option<usize>,
-        sync_interval: u32,
+        wait_for_vblank: bool,
     ) -> Result<PresentOutcome, String> {
         let scale = (self.dpi as f32) / 96.0;
         let overlay_h_dip = (self.height_px as f32) / scale;
         let slide_offset_x_dip = compute_slide_offset_x_dip(slide_progress);
         let slide_alpha = slide_progress.clamp(0.0, 1.0);
 
-        let count = cards.len().min(layouts.len());
+        let count = cards.len().min(layouts.len()).min(MAX_DRAW_ORDER_SLOTS);
 
         let clear_transparent = D2D1_COLOR_F {
             r: 0.0,
@@ -449,18 +478,22 @@ impl GpuRenderer {
         let draw_text_opts =
             D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
 
-        // Sort visible items ascending by `(is_focus, emphasis)` so the focused item renders last
-        // with its soft shadow cleanly layered above neighbors.
-        let mut draw_order: Vec<usize> = (0..count)
-            .filter(|&idx| {
-                let l = &layouts[idx];
-                l.thumb_right.max(l.pill_right) + slide_offset_x_dip + SHADOW_CULL_MARGIN_DIP > 0.0
-                    && l.item_bottom() + SHADOW_CULL_MARGIN_DIP > 0.0
-                    && l.item_top() - SHADOW_CULL_MARGIN_DIP < overlay_h_dip
-            })
-            .collect();
-
-        draw_order.sort_by(|&a, &b| {
+        // Zero-allocation stack draw order sorted ascending by `(is_focus, emphasis)` so the
+        // focused item renders last with its soft shadow cleanly layered above neighbors.
+        let mut draw_order_buf = [0usize; MAX_DRAW_ORDER_SLOTS];
+        let mut draw_count = 0usize;
+        for idx in 0..count {
+            let l = &layouts[idx];
+            if l.thumb_right.max(l.pill_right) + slide_offset_x_dip + SHADOW_CULL_MARGIN_DIP > 0.0
+                && l.item_bottom() + SHADOW_CULL_MARGIN_DIP > 0.0
+                && l.item_top() - SHADOW_CULL_MARGIN_DIP < overlay_h_dip
+            {
+                draw_order_buf[draw_count] = idx;
+                draw_count += 1;
+            }
+        }
+        let draw_order = &mut draw_order_buf[..draw_count];
+        draw_order.sort_unstable_by(|&a, &b| {
             let a_focus = focus_index == Some(a);
             let b_focus = focus_index == Some(b);
             match a_focus.cmp(&b_focus) {
@@ -512,7 +545,7 @@ impl GpuRenderer {
                         DWRITE_MEASURING_MODE_NATURAL,
                     );
                 } else {
-                    for idx in draw_order {
+                    for &idx in &*draw_order {
                         let is_selected = selected_index == Some(idx);
                         self.draw_floating_preview_item(
                             &cards[idx],
@@ -532,32 +565,158 @@ impl GpuRenderer {
                 .map_err(|err| format!("ID2D1DeviceContext::EndDraw failed: {err}"))?;
         }
 
-        // Synchronize every DWM live thumbnail directly onto `thumb_rect` in physical pixels,
-        // hiding thumbnails scrolled outside vertical screen bounds (`fVisible = false`).
+        // Present(0, 0) + Commit() first, then apply DwmUpdateThumbnailProperties immediately,
+        // and finish with 1x DwmFlush() so DirectComposition and DWM thumbnails land on the same VSync.
         let thumb_opacity = spring_progress_to_opacity(slide_progress);
         let viewport_h_px = self.height_px as i32;
 
-        for (idx, card) in cards.iter().enumerate() {
-            if let Some(thumb) = &card.thumbnail {
-                if let Some(layout) = layouts.get(idx) {
-                    let thumb_px =
-                        preview_slot_to_physical_rect(layout.thumb_rect(), slide_offset_x_dip, scale);
-                    thumb.update_in_slot(thumb_px, viewport_h_px, thumb_opacity);
-                } else {
-                    thumb.update_in_slot(RECT::default(), viewport_h_px, 0);
+        self.present_commit_update_and_flush(wait_for_vblank, || {
+            for (idx, card) in cards.iter().enumerate() {
+                if let Some(thumb) = &card.thumbnail {
+                    if let Some(layout) = layouts.get(idx) {
+                        let thumb_px = preview_slot_to_physical_rect(
+                            layout.thumb_rect(),
+                            slide_offset_x_dip,
+                            scale,
+                        );
+                        thumb.update_in_slot(thumb_px, viewport_h_px, thumb_opacity);
+                    } else {
+                        thumb.update_in_slot(RECT::default(), viewport_h_px, 0);
+                    }
                 }
+            }
+        })
+    }
+
+    /// Renders one frame of the Stage-Manager Dual-Swap transition (`t: 0.0 -> 1.0`) across
+    /// the permanent `rcWork` overlay:
+    /// - Draws ONLY the smooth backdrop scrim (`rgba(10, 10, 14, 0.94)` modulated by the
+    ///   fade-in/fade-out curve) without any D2D shadow behind the fast-scaling DWM thumbnail
+    ///   (preventing 1-frame D2D-vs-DWM scale desync).
+    /// - Submits `Present(0, 0)` + `IDCompositionDevice::Commit()` followed immediately by
+    ///   `DwmUpdateThumbnailProperties` (**outgoing A**, **incoming B**) and 1x `DwmFlush()`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_dual_swap_frame(
+        &self,
+        t: f32,
+        outgoing_thumb: Option<&DwmThumbnail>,
+        outgoing_rect_px: RECT,
+        outgoing_opacity: u8,
+        incoming_thumb: Option<&DwmThumbnail>,
+        incoming_rect_px: RECT,
+        incoming_opacity: u8,
+        wait_for_vblank: bool,
+    ) -> Result<PresentOutcome, String> {
+        let scale = (self.dpi as f32) / 96.0;
+        let overlay_w_dip = (self.width_px as f32) / scale;
+        let overlay_h_dip = (self.height_px as f32) / scale;
+        let scrim_alpha = compute_dual_swap_scrim_alpha(t);
+
+        let clear_transparent = D2D1_COLOR_F {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        };
+
+        // SAFETY: Direct2D command recording on the main UI thread.
+        unsafe {
+            self.d2d_context.BeginDraw();
+            set_d2d_translation(&self.d2d_context, 0.0, 0.0);
+            self.d2d_context.Clear(Some(&clear_transparent));
+
+            if scrim_alpha > 0.001 {
+                self.scrim_brush.SetColor(&D2D1_COLOR_F {
+                    r: 10.0 / 255.0,
+                    g: 10.0 / 255.0,
+                    b: 14.0 / 255.0,
+                    a: scrim_alpha,
+                });
+                let full_rect = D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: overlay_w_dip,
+                    bottom: overlay_h_dip,
+                };
+                self.d2d_context.FillRectangle(&full_rect, &self.scrim_brush);
+            }
+
+            // Fallback dark surface ONLY when Incoming (B) is an elevated window with no DWM thumbnail.
+            if incoming_thumb.is_none() {
+                let incoming_dip = D2D_RECT_F {
+                    left: (incoming_rect_px.left as f32) / scale,
+                    top: (incoming_rect_px.top as f32) / scale,
+                    right: (incoming_rect_px.right as f32) / scale,
+                    bottom: (incoming_rect_px.bottom as f32) / scale,
+                };
+                self.fallback_fill_brush.SetColor(&D2D1_COLOR_F {
+                    r: 20.0 / 255.0,
+                    g: 20.0 / 255.0,
+                    b: 24.0 / 255.0,
+                    a: 0.90,
+                });
+                let fallback_rounded = D2D1_ROUNDED_RECT {
+                    rect: incoming_dip,
+                    radiusX: 6.0,
+                    radiusY: 6.0,
+                };
+                self.d2d_context
+                    .FillRoundedRectangle(&fallback_rounded, &self.fallback_fill_brush);
+            }
+
+            self.d2d_context
+                .EndDraw(None, None)
+                .map_err(|err| format!("ID2D1DeviceContext::EndDraw (dual-swap) failed: {err}"))?;
+        }
+
+        let viewport_h_px = self.height_px as i32;
+        self.present_commit_update_and_flush(wait_for_vblank, || {
+            if let Some(out_thumb) = outgoing_thumb {
+                out_thumb.update_dest_rect(outgoing_rect_px, viewport_h_px, outgoing_opacity);
+            }
+            if let Some(in_thumb) = incoming_thumb {
+                in_thumb.update_dest_rect(incoming_rect_px, viewport_h_px, incoming_opacity);
+            }
+        })
+    }
+
+    /// True single-VBlank DirectComposition + DWM thumbnail synchronization:
+    /// 1. `Present(0, 0)` hands the rendered backbuffer to DirectComposition without DXGI stall.
+    /// 2. `IDCompositionDevice::Commit()` flushes swapchain & visual updates atomically.
+    /// 3. `update_thumbnails()` applies `DwmUpdateThumbnailProperties` immediately in the same tick.
+    /// 4. When `wait_for_vblank` is `true`, `DwmFlush()` closes the cycle with **exactly one**
+    ///    native DWM composition refresh (`60/120/144/240Hz`).
+    fn present_commit_update_and_flush<F>(
+        &self,
+        wait_for_vblank: bool,
+        update_thumbnails: F,
+    ) -> Result<PresentOutcome, String>
+    where
+        F: FnOnce(),
+    {
+        // SAFETY: Non-blocking flip (`sync_interval = 0`) paired with `Commit()` + `DwmFlush()`.
+        let hr = unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) };
+        let occluded = hr == DXGI_STATUS_OCCLUDED;
+        if !occluded {
+            hr.ok()
+                .map_err(|err| format!("IDXGISwapChain1::Present(0, 0) failed: {err}"))?;
+        }
+
+        self.commit_composition()?;
+        update_thumbnails();
+
+        if wait_for_vblank {
+            // SAFETY: Waits until DWM finishes the next hardware composition VBlank.
+            if let Err(err) = unsafe { DwmFlush() } {
+                tracing::debug!(error = %err, "DwmFlush returned an error");
             }
         }
 
-        // SAFETY: Presents the rendered backbuffer; `sync_interval = 1` locks to display VSync.
-        let hr = unsafe { self.swap_chain.Present(sync_interval, DXGI_PRESENT(0)) };
-        if hr == DXGI_STATUS_OCCLUDED {
-            return Ok(PresentOutcome::Occluded);
+        if occluded {
+            Ok(PresentOutcome::Occluded)
+        } else {
+            Ok(PresentOutcome::Presented)
         }
-        hr.ok()
-            .map_err(|err| format!("IDXGISwapChain1::Present({sync_interval}, 0) failed: {err}"))?;
-
-        Ok(PresentOutcome::Presented)
     }
 
     /// Draws a 4-layer soft rounded drop shadow behind `target_rect` that deepens & widens
@@ -823,6 +982,19 @@ impl GpuRenderer {
         unsafe { self.dcomp_device.Commit() }
             .map_err(|err| format!("IDCompositionDevice::Commit failed: {err}"))
     }
+
+    /// Blocks for `count` consecutive hardware DWM composition cycles via `DwmFlush()`.
+    /// Used after activating the incoming window at the end of Dual-Swap so DWM finishes
+    /// raising and compositing the real target window underneath before `SW_HIDE`.
+    pub fn wait_dwm_vblanks(&self, count: u32) {
+        for _ in 0..count {
+            // SAFETY: Waits for one DWM composition VBlank cycle.
+            if let Err(err) = unsafe { DwmFlush() } {
+                tracing::debug!(error = %err, "DwmFlush returned an error during handoff wait");
+                break;
+            }
+        }
+    }
 }
 
 impl Drop for GpuRenderer {
@@ -840,6 +1012,32 @@ impl Drop for GpuRenderer {
 #[inline]
 pub fn compute_slide_offset_x_dip(slide_progress: f32) -> f32 {
     (slide_progress - 1.0) * SLIDE_TRAVEL_X_DIP
+}
+
+/// Computes the backdrop scrim opacity (`0.0..=0.94` on `rgba(10, 10, 14, 0.94)`) across
+/// Dual-Swap progress `t`:
+/// - Fades in rapidly (`0.0..0.08`) to `0.94` to veil the static real outgoing window cleanly.
+/// - Holds at `0.94` during mid-stage crossover (`0.08..=0.68`).
+/// - Fades out gently (`0.68..0.995`) down to `0.0` before final foreground handoff.
+pub fn compute_dual_swap_scrim_alpha(t: f32) -> f32 {
+    const PEAK_SCRIM_ALPHA: f32 = 0.94;
+    if !t.is_finite() {
+        return 0.0;
+    }
+    let tc = t.clamp(0.0, 1.0);
+    let envelope = if tc < 0.08 {
+        let u = tc / 0.08;
+        0.75 + 0.25 * (u * u * (3.0 - 2.0 * u))
+    } else if tc <= 0.68 {
+        1.0
+    } else if tc < 0.995 {
+        let u = (tc - 0.68) / (0.995 - 0.68);
+        let smooth = u * u * (3.0 - 2.0 * u);
+        1.0 - smooth
+    } else {
+        0.0
+    };
+    (PEAK_SCRIM_ALPHA * envelope).clamp(0.0, PEAK_SCRIM_ALPHA)
 }
 
 /// Returns `None` for unselected resting thumbnails (`!is_selected && emphasis <= 0.1`),
@@ -1102,5 +1300,15 @@ mod tests {
         assert_eq!(spring_progress_to_opacity(0.5), 128);
         assert_eq!(spring_progress_to_opacity(1.0), 255);
         assert_eq!(spring_progress_to_opacity(1.04), 255);
+    }
+
+    #[test]
+    fn dual_swap_scrim_curve_rises_fast_holds_and_fades_cleanly_at_touchdown() {
+        let start = compute_dual_swap_scrim_alpha(0.02);
+        let mid = compute_dual_swap_scrim_alpha(0.40);
+        let landing = compute_dual_swap_scrim_alpha(0.995);
+        assert!(start > 0.70, "expected strong initial scrim veil, got {start}");
+        assert!((mid - 0.94).abs() < 1e-6);
+        assert!(landing < 1e-5, "expected clean fade-out by t=0.995, got {landing}");
     }
 }
