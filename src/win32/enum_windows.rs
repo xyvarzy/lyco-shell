@@ -1,0 +1,392 @@
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    WS_EX_TOOLWINDOW,
+};
+use windows::core::BOOL;
+
+/// Metadata for a single eligible top-level window shown in the switcher overlay.
+#[derive(Debug, Clone)]
+pub struct WindowEntry {
+    pub hwnd: HWND,
+    pub title: String,
+    pub class_name: String,
+    pub is_minimized: bool,
+    /// Pre-encoded UTF-16 display string so DirectWrite rendering performs zero per-frame allocations.
+    display_title_utf16: Vec<u16>,
+}
+
+impl WindowEntry {
+    pub fn new(hwnd: HWND, title: String, class_name: String, is_minimized: bool) -> Self {
+        let trimmed = title.trim();
+        let display = if trimmed.is_empty() {
+            class_name.as_str()
+        } else {
+            trimmed
+        };
+        let display_title_utf16: Vec<u16> = display.encode_utf16().collect();
+
+        Self {
+            hwnd,
+            title,
+            class_name,
+            is_minimized,
+            display_title_utf16,
+        }
+    }
+
+    pub fn display_title_utf16(&self) -> &[u16] {
+        &self.display_title_utf16
+    }
+}
+
+/// Pure, Win32-decoupled snapshot of window attributes evaluated by [`should_include_window`].
+#[derive(Debug, Clone)]
+pub struct WindowFilterCandidate<'a> {
+    pub is_visible: bool,
+    pub is_minimized: bool,
+    pub width: i32,
+    pub height: i32,
+    pub cloaked: u32,
+    pub ex_style: u32,
+    pub has_owner: bool,
+    pub process_id: u32,
+    pub self_process_id: u32,
+    pub is_self_hwnd: bool,
+    pub class_name: &'a str,
+    pub title: &'a str,
+}
+
+/// Determines whether a top-level window belongs in the application switcher list.
+pub fn should_include_window(c: &WindowFilterCandidate<'_>) -> bool {
+    if c.is_self_hwnd || (c.process_id != 0 && c.process_id == c.self_process_id) {
+        return false;
+    }
+
+    if !c.is_visible {
+        return false;
+    }
+
+    // Non-minimized windows must have positive dimensions; minimized (`IsIconic`) windows
+    // are always retained even when Windows parks or shrinks their window rect.
+    if !c.is_minimized && (c.width <= 0 || c.height <= 0) {
+        return false;
+    }
+
+    if c.cloaked != 0 {
+        return false;
+    }
+
+    if (c.ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+        return false;
+    }
+
+    if c.has_owner {
+        return false;
+    }
+
+    if is_excluded_shell_or_system_class(c.class_name, c.title) {
+        return false;
+    }
+
+    true
+}
+
+fn is_excluded_shell_or_system_class(class_name: &str, title: &str) -> bool {
+    const EXCLUDED_CLASSES: &[&str] = &[
+        "Progman",
+        "WorkerW",
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "Windows.UI.Core.CoreWindow",
+    ];
+
+    if EXCLUDED_CLASSES
+        .iter()
+        .any(|excluded| class_name.eq_ignore_ascii_case(excluded))
+    {
+        return true;
+    }
+
+    if class_name.eq_ignore_ascii_case("ApplicationFrameWindow") && title.trim().is_empty() {
+        return true;
+    }
+
+    false
+}
+
+/// Selects the default highlighted card index when opening the switcher:
+/// `Some(1)` (previous window in Z-order) when `>= 2` windows exist, `Some(0)` for 1 window,
+/// or `None` when empty.
+pub const fn default_selected_index(window_count: usize) -> Option<usize> {
+    match window_count {
+        0 => None,
+        1 => Some(0),
+        _ => Some(1),
+    }
+}
+
+struct EnumContext {
+    self_hwnd: HWND,
+    self_pid: u32,
+    entries: Vec<WindowEntry>,
+}
+
+/// Enumerates all eligible top-level desktop windows in Z-order via `EnumWindows`.
+pub fn enumerate_switcher_windows(self_overlay_hwnd: HWND) -> Vec<WindowEntry> {
+    let mut ctx = EnumContext {
+        self_hwnd: self_overlay_hwnd,
+        self_pid: std::process::id(),
+        entries: Vec::with_capacity(16),
+    };
+
+    let lparam = LPARAM((&mut ctx as *mut EnumContext) as isize);
+    // SAFETY: `lparam` points to stack-allocated `ctx` valid for the entire synchronous
+    // `EnumWindows` call, and `enum_windows_proc` catches any panic across FFI.
+    if let Err(err) = unsafe { EnumWindows(Some(enum_windows_proc), lparam) } {
+        tracing::warn!(error = %err, "EnumWindows returned an error");
+    }
+
+    tracing::debug!(
+        count = ctx.entries.len(),
+        "Enumerated eligible switcher windows"
+    );
+    ctx.entries
+}
+
+/// FFI callback for `EnumWindows`, wrapped in `std::panic::catch_unwind`.
+unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if lparam.0 == 0 {
+            return BOOL(0);
+        }
+        // SAFETY: `lparam` was created from `&mut EnumContext` in `enumerate_switcher_windows`.
+        let ctx = unsafe { &mut *(lparam.0 as *mut EnumContext) };
+
+        if let Some(entry) = inspect_hwnd(hwnd, ctx.self_hwnd, ctx.self_pid) {
+            ctx.entries.push(entry);
+        }
+        BOOL(1)
+    }));
+
+    match outcome {
+        Ok(cont) => cont,
+        Err(_) => {
+            tracing::error!(?hwnd, "Caught panic in enum_windows_proc FFI callback");
+            BOOL(0)
+        }
+    }
+}
+
+fn inspect_hwnd(hwnd: HWND, self_hwnd: HWND, self_pid: u32) -> Option<WindowEntry> {
+    if hwnd.is_invalid() || hwnd == self_hwnd {
+        return None;
+    }
+
+    // Fast inexpensive checks first before string/DWM queries.
+    // SAFETY: Read-only Win32 window state queries on a top-level HWND supplied by `EnumWindows`.
+    let is_visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+    if !is_visible {
+        return None;
+    }
+
+    let mut window_pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut window_pid));
+    }
+    if window_pid != 0 && window_pid == self_pid {
+        return None;
+    }
+
+    let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    let has_owner = unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok_and(|owner| !owner.is_invalid());
+    let is_minimized = unsafe { IsIconic(hwnd) }.as_bool();
+
+    let mut rect = RECT::default();
+    if !is_minimized && unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+        return None;
+    }
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+
+    let mut cloaked: u32 = 0;
+    let _ = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        )
+    };
+
+    let class_name = read_window_class(hwnd);
+    let title = read_window_title(hwnd);
+
+    let candidate = WindowFilterCandidate {
+        is_visible,
+        is_minimized,
+        width,
+        height,
+        cloaked,
+        ex_style,
+        has_owner,
+        process_id: window_pid,
+        self_process_id: self_pid,
+        is_self_hwnd: hwnd == self_hwnd,
+        class_name: &class_name,
+        title: &title,
+    };
+
+    if should_include_window(&candidate) {
+        Some(WindowEntry::new(hwnd, title, class_name, is_minimized))
+    } else {
+        None
+    }
+}
+
+fn read_window_class(hwnd: HWND) -> String {
+    // Win32 maximum class name length is 256 WCHARs.
+    let mut buf = [0u16; 257];
+    // SAFETY: `buf` is valid writable UTF-16 storage on stack.
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())])
+}
+
+fn read_window_title(hwnd: HWND) -> String {
+    // SAFETY: Queries current title length in UTF-16 code units.
+    let approx_len = unsafe { GetWindowTextLengthW(hwnd) };
+    if approx_len <= 0 {
+        return String::new();
+    }
+
+    // Allocate +2 slack in case title changed slightly between length check and copy.
+    let cap = (approx_len as usize).saturating_add(2).min(1024);
+    let mut buf = vec![0u16; cap];
+    // SAFETY: `buf` has capacity `cap` >= 2.
+    let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    if copied <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..(copied as usize).min(buf.len())])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_candidate() -> WindowFilterCandidate<'static> {
+        WindowFilterCandidate {
+            is_visible: true,
+            is_minimized: false,
+            width: 1280,
+            height: 720,
+            cloaked: 0,
+            ex_style: 0,
+            has_owner: false,
+            process_id: 4242,
+            self_process_id: 1000,
+            is_self_hwnd: false,
+            class_name: "Chrome_WidgetWin_1",
+            title: "SPEC.md - Visual Studio Code",
+        }
+    }
+
+    #[test]
+    fn accepts_normal_visible_top_level_window() {
+        let c = valid_candidate();
+        assert!(should_include_window(&c));
+    }
+
+    #[test]
+    fn rejects_invisible_or_cloaked_or_tool_or_owned_windows() {
+        let mut invisible = valid_candidate();
+        invisible.is_visible = false;
+        assert!(!should_include_window(&invisible));
+
+        let mut cloaked = valid_candidate();
+        cloaked.cloaked = 2; // DWM_CLOAKED_SHELL
+        assert!(!should_include_window(&cloaked));
+
+        let mut tool = valid_candidate();
+        tool.ex_style = WS_EX_TOOLWINDOW.0;
+        assert!(!should_include_window(&tool));
+
+        let mut owned = valid_candidate();
+        owned.has_owner = true;
+        assert!(!should_include_window(&owned));
+    }
+
+    #[test]
+    fn rejects_zero_or_negative_size_unless_minimized() {
+        let mut zero_w = valid_candidate();
+        zero_w.width = 0;
+        assert!(!should_include_window(&zero_w));
+
+        let mut neg_h = valid_candidate();
+        neg_h.height = -10;
+        assert!(!should_include_window(&neg_h));
+
+        // Minimized (`IsIconic`) windows MUST still be included even if rect size <= 0.
+        let mut minimized = valid_candidate();
+        minimized.is_minimized = true;
+        minimized.width = 0;
+        minimized.height = 0;
+        assert!(should_include_window(&minimized));
+    }
+
+    #[test]
+    fn rejects_self_process_and_self_hwnd() {
+        let mut same_pid = valid_candidate();
+        same_pid.process_id = same_pid.self_process_id;
+        assert!(!should_include_window(&same_pid));
+
+        let mut same_hwnd = valid_candidate();
+        same_hwnd.is_self_hwnd = true;
+        assert!(!should_include_window(&same_hwnd));
+    }
+
+    #[test]
+    fn rejects_shell_system_classes_and_untitled_application_frame() {
+        for sys_class in [
+            "Progman",
+            "WorkerW",
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+            "Windows.UI.Core.CoreWindow",
+        ] {
+            let mut c = valid_candidate();
+            c.class_name = sys_class;
+            assert!(
+                !should_include_window(&c),
+                "expected system class `{sys_class}` to be excluded"
+            );
+        }
+
+        let mut empty_uwp_frame = valid_candidate();
+        empty_uwp_frame.class_name = "ApplicationFrameWindow";
+        empty_uwp_frame.title = "   ";
+        assert!(!should_include_window(&empty_uwp_frame));
+
+        let mut titled_uwp_frame = valid_candidate();
+        titled_uwp_frame.class_name = "ApplicationFrameWindow";
+        titled_uwp_frame.title = "Settings";
+        assert!(should_include_window(&titled_uwp_frame));
+    }
+
+    #[test]
+    fn computes_expected_default_selected_index() {
+        assert_eq!(default_selected_index(0), None);
+        assert_eq!(default_selected_index(1), Some(0));
+        assert_eq!(default_selected_index(2), Some(1));
+        assert_eq!(default_selected_index(6), Some(1));
+    }
+}

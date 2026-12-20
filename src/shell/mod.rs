@@ -2,8 +2,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::anim::{Spring, SpringConfig};
+use crate::win32::enum_windows::{default_selected_index, enumerate_switcher_windows};
 use crate::win32::hotkey::{HotkeyAction, HotkeyGuard};
-use crate::win32::renderer::{GpuRenderer, PresentOutcome};
+use crate::win32::renderer::{GpuRenderer, PresentOutcome, SwitcherCard};
+use crate::win32::thumbnail::DwmThumbnail;
 use crate::win32::window::{OverlayPlacement, OverlayWindow};
 use crate::win32::{self, ComGuard, PumpEvent};
 
@@ -30,11 +32,12 @@ impl OverlayState {
 /// Immediate side-effect required when [`OverlayController::toggle`] transitions state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToggleTransition {
-    /// Transitioned `Hidden -> Opening`: sync placement, show window, and enter VSync loop.
+    /// Transitioned `Hidden -> Opening`: sync placement, enumerate windows, register thumbnails,
+    /// show window, and enter VSync loop.
     ShowAndAnimate,
     /// Transitioned `Open -> Closing`: enter VSync loop.
     StartClosing,
-    /// Reversed direction mid-flight (`Opening <-> Closing`), preserving spring velocity.
+    /// Reversed direction mid-flight (`Opening <-> Closing`), preserving spring velocity and cards.
     ReversedMidFlight,
 }
 
@@ -126,12 +129,16 @@ impl Default for OverlayController {
     }
 }
 
-/// Top-level Milestone 1.1 shell runtime owning hotkeys, GPU pipeline, and static overlay HWND.
+/// Top-level Milestone 1.2 shell runtime owning switcher cards/thumbnails, hotkeys, GPU pipeline,
+/// and static overlay HWND.
 ///
 /// Field declaration order guarantees safe RAII teardown:
-/// hotkeys unregister -> GPU/DirectComposition detaches -> HWND destroys -> COM uninitializes.
+/// DWM thumbnails unregister -> hotkeys unregister -> GPU/DirectComposition detaches ->
+/// HWND destroys -> COM uninitializes.
 pub struct ShellApp {
     controller: OverlayController,
+    cards: Vec<SwitcherCard>,
+    selected_index: Option<usize>,
     _hotkeys: HotkeyGuard,
     renderer: GpuRenderer,
     window: OverlayWindow,
@@ -153,13 +160,15 @@ impl ShellApp {
         )?;
 
         // Prime swapchain with a transparent frame before any `ShowWindow`.
-        renderer.render_frame(0.0, 0)?;
+        renderer.render_frame(0.0, &[], None, 0)?;
         renderer.commit_composition()?;
 
         let hotkeys = HotkeyGuard::register_all()?;
 
         Ok(Self {
             controller: OverlayController::new(),
+            cards: Vec::new(),
+            selected_index: None,
             _hotkeys: hotkeys,
             renderer,
             window,
@@ -170,7 +179,7 @@ impl ShellApp {
     /// Runs the dual-mode event loop:
     /// - **Idle (`Hidden` / `Open`)**: blocks inside `GetMessageW` at 0% CPU and 0% GPU.
     /// - **Animating (`Opening` / `Closing`)**: drains Win32 messages with `PeekMessageW`
-    ///   and paces frames via VSync (`IDXGISwapChain1::Present(1, 0)`).
+    ///   and paces frames + DWM thumbnail updates via VSync (`IDXGISwapChain1::Present(1, 0)`).
     pub fn run(&mut self) -> Result<(), String> {
         tracing::info!(
             "lyco-shell ready (idle). Press Ctrl+Shift+Alt+Space to toggle overlay, Ctrl+Shift+Alt+Q to quit."
@@ -236,26 +245,33 @@ impl ShellApp {
 
             match self.controller.tick(dt) {
                 TickOutcome::Animating(progress) => {
-                    let outcome = self.renderer.render_frame(progress, 1)?;
+                    let outcome =
+                        self.renderer
+                            .render_frame(progress, &self.cards, self.selected_index, 1)?;
                     if outcome == PresentOutcome::Occluded {
                         // Avoid a non-blocking spin only if the display is locked/occluded.
                         thread::sleep(Duration::from_millis(16));
                     }
                 }
                 TickOutcome::SettledOpen => {
-                    self.renderer.render_frame(1.0, 1)?;
+                    self.renderer
+                        .render_frame(1.0, &self.cards, self.selected_index, 1)?;
                     last_frame_time = None;
                     tracing::debug!(
+                        cards = self.cards.len(),
                         "Overlay settled in Open state; render loop stopped (0% CPU/GPU)"
                     );
                 }
                 TickOutcome::SettledHidden => {
+                    // Unregister all DWM thumbnails via RAII Drop for 0% DWM overhead while idle.
+                    self.clear_cards_and_thumbnails();
+
                     // Clear backbuffer before hiding so future ShowWindow never flashes stale pixels.
-                    self.renderer.render_frame(0.0, 0)?;
+                    self.renderer.render_frame(0.0, &[], None, 0)?;
                     self.window.hide();
                     last_frame_time = None;
                     tracing::debug!(
-                        "Overlay settled in Hidden state; window hidden (SW_HIDE) and render loop stopped"
+                        "Overlay settled in Hidden state; thumbnails unregistered, window hidden (SW_HIDE), render loop stopped"
                     );
                 }
                 TickOutcome::Idle => {
@@ -264,6 +280,8 @@ impl ShellApp {
             }
         }
 
+        // Ensure thumbnails unregister cleanly before exit.
+        self.clear_cards_and_thumbnails();
         Ok(())
     }
 
@@ -289,8 +307,16 @@ impl ShellApp {
                     }
                 }
 
+                // Enumerate eligible desktop windows once and register DWM thumbnails for visible cards.
+                self.populate_cards_and_thumbnails();
+
                 // Present clean initial off-screen frame, commit DComp, then show without activating.
-                self.renderer.render_frame(self.controller.progress(), 0)?;
+                self.renderer.render_frame(
+                    self.controller.progress(),
+                    &self.cards,
+                    self.selected_index,
+                    0,
+                )?;
                 self.renderer.commit_composition()?;
                 self.window.show_no_activate();
                 *last_frame_time = Some(Instant::now());
@@ -299,11 +325,46 @@ impl ShellApp {
                 *last_frame_time = Some(Instant::now());
             }
             ToggleTransition::ReversedMidFlight => {
-                // Keep existing `last_frame_time` and spring velocity untouched for seamless reversal.
+                // Keep existing `last_frame_time`, spring velocity, and live thumbnails untouched.
             }
         }
 
         Ok(())
+    }
+
+    fn populate_cards_and_thumbnails(&mut self) {
+        self.clear_cards_and_thumbnails();
+
+        let max_cards = self.renderer.max_visible_cards();
+        let dest_hwnd = self.window.hwnd();
+        let entries = enumerate_switcher_windows(dest_hwnd);
+
+        self.cards = entries
+            .into_iter()
+            .take(max_cards)
+            .map(|entry| {
+                let thumbnail = DwmThumbnail::register(dest_hwnd, entry.hwnd);
+                SwitcherCard { entry, thumbnail }
+            })
+            .collect();
+        self.selected_index = default_selected_index(self.cards.len());
+
+        let registered_thumbs = self.cards.iter().filter(|c| c.thumbnail.is_some()).count();
+        tracing::info!(
+            visible_cards = self.cards.len(),
+            registered_thumbs,
+            selected_index = ?self.selected_index,
+            "Populated switcher cards and registered DWM live previews"
+        );
+    }
+
+    fn clear_cards_and_thumbnails(&mut self) {
+        if !self.cards.is_empty() {
+            let count = self.cards.len();
+            self.cards.clear();
+            tracing::debug!(count, "Dropped switcher cards and unregistered DWM thumbnails");
+        }
+        self.selected_index = None;
     }
 }
 

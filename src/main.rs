@@ -21,7 +21,7 @@ fn main() -> ExitCode {
 
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
-        "Starting lyco-shell (Milestone 1.1)"
+        "Starting lyco-shell (Milestone 1.2)"
     );
 
     let mut app = match shell::ShellApp::init() {

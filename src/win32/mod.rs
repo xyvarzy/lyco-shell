@@ -1,5 +1,7 @@
+pub mod enum_windows;
 pub mod hotkey;
 pub mod renderer;
+pub mod thumbnail;
 pub mod window;
 
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
