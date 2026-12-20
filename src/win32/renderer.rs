@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::mem::ManuallyDrop;
 
 use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, HMODULE, HWND, RECT};
@@ -39,31 +40,99 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice,
     IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
 };
-use windows::core::{Interface, w};
+use windows::core::{BOOL, Interface, PCWSTR, w};
 
 use crate::win32::enum_windows::WindowEntry;
 use crate::win32::thumbnail::DwmThumbnail;
 
-/// Outer panel layout constants in Device-Independent Pixels (DIPs).
-const PANEL_MARGIN_LEFT_DIP: f32 = 12.0;
-const PANEL_MARGIN_Y_DIP: f32 = 12.0;
-const PANEL_WIDTH_DIP: f32 = 364.0;
-const PANEL_CORNER_RADIUS_DIP: f32 = 16.0;
-const PANEL_OFFSCREEN_PADDING_DIP: f32 = 6.0;
+/// Shared Floating Dock layout constants in Device-Independent Pixels (DIPs).
+pub const BASE_MARGIN_LEFT_DIP: f32 = 18.0;
+pub const BASE_CARD_GAP_DIP: f32 = 14.0;
+pub const LIST_PADDING_Y_DIP: f32 = 18.0;
 
-/// Vertical card stack constants in DIPs (sized so 5-7 cards fit cleanly across standard displays).
-const PANEL_PADDING_X_DIP: f32 = 12.0;
-const PANEL_PADDING_Y_DIP: f32 = 12.0;
-const CARD_HEIGHT_DIP: f32 = 118.0;
-const CARD_GAP_DIP: f32 = 8.0;
-const CARD_CORNER_RADIUS_DIP: f32 = 11.0;
-const CARD_INNER_PAD_X_DIP: f32 = 8.0;
-const CARD_INNER_PAD_TOP_DIP: f32 = 7.0;
-const PREVIEW_SLOT_HEIGHT_DIP: f32 = 80.0;
-const PREVIEW_CORNER_RADIUS_DIP: f32 = 7.0;
-const MAX_VISIBLE_CARDS: usize = 7;
+/// Maximum unmagnified bounding box for each aspect-ratio-fitted live thumbnail (`thumb_rect`).
+pub const MAX_THUMB_WIDTH_DIP: f32 = 264.0;
+pub const MAX_THUMB_HEIGHT_DIP: f32 = 132.0;
 
-/// Single visible application card binding window metadata with an optional live DWM thumbnail.
+/// Compact 16:9 fallback dimensions when a window cannot provide a live DWM thumbnail (e.g. UIPI).
+pub const FALLBACK_THUMB_WIDTH_DIP: f32 = 224.0;
+pub const FALLBACK_THUMB_HEIGHT_DIP: f32 = 126.0;
+
+/// Compact floating title pill geometry positioned directly beneath `thumb_rect`.
+pub const TITLE_PILL_GAP_DIP: f32 = 5.0;
+pub const TITLE_PILL_HEIGHT_DIP: f32 = 22.0;
+const TITLE_PILL_CORNER_RADIUS_DIP: f32 = 6.0;
+
+/// Dock magnification constants at `emphasis = 1.0`.
+pub const EMPHASIS_SCALE_GAIN: f32 = 0.10; // 1.00x -> 1.10x
+pub const EMPHASIS_SHIFT_X_DIP: f32 = 12.0; // +12.0 DIP rightward pop (`+3.84` ~ `+4.0` at 0.32)
+
+/// Total horizontal travel distance in DIPs so magnified thumbnails + shadows clear the left edge at `0.0`.
+pub const SLIDE_TRAVEL_X_DIP: f32 = 360.0;
+
+const THUMB_SHADOW_RADIUS_DIP: f32 = 2.0;
+const THUMB_ACTIVE_BORDER_STROKE_DIP: f32 = 1.25;
+const FALLBACK_BOX_RADIUS_DIP: f32 = 4.0;
+const SHADOW_CULL_MARGIN_DIP: f32 = 24.0;
+
+/// Per-frame computed DIP geometry of a borderless floating window preview (`thumb_rect`)
+/// paired with its separate compact floating title pill (`pill_rect`), before `slide_offset_x_dip`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CardLayoutDip {
+    pub thumb_left: f32,
+    pub thumb_top: f32,
+    pub thumb_right: f32,
+    pub thumb_bottom: f32,
+    pub pill_left: f32,
+    pub pill_top: f32,
+    pub pill_right: f32,
+    pub pill_bottom: f32,
+    pub emphasis: f32,
+    pub scale: f32,
+}
+
+impl CardLayoutDip {
+    pub const fn thumb_rect(&self) -> D2D_RECT_F {
+        D2D_RECT_F {
+            left: self.thumb_left,
+            top: self.thumb_top,
+            right: self.thumb_right,
+            bottom: self.thumb_bottom,
+        }
+    }
+
+    pub const fn pill_rect(&self) -> D2D_RECT_F {
+        D2D_RECT_F {
+            left: self.pill_left,
+            top: self.pill_top,
+            right: self.pill_right,
+            bottom: self.pill_bottom,
+        }
+    }
+
+    /// Combined top edge of the floating item (`thumb_rect` + gap + `pill_rect`).
+    pub const fn item_top(&self) -> f32 {
+        self.thumb_top
+    }
+
+    /// Combined bottom edge of the floating item (`thumb_rect` + gap + `pill_rect`).
+    pub const fn item_bottom(&self) -> f32 {
+        self.pill_bottom
+    }
+
+    /// Checks whether pointer coordinates `(local_x_dip, y_dip)` (already shifted by
+    /// `-slide_offset_x_dip`) fall inside `thumb_rect`, the thin bridge gap, or `pill_rect`.
+    pub fn contains_local_point(&self, local_x_dip: f32, y_dip: f32) -> bool {
+        let min_x = self.thumb_left.min(self.pill_left);
+        let max_x = self.thumb_right.max(self.pill_right);
+        local_x_dip >= min_x
+            && local_x_dip <= max_x
+            && y_dip >= self.thumb_top
+            && y_dip <= self.pill_bottom
+    }
+}
+
+/// Single floating window entry binding metadata with an optional live DWM thumbnail.
 pub struct SwitcherCard {
     pub entry: WindowEntry,
     pub thumbnail: Option<DwmThumbnail>,
@@ -81,19 +150,13 @@ pub enum PresentOutcome {
 ///
 /// Field declaration order enforces safe RAII drop ordering.
 pub struct GpuRenderer {
-    glass_fill_brush: ID2D1SolidColorBrush,
-    glass_border_brush: ID2D1SolidColorBrush,
-    glass_inner_highlight_brush: ID2D1SolidColorBrush,
-    glass_shadow_brush: ID2D1SolidColorBrush,
-    card_fill_brush: ID2D1SolidColorBrush,
-    card_border_brush: ID2D1SolidColorBrush,
-    card_selected_fill_brush: ID2D1SolidColorBrush,
-    card_selected_border_brush: ID2D1SolidColorBrush,
-    preview_well_fill_brush: ID2D1SolidColorBrush,
-    preview_well_border_brush: ID2D1SolidColorBrush,
+    shadow_brush: ID2D1SolidColorBrush,
+    fallback_fill_brush: ID2D1SolidColorBrush,
+    thumb_border_brush: ID2D1SolidColorBrush,
+    title_pill_brush: ID2D1SolidColorBrush,
+    title_pill_border_brush: ID2D1SolidColorBrush,
     badge_fill_brush: ID2D1SolidColorBrush,
-    text_primary_brush: ID2D1SolidColorBrush,
-    text_secondary_brush: ID2D1SolidColorBrush,
+    text_title_brush: ID2D1SolidColorBrush,
     text_muted_brush: ID2D1SolidColorBrush,
     title_text_format: IDWriteTextFormat,
     badge_text_format: IDWriteTextFormat,
@@ -187,112 +250,68 @@ impl GpuRenderer {
         // SAFETY: Binds the swapchain's backbuffer bitmap as the active Direct2D render target.
         unsafe { d2d_context.SetTarget(&target_bitmap) };
 
-        // SAFETY: Initializes DirectWrite shared factory and `Segoe UI` text formats with ellipsis trimming.
+        // SAFETY: Initializes DirectWrite factory and prefers `Segoe UI Variable Text` (Windows 11)
+        // with automatic fallback to `Segoe UI`.
         let dwrite_factory: IDWriteFactory =
             unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
                 .map_err(|err| format!("DWriteCreateFactory failed: {err}"))?;
+        let ui_font_family = resolve_ui_font_family(&dwrite_factory);
         let title_text_format = create_trimmed_text_format(
             &dwrite_factory,
-            13.0,
+            ui_font_family,
+            12.0,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         )?;
         let badge_text_format = create_trimmed_text_format(
             &dwrite_factory,
-            10.5,
+            ui_font_family,
+            9.5,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?;
 
-        // Dark glass palette (~0.89 opacity for crisp text contrast over bright desktop windows).
-        let glass_fill_brush = create_brush(
-            &d2d_context,
-            D2D1_COLOR_F {
-                r: 0.071,
-                g: 0.078,
-                b: 0.098,
-                a: 0.89,
-            },
-        )?;
-        let glass_border_brush = create_brush(
-            &d2d_context,
-            D2D1_COLOR_F {
-                r: 1.0,
-                g: 1.0,
-                b: 1.0,
-                a: 0.14,
-            },
-        )?;
-        let glass_inner_highlight_brush = create_brush(
-            &d2d_context,
-            D2D1_COLOR_F {
-                r: 1.0,
-                g: 1.0,
-                b: 1.0,
-                a: 0.045,
-            },
-        )?;
-        let glass_shadow_brush = create_brush(
+        let shadow_brush = create_brush(
             &d2d_context,
             D2D1_COLOR_F {
                 r: 0.0,
                 g: 0.0,
                 b: 0.0,
-                a: 0.34,
+                a: 0.08,
             },
         )?;
-
-        // Application card & typography brushes.
-        let card_fill_brush = create_brush(
+        let fallback_fill_brush = create_brush(
+            &d2d_context,
+            D2D1_COLOR_F {
+                r: 20.0 / 255.0,
+                g: 20.0 / 255.0,
+                b: 24.0 / 255.0,
+                a: 0.80,
+            },
+        )?;
+        let thumb_border_brush = create_brush(
             &d2d_context,
             D2D1_COLOR_F {
                 r: 1.0,
                 g: 1.0,
                 b: 1.0,
-                a: 0.045,
+                a: 0.55,
             },
         )?;
-        let card_border_brush = create_brush(
+        let title_pill_brush = create_brush(
+            &d2d_context,
+            D2D1_COLOR_F {
+                r: 18.0 / 255.0,
+                g: 18.0 / 255.0,
+                b: 22.0 / 255.0,
+                a: 0.82,
+            },
+        )?;
+        let title_pill_border_brush = create_brush(
             &d2d_context,
             D2D1_COLOR_F {
                 r: 1.0,
                 g: 1.0,
                 b: 1.0,
-                a: 0.085,
-            },
-        )?;
-        let card_selected_fill_brush = create_brush(
-            &d2d_context,
-            D2D1_COLOR_F {
-                r: 0.30,
-                g: 0.60,
-                b: 1.0,
-                a: 0.16,
-            },
-        )?;
-        let card_selected_border_brush = create_brush(
-            &d2d_context,
-            D2D1_COLOR_F {
-                r: 0.42,
-                g: 0.73,
-                b: 1.0,
-                a: 0.95,
-            },
-        )?;
-        let preview_well_fill_brush = create_brush(
-            &d2d_context,
-            D2D1_COLOR_F {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 0.38,
-            },
-        )?;
-        let preview_well_border_brush = create_brush(
-            &d2d_context,
-            D2D1_COLOR_F {
-                r: 1.0,
-                g: 1.0,
-                b: 1.0,
-                a: 0.06,
+                a: 0.12,
             },
         )?;
         let badge_fill_brush = create_brush(
@@ -301,34 +320,25 @@ impl GpuRenderer {
                 r: 1.0,
                 g: 1.0,
                 b: 1.0,
-                a: 0.10,
+                a: 0.14,
             },
         )?;
-        let text_primary_brush = create_brush(
+        let text_title_brush = create_brush(
             &d2d_context,
             D2D1_COLOR_F {
                 r: 0.96,
                 g: 0.97,
                 b: 0.99,
-                a: 0.98,
-            },
-        )?;
-        let text_secondary_brush = create_brush(
-            &d2d_context,
-            D2D1_COLOR_F {
-                r: 0.87,
-                g: 0.90,
-                b: 0.94,
-                a: 0.88,
+                a: 0.96,
             },
         )?;
         let text_muted_brush = create_brush(
             &d2d_context,
             D2D1_COLOR_F {
-                r: 0.72,
-                g: 0.76,
-                b: 0.82,
-                a: 0.58,
+                r: 0.78,
+                g: 0.81,
+                b: 0.86,
+                a: 0.72,
             },
         )?;
 
@@ -336,23 +346,17 @@ impl GpuRenderer {
             width_px,
             height_px,
             dpi,
-            "Initialized D3D11 + DXGI + DirectComposition + Direct2D + DirectWrite pipeline"
+            "Initialized Pure Floating Thumbnail DirectComposition + Direct2D + DirectWrite pipeline"
         );
 
         Ok(Self {
-            glass_fill_brush,
-            glass_border_brush,
-            glass_inner_highlight_brush,
-            glass_shadow_brush,
-            card_fill_brush,
-            card_border_brush,
-            card_selected_fill_brush,
-            card_selected_border_brush,
-            preview_well_fill_brush,
-            preview_well_border_brush,
+            shadow_brush,
+            fallback_fill_brush,
+            thumb_border_brush,
+            title_pill_brush,
+            title_pill_border_brush,
             badge_fill_brush,
-            text_primary_brush,
-            text_secondary_brush,
+            text_title_brush,
             text_muted_brush,
             title_text_format,
             badge_text_format,
@@ -373,12 +377,13 @@ impl GpuRenderer {
         })
     }
 
-    /// Computes how many vertical application cards fit cleanly within the current monitor height
-    /// (capped at `MAX_VISIBLE_CARDS` = 7).
-    pub fn max_visible_cards(&self) -> usize {
+    pub fn viewport_height_dip(&self) -> f32 {
         let scale = (self.dpi as f32) / 96.0;
-        let overlay_h_dip = (self.height_px as f32) / scale;
-        compute_max_visible_cards(overlay_h_dip)
+        (self.height_px as f32) / scale
+    }
+
+    pub const fn dpi_scale(&self) -> f32 {
+        (self.dpi as f32) / 96.0
     }
 
     /// Resizes the swapchain buffers and updates DPI when the static host window changes
@@ -416,31 +421,24 @@ impl GpuRenderer {
         Ok(())
     }
 
-    /// Renders one frame of the dark glass panel + application cards via Direct2D/DirectWrite,
-    /// synchronizes every live DWM thumbnail's physical `rcDestination` and `opacity` with the
-    /// spring X-translation, and presents via `IDXGISwapChain1::Present(sync_interval, 0)`.
+    /// Renders pure borderless floating window previews (`thumb_rect` shadow + optional active
+    /// hairline border + separate compact floating title pill underneath), with zero wrapper
+    /// card boxes, then updates all live DWM thumbnails in physical pixels before `Present`.
     pub fn render_frame(
         &self,
-        progress: f32,
+        slide_progress: f32,
         cards: &[SwitcherCard],
+        layouts: &[CardLayoutDip],
         selected_index: Option<usize>,
+        focus_index: Option<usize>,
         sync_interval: u32,
     ) -> Result<PresentOutcome, String> {
         let scale = (self.dpi as f32) / 96.0;
-        let overlay_w_dip = (self.width_px as f32) / scale;
         let overlay_h_dip = (self.height_px as f32) / scale;
+        let slide_offset_x_dip = compute_slide_offset_x_dip(slide_progress);
+        let slide_alpha = slide_progress.clamp(0.0, 1.0);
 
-        let panel_width =
-            PANEL_WIDTH_DIP.min((overlay_w_dip - PANEL_MARGIN_LEFT_DIP - 4.0).max(120.0));
-        let travel_x = PANEL_MARGIN_LEFT_DIP + panel_width + PANEL_OFFSCREEN_PADDING_DIP;
-        let offset_x = (progress - 1.0) * travel_x;
-
-        let panel_top = PANEL_MARGIN_Y_DIP;
-        let panel_bottom = (overlay_h_dip - PANEL_MARGIN_Y_DIP).max(panel_top + 64.0);
-        let panel_left = PANEL_MARGIN_LEFT_DIP;
-        let panel_right = panel_left + panel_width;
-
-        let visible_cards = cards.len().min(compute_max_visible_cards(overlay_h_dip));
+        let count = cards.len().min(layouts.len());
 
         let clear_transparent = D2D1_COLOR_F {
             r: 0.0,
@@ -448,283 +446,85 @@ impl GpuRenderer {
             b: 0.0,
             a: 0.0,
         };
-        let draw_text_opts = D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
+        let draw_text_opts =
+            D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
 
-        // Track each card's preview slot in untransformed panel DIPs so we can update DWM
-        // thumbnails in physical pixels immediately before `Present`.
-        let mut preview_slots_dip = [D2D_RECT_F::default(); MAX_VISIBLE_CARDS];
+        // Sort visible items ascending by `(is_focus, emphasis)` so the focused item renders last
+        // with its soft shadow cleanly layered above neighbors.
+        let mut draw_order: Vec<usize> = (0..count)
+            .filter(|&idx| {
+                let l = &layouts[idx];
+                l.thumb_right.max(l.pill_right) + slide_offset_x_dip + SHADOW_CULL_MARGIN_DIP > 0.0
+                    && l.item_bottom() + SHADOW_CULL_MARGIN_DIP > 0.0
+                    && l.item_top() - SHADOW_CULL_MARGIN_DIP < overlay_h_dip
+            })
+            .collect();
 
-        // SAFETY: `BeginDraw`/`EndDraw` bracket all Direct2D/DirectWrite draw calls on the UI thread.
+        draw_order.sort_by(|&a, &b| {
+            let a_focus = focus_index == Some(a);
+            let b_focus = focus_index == Some(b);
+            match a_focus.cmp(&b_focus) {
+                Ordering::Equal => layouts[a]
+                    .emphasis
+                    .partial_cmp(&layouts[b].emphasis)
+                    .unwrap_or(Ordering::Equal),
+                ord => ord,
+            }
+        });
+
+        // SAFETY: `BeginDraw`/`EndDraw` bracket all Direct2D/DirectWrite commands on the UI thread.
         unsafe {
             self.d2d_context.BeginDraw();
             set_d2d_translation(&self.d2d_context, 0.0, 0.0);
+            // 100% transparent backdrop piercing straight through to desktop/apps behind.
             self.d2d_context.Clear(Some(&clear_transparent));
 
-            if panel_right + offset_x > -2.0 {
-                // GPU-only horizontal slide via Direct2D matrix transform (no SetWindowPos!).
-                set_d2d_translation(&self.d2d_context, offset_x, 0.0);
+            if slide_alpha > 0.001 {
+                set_d2d_translation(&self.d2d_context, slide_offset_x_dip, 0.0);
 
-                // 1. Outer ambient shadow rim.
-                let outer_shadow_rect = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: panel_left - 1.0,
-                        top: panel_top - 1.0,
-                        right: panel_right + 1.0,
-                        bottom: panel_bottom + 1.0,
-                    },
-                    radiusX: PANEL_CORNER_RADIUS_DIP + 1.0,
-                    radiusY: PANEL_CORNER_RADIUS_DIP + 1.0,
-                };
-                self.d2d_context.DrawRoundedRectangle(
-                    &outer_shadow_rect,
-                    &self.glass_shadow_brush,
-                    2.0,
-                    None::<&ID2D1StrokeStyle>,
-                );
-
-                // 2. High-contrast dark glass background (~0.89 opacity).
-                let panel_rounded = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: panel_left,
-                        top: panel_top,
-                        right: panel_right,
-                        bottom: panel_bottom,
-                    },
-                    radiusX: PANEL_CORNER_RADIUS_DIP,
-                    radiusY: PANEL_CORNER_RADIUS_DIP,
-                };
-                self.d2d_context
-                    .FillRoundedRectangle(&panel_rounded, &self.glass_fill_brush);
-
-                // 3. Soft inner sheen & crisp frost hairline border.
-                let inner_sheen = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: panel_left + 1.5,
-                        top: panel_top + 1.5,
-                        right: panel_right - 1.5,
-                        bottom: panel_bottom - 1.5,
-                    },
-                    radiusX: (PANEL_CORNER_RADIUS_DIP - 1.5).max(1.0),
-                    radiusY: (PANEL_CORNER_RADIUS_DIP - 1.5).max(1.0),
-                };
-                self.d2d_context.DrawRoundedRectangle(
-                    &inner_sheen,
-                    &self.glass_inner_highlight_brush,
-                    1.0,
-                    None::<&ID2D1StrokeStyle>,
-                );
-
-                let border_rounded = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: panel_left + 0.5,
-                        top: panel_top + 0.5,
-                        right: panel_right - 0.5,
-                        bottom: panel_bottom - 0.5,
-                    },
-                    radiusX: (PANEL_CORNER_RADIUS_DIP - 0.5).max(1.0),
-                    radiusY: (PANEL_CORNER_RADIUS_DIP - 0.5).max(1.0),
-                };
-                self.d2d_context.DrawRoundedRectangle(
-                    &border_rounded,
-                    &self.glass_border_brush,
-                    1.0,
-                    None::<&ID2D1StrokeStyle>,
-                );
-
-                // 4. Vertical list of application cards (or empty state).
-                if visible_cards == 0 && !cards.is_empty() {
-                    // Fallback safety if tiny window height.
-                } else if cards.is_empty() {
-                    let empty_rect = D2D_RECT_F {
-                        left: panel_left + PANEL_PADDING_X_DIP,
-                        top: panel_top + PANEL_PADDING_Y_DIP,
-                        right: panel_right - PANEL_PADDING_X_DIP,
-                        bottom: panel_bottom - PANEL_PADDING_Y_DIP,
+                if cards.is_empty() && slide_offset_x_dip > -SLIDE_TRAVEL_X_DIP + 4.0 {
+                    let empty_pill = D2D_RECT_F {
+                        left: BASE_MARGIN_LEFT_DIP,
+                        top: (overlay_h_dip * 0.5 - 16.0).max(LIST_PADDING_Y_DIP),
+                        right: BASE_MARGIN_LEFT_DIP + 176.0,
+                        bottom: (overlay_h_dip * 0.5 + 16.0).max(LIST_PADDING_Y_DIP + 32.0),
                     };
+                    self.draw_soft_drop_shadow(empty_pill, TITLE_PILL_CORNER_RADIUS_DIP, 0.0, slide_alpha);
+                    self.title_pill_brush.SetColor(&D2D1_COLOR_F {
+                        r: 18.0 / 255.0,
+                        g: 18.0 / 255.0,
+                        b: 22.0 / 255.0,
+                        a: 0.82 * slide_alpha,
+                    });
+                    let rounded = D2D1_ROUNDED_RECT {
+                        rect: empty_pill,
+                        radiusX: TITLE_PILL_CORNER_RADIUS_DIP,
+                        radiusY: TITLE_PILL_CORNER_RADIUS_DIP,
+                    };
+                    self.d2d_context
+                        .FillRoundedRectangle(&rounded, &self.title_pill_brush);
                     self.d2d_context.DrawText(
-                        w!("No active windows").as_wide(),
+                        w!("No open windows").as_wide(),
                         &self.badge_text_format,
-                        &empty_rect,
+                        &empty_pill,
                         &self.text_muted_brush,
                         draw_text_opts,
                         DWRITE_MEASURING_MODE_NATURAL,
                     );
                 } else {
-                    let card_left = panel_left + PANEL_PADDING_X_DIP;
-                    let card_right = panel_right - PANEL_PADDING_X_DIP;
-
-                    for (idx, card) in cards.iter().take(visible_cards).enumerate() {
+                    for idx in draw_order {
                         let is_selected = selected_index == Some(idx);
-                        let card_top = panel_top
-                            + PANEL_PADDING_Y_DIP
-                            + (idx as f32) * (CARD_HEIGHT_DIP + CARD_GAP_DIP);
-                        let card_bottom = card_top + CARD_HEIGHT_DIP;
-
-                        // Card container fill.
-                        let card_rounded = D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: card_left,
-                                top: card_top,
-                                right: card_right,
-                                bottom: card_bottom,
-                            },
-                            radiusX: CARD_CORNER_RADIUS_DIP,
-                            radiusY: CARD_CORNER_RADIUS_DIP,
-                        };
-                        let fill_brush = if is_selected {
-                            &self.card_selected_fill_brush
-                        } else {
-                            &self.card_fill_brush
-                        };
-                        self.d2d_context
-                            .FillRoundedRectangle(&card_rounded, fill_brush);
-
-                        // Preview stage well (top region of card).
-                        let preview_rect = D2D_RECT_F {
-                            left: card_left + CARD_INNER_PAD_X_DIP,
-                            top: card_top + CARD_INNER_PAD_TOP_DIP,
-                            right: card_right - CARD_INNER_PAD_X_DIP,
-                            bottom: card_top + CARD_INNER_PAD_TOP_DIP + PREVIEW_SLOT_HEIGHT_DIP,
-                        };
-                        preview_slots_dip[idx] = D2D_RECT_F {
-                            left: preview_rect.left + 1.0,
-                            top: preview_rect.top + 1.0,
-                            right: preview_rect.right - 1.0,
-                            bottom: preview_rect.bottom - 1.0,
-                        };
-
-                        let preview_rounded = D2D1_ROUNDED_RECT {
-                            rect: preview_rect,
-                            radiusX: PREVIEW_CORNER_RADIUS_DIP,
-                            radiusY: PREVIEW_CORNER_RADIUS_DIP,
-                        };
-                        self.d2d_context
-                            .FillRoundedRectangle(&preview_rounded, &self.preview_well_fill_brush);
-                        self.d2d_context.DrawRoundedRectangle(
-                            &preview_rounded,
-                            &self.preview_well_border_brush,
-                            1.0,
-                            None::<&ID2D1StrokeStyle>,
-                        );
-
-                        if card.thumbnail.is_none() {
-                            self.d2d_context.DrawText(
-                                w!("Preview unavailable").as_wide(),
-                                &self.badge_text_format,
-                                &preview_rect,
-                                &self.text_muted_brush,
-                                draw_text_opts,
-                                DWRITE_MEASURING_MODE_NATURAL,
-                            );
-                        }
-
-                        // Window title row (bottom region of card).
-                        let title_top = preview_rect.bottom + 4.0;
-                        let title_bottom = card_bottom - 5.0;
-                        let title_right = if card.entry.is_minimized {
-                            let badge_rect = D2D_RECT_F {
-                                left: (preview_rect.right - 36.0).max(preview_rect.left),
-                                top: title_top + 2.0,
-                                right: preview_rect.right,
-                                bottom: (title_bottom - 2.0).max(title_top + 12.0),
-                            };
-                            let badge_rounded = D2D1_ROUNDED_RECT {
-                                rect: badge_rect,
-                                radiusX: 4.0,
-                                radiusY: 4.0,
-                            };
-                            self.d2d_context
-                                .FillRoundedRectangle(&badge_rounded, &self.badge_fill_brush);
-                            self.d2d_context.DrawText(
-                                w!("MIN").as_wide(),
-                                &self.badge_text_format,
-                                &badge_rect,
-                                &self.text_muted_brush,
-                                draw_text_opts,
-                                DWRITE_MEASURING_MODE_NATURAL,
-                            );
-                            (badge_rect.left - 6.0).max(preview_rect.left)
-                        } else {
-                            preview_rect.right
-                        };
-
-                        let title_rect = D2D_RECT_F {
-                            left: preview_rect.left + 2.0,
-                            top: title_top,
-                            right: title_right,
-                            bottom: title_bottom,
-                        };
-                        let title_brush = if is_selected {
-                            &self.text_primary_brush
-                        } else {
-                            &self.text_secondary_brush
-                        };
-                        self.d2d_context.DrawText(
-                            card.entry.display_title_utf16(),
-                            &self.title_text_format,
-                            &title_rect,
-                            title_brush,
+                        self.draw_floating_preview_item(
+                            &cards[idx],
+                            &layouts[idx],
+                            is_selected,
+                            slide_alpha,
                             draw_text_opts,
-                            DWRITE_MEASURING_MODE_NATURAL,
                         );
-
-                        // Card border (distinct accent highlight ring for selected card).
-                        if is_selected {
-                            let highlight_rect = D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F {
-                                    left: card_left + 1.0,
-                                    top: card_top + 1.0,
-                                    right: card_right - 1.0,
-                                    bottom: card_bottom - 1.0,
-                                },
-                                radiusX: (CARD_CORNER_RADIUS_DIP - 1.0).max(1.0),
-                                radiusY: (CARD_CORNER_RADIUS_DIP - 1.0).max(1.0),
-                            };
-                            self.d2d_context.DrawRoundedRectangle(
-                                &highlight_rect,
-                                &self.card_selected_border_brush,
-                                2.0,
-                                None::<&ID2D1StrokeStyle>,
-                            );
-                        } else {
-                            let subtle_border = D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F {
-                                    left: card_left + 0.5,
-                                    top: card_top + 0.5,
-                                    right: card_right - 0.5,
-                                    bottom: card_bottom - 0.5,
-                                },
-                                radiusX: (CARD_CORNER_RADIUS_DIP - 0.5).max(1.0),
-                                radiusY: (CARD_CORNER_RADIUS_DIP - 0.5).max(1.0),
-                            };
-                            self.d2d_context.DrawRoundedRectangle(
-                                &subtle_border,
-                                &self.card_border_brush,
-                                1.0,
-                                None::<&ID2D1StrokeStyle>,
-                            );
-                        }
                     }
                 }
 
-                // Reset transform back to identity before finishing the command list.
                 set_d2d_translation(&self.d2d_context, 0.0, 0.0);
-            } else {
-                // Panel is completely off-screen left: still compute translated slot coords so
-                // any active DWM thumbnails cleanly hide (`right <= 0`).
-                let card_left = panel_left + PANEL_PADDING_X_DIP;
-                let card_right = panel_right - PANEL_PADDING_X_DIP;
-                for (idx, slot) in preview_slots_dip.iter_mut().take(visible_cards).enumerate() {
-                    let card_top = panel_top
-                        + PANEL_PADDING_Y_DIP
-                        + (idx as f32) * (CARD_HEIGHT_DIP + CARD_GAP_DIP);
-                    *slot = D2D_RECT_F {
-                        left: card_left + CARD_INNER_PAD_X_DIP + 1.0,
-                        top: card_top + CARD_INNER_PAD_TOP_DIP + 1.0,
-                        right: card_right - CARD_INNER_PAD_X_DIP - 1.0,
-                        bottom: card_top + CARD_INNER_PAD_TOP_DIP + PREVIEW_SLOT_HEIGHT_DIP - 1.0,
-                    };
-                }
             }
 
             self.d2d_context
@@ -732,16 +532,19 @@ impl GpuRenderer {
                 .map_err(|err| format!("ID2D1DeviceContext::EndDraw failed: {err}"))?;
         }
 
-        // Synchronize live DWM thumbnails in physical pixels + spring opacity right before Present.
-        let thumb_opacity = spring_progress_to_opacity(progress);
+        // Synchronize every DWM live thumbnail directly onto `thumb_rect` in physical pixels,
+        // hiding thumbnails scrolled outside vertical screen bounds (`fVisible = false`).
+        let thumb_opacity = spring_progress_to_opacity(slide_progress);
+        let viewport_h_px = self.height_px as i32;
+
         for (idx, card) in cards.iter().enumerate() {
             if let Some(thumb) = &card.thumbnail {
-                if idx < visible_cards {
-                    let slot_px =
-                        preview_slot_to_physical_rect(preview_slots_dip[idx], offset_x, scale);
-                    thumb.update_in_slot(slot_px, thumb_opacity);
+                if let Some(layout) = layouts.get(idx) {
+                    let thumb_px =
+                        preview_slot_to_physical_rect(layout.thumb_rect(), slide_offset_x_dip, scale);
+                    thumb.update_in_slot(thumb_px, viewport_h_px, thumb_opacity);
                 } else {
-                    thumb.update_in_slot(RECT::default(), 0);
+                    thumb.update_in_slot(RECT::default(), viewport_h_px, 0);
                 }
             }
         }
@@ -755,6 +558,264 @@ impl GpuRenderer {
             .map_err(|err| format!("IDXGISwapChain1::Present({sync_interval}, 0) failed: {err}"))?;
 
         Ok(PresentOutcome::Presented)
+    }
+
+    /// Draws a 4-layer soft rounded drop shadow behind `target_rect` that deepens & widens
+    /// smoothly as `emphasis` rises from `0.0` to `1.0`.
+    unsafe fn draw_soft_drop_shadow(
+        &self,
+        target_rect: D2D_RECT_F,
+        base_radius: f32,
+        emphasis: f32,
+        slide_alpha: f32,
+    ) {
+        let e = emphasis.clamp(0.0, 1.0);
+        // (spread_dip, downward_y_bias_dip, layer_alpha)
+        let layers: [(f32, f32, f32); 4] = [
+            (9.0 + 7.0 * e, 3.0 + 3.5 * e, 0.032 + 0.024 * e),
+            (6.0 + 4.5 * e, 2.2 + 2.4 * e, 0.050 + 0.034 * e),
+            (3.2 + 2.4 * e, 1.4 + 1.4 * e, 0.074 + 0.046 * e),
+            (1.4 + 0.9 * e, 0.7 + 0.7 * e, 0.105 + 0.060 * e),
+        ];
+
+        for (spread, y_bias, base_alpha) in layers {
+            let shadow_color = D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: (base_alpha * slide_alpha).clamp(0.0, 1.0),
+            };
+            unsafe {
+                self.shadow_brush.SetColor(&shadow_color);
+                let rect = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: target_rect.left - spread,
+                        top: target_rect.top - spread * 0.65 + y_bias,
+                        right: target_rect.right + spread,
+                        bottom: target_rect.bottom + spread + y_bias,
+                    },
+                    radiusX: base_radius + spread,
+                    radiusY: base_radius + spread,
+                };
+                self.d2d_context
+                    .FillRoundedRectangle(&rect, &self.shadow_brush);
+            }
+        }
+    }
+
+    unsafe fn draw_floating_preview_item(
+        &self,
+        card: &SwitcherCard,
+        layout: &CardLayoutDip,
+        is_selected: bool,
+        slide_alpha: f32,
+        draw_text_opts: windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS,
+    ) {
+        let e = layout.emphasis.clamp(0.0, 1.0);
+        let thumb_rect = layout.thumb_rect();
+        let pill_rect = layout.pill_rect();
+
+        unsafe {
+            // 1. Layered soft drop shadow directly behind `thumb_rect` (radius 2.0 DIP).
+            self.draw_soft_drop_shadow(thumb_rect, THUMB_SHADOW_RADIUS_DIP, e, slide_alpha);
+
+            // 2. Only draw a compact dark fallback box when DWM thumbnail registration failed.
+            if card.thumbnail.is_none() {
+                self.fallback_fill_brush.SetColor(&D2D1_COLOR_F {
+                    r: 20.0 / 255.0,
+                    g: 20.0 / 255.0,
+                    b: 24.0 / 255.0,
+                    a: 0.80 * slide_alpha,
+                });
+                let fallback_rounded = D2D1_ROUNDED_RECT {
+                    rect: thumb_rect,
+                    radiusX: FALLBACK_BOX_RADIUS_DIP,
+                    radiusY: FALLBACK_BOX_RADIUS_DIP,
+                };
+                self.d2d_context
+                    .FillRoundedRectangle(&fallback_rounded, &self.fallback_fill_brush);
+
+                self.text_muted_brush.SetColor(&D2D1_COLOR_F {
+                    r: 0.78,
+                    g: 0.81,
+                    b: 0.86,
+                    a: 0.68 * slide_alpha,
+                });
+                self.d2d_context.DrawText(
+                    w!("Preview unavailable").as_wide(),
+                    &self.badge_text_format,
+                    &thumb_rect,
+                    &self.text_muted_brush,
+                    draw_text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+
+            // 3. No border on unselected resting items; draw a crisp hairline border (`1.25 DIP`,
+            //    up to `rgba(255, 255, 255, 0.55)` at focus) hugging the outside edge of `thumb_rect`
+            //    so DWM's live thumbnail never occludes the border.
+            if let Some(border_alpha) = compute_active_thumb_border_alpha(is_selected, e) {
+                self.thumb_border_brush.SetColor(&D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: (border_alpha * slide_alpha).clamp(0.0, 1.0),
+                });
+                let outset = THUMB_ACTIVE_BORDER_STROKE_DIP * 0.5;
+                let border_rounded = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: thumb_rect.left - outset,
+                        top: thumb_rect.top - outset,
+                        right: thumb_rect.right + outset,
+                        bottom: thumb_rect.bottom + outset,
+                    },
+                    radiusX: THUMB_SHADOW_RADIUS_DIP + outset,
+                    radiusY: THUMB_SHADOW_RADIUS_DIP + outset,
+                };
+                self.d2d_context.DrawRoundedRectangle(
+                    &border_rounded,
+                    &self.thumb_border_brush,
+                    THUMB_ACTIVE_BORDER_STROKE_DIP,
+                    None::<&ID2D1StrokeStyle>,
+                );
+            }
+
+            // 4. Separate compact floating title pill directly below `thumb_rect` (gap 5.0 DIP,
+            //    `rgba(18, 18, 22, 0.82)`, radius `6.0 DIP`, width aligned with `thumb_rect`).
+            self.draw_pill_shadow(pill_rect, e, slide_alpha);
+
+            self.title_pill_brush.SetColor(&D2D1_COLOR_F {
+                r: 18.0 / 255.0,
+                g: 18.0 / 255.0,
+                b: 22.0 / 255.0,
+                a: 0.82 * slide_alpha,
+            });
+            let pill_rounded = D2D1_ROUNDED_RECT {
+                rect: pill_rect,
+                radiusX: TITLE_PILL_CORNER_RADIUS_DIP,
+                radiusY: TITLE_PILL_CORNER_RADIUS_DIP,
+            };
+            self.d2d_context
+                .FillRoundedRectangle(&pill_rounded, &self.title_pill_brush);
+
+            // Subtle hairline edge on the floating title pill so it reads cleanly over dark apps.
+            let pill_border_alpha = (0.10 + 0.18 * e) * slide_alpha;
+            self.title_pill_border_brush.SetColor(&D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: pill_border_alpha.clamp(0.0, 1.0),
+            });
+            let pill_border_rounded = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: pill_rect.left + 0.5,
+                    top: pill_rect.top + 0.5,
+                    right: pill_rect.right - 0.5,
+                    bottom: pill_rect.bottom - 0.5,
+                },
+                radiusX: (TITLE_PILL_CORNER_RADIUS_DIP - 0.5).max(1.0),
+                radiusY: (TITLE_PILL_CORNER_RADIUS_DIP - 0.5).max(1.0),
+            };
+            self.d2d_context.DrawRoundedRectangle(
+                &pill_border_rounded,
+                &self.title_pill_border_brush,
+                1.0,
+                None::<&ID2D1StrokeStyle>,
+            );
+
+            // Compact `MIN` badge inside the right side of the title pill for minimized windows.
+            let text_right = if card.entry.is_minimized {
+                let badge_rect = D2D_RECT_F {
+                    left: (pill_rect.right - 34.0).max(pill_rect.left + 4.0),
+                    top: pill_rect.top + 3.0,
+                    right: pill_rect.right - 4.0,
+                    bottom: (pill_rect.bottom - 3.0).max(pill_rect.top + 11.0),
+                };
+                self.badge_fill_brush.SetColor(&D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: (0.12 + 0.06 * e) * slide_alpha,
+                });
+                let badge_rounded = D2D1_ROUNDED_RECT {
+                    rect: badge_rect,
+                    radiusX: 3.0,
+                    radiusY: 3.0,
+                };
+                self.d2d_context
+                    .FillRoundedRectangle(&badge_rounded, &self.badge_fill_brush);
+
+                self.text_muted_brush.SetColor(&D2D1_COLOR_F {
+                    r: 0.86,
+                    g: 0.89,
+                    b: 0.94,
+                    a: 0.86 * slide_alpha,
+                });
+                self.d2d_context.DrawText(
+                    w!("MIN").as_wide(),
+                    &self.badge_text_format,
+                    &badge_rect,
+                    &self.text_muted_brush,
+                    draw_text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+                (badge_rect.left - 5.0).max(pill_rect.left + 7.0)
+            } else {
+                pill_rect.right - 7.0
+            };
+
+            let title_text_rect = D2D_RECT_F {
+                left: pill_rect.left + 7.0,
+                top: pill_rect.top,
+                right: text_right.max(pill_rect.left + 10.0),
+                bottom: pill_rect.bottom,
+            };
+            self.text_title_brush.SetColor(&D2D1_COLOR_F {
+                r: 0.96,
+                g: 0.97,
+                b: 0.99,
+                a: (0.90 + 0.10 * e) * slide_alpha,
+            });
+            self.d2d_context.DrawText(
+                card.entry.display_title_utf16(),
+                &self.title_text_format,
+                &title_text_rect,
+                &self.text_title_brush,
+                draw_text_opts,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
+    /// Subtle compact shadow beneath the separate floating title pill.
+    unsafe fn draw_pill_shadow(&self, pill_rect: D2D_RECT_F, emphasis: f32, slide_alpha: f32) {
+        let e = emphasis.clamp(0.0, 1.0);
+        let layers: [(f32, f32, f32); 2] = [
+            (4.5 + 2.5 * e, 2.0 + 1.0 * e, 0.045 + 0.025 * e),
+            (1.8 + 1.0 * e, 1.0 + 0.5 * e, 0.085 + 0.035 * e),
+        ];
+        for (spread, y_bias, alpha) in layers {
+            unsafe {
+                self.shadow_brush.SetColor(&D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: (alpha * slide_alpha).clamp(0.0, 1.0),
+                });
+                let rect = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: pill_rect.left - spread,
+                        top: pill_rect.top - spread * 0.4 + y_bias,
+                        right: pill_rect.right + spread,
+                        bottom: pill_rect.bottom + spread + y_bias,
+                    },
+                    radiusX: TITLE_PILL_CORNER_RADIUS_DIP + spread,
+                    radiusY: TITLE_PILL_CORNER_RADIUS_DIP + spread,
+                };
+                self.d2d_context
+                    .FillRoundedRectangle(&rect, &self.shadow_brush);
+            }
+        }
     }
 
     pub fn commit_composition(&self) -> Result<(), String> {
@@ -775,20 +836,35 @@ impl Drop for GpuRenderer {
     }
 }
 
-/// Computes how many cards fit vertically inside `overlay_h_dip`, clamped to `1..=MAX_VISIBLE_CARDS`.
-pub fn compute_max_visible_cards(overlay_h_dip: f32) -> usize {
-    let panel_h = (overlay_h_dip - 2.0 * PANEL_MARGIN_Y_DIP).max(0.0);
-    let inner_h = (panel_h - 2.0 * PANEL_PADDING_Y_DIP).max(0.0);
-    let count = ((inner_h + CARD_GAP_DIP) / (CARD_HEIGHT_DIP + CARD_GAP_DIP)).floor() as usize;
-    count.clamp(1, MAX_VISIBLE_CARDS)
+/// Computes the horizontal GPU slide-in offset in DIPs (`-SLIDE_TRAVEL_X_DIP` at `0.0`, `0.0` at `1.0`).
+#[inline]
+pub fn compute_slide_offset_x_dip(slide_progress: f32) -> f32 {
+    (slide_progress - 1.0) * SLIDE_TRAVEL_X_DIP
 }
 
-/// Converts a card preview slot in untransformed DIPs + GPU spring X-offset (in DIPs)
+/// Returns `None` for unselected resting thumbnails (`!is_selected && emphasis <= 0.1`),
+/// or a crisp hairline border opacity up to `0.55` when selected or actively emphasized.
+#[inline]
+pub fn compute_active_thumb_border_alpha(is_selected: bool, emphasis: f32) -> Option<f32> {
+    let e = emphasis.clamp(0.0, 1.0);
+    if !is_selected && e <= 0.1 {
+        return None;
+    }
+    let effective = if is_selected { e.max(0.45) } else { e };
+    let t = ((effective - 0.1) / 0.9).clamp(0.0, 1.0);
+    Some(0.18 + (0.55 - 0.18) * t)
+}
+
+/// Converts a floating `thumb_rect` in untranslated DIPs + GPU spring X-offset (in DIPs)
 /// into physical pixel coordinates of the static destination `HWND`.
 ///
-/// Computes `width` and `height` from the untranslated slot size and uses `(x + 0.5).floor()`
+/// Computes `width` and `height` from the slot size and uses `(x + 0.5).floor()`
 /// so physical dimensions remain 100% invariant (zero 1px shimmer) across negative/positive X.
-pub fn preview_slot_to_physical_rect(slot_dip: D2D_RECT_F, offset_x_dip: f32, dpi_scale: f32) -> RECT {
+pub fn preview_slot_to_physical_rect(
+    slot_dip: D2D_RECT_F,
+    offset_x_dip: f32,
+    dpi_scale: f32,
+) -> RECT {
     let left = ((slot_dip.left + offset_x_dip) * dpi_scale + 0.5).floor() as i32;
     let top = (slot_dip.top * dpi_scale + 0.5).floor() as i32;
     let width = ((slot_dip.right - slot_dip.left) * dpi_scale).round().max(0.0) as i32;
@@ -810,16 +886,36 @@ pub fn spring_progress_to_opacity(progress: f32) -> u8 {
     (progress.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
+/// Checks whether Windows 11's `Segoe UI Variable Text` is installed, falling back to `Segoe UI`.
+fn resolve_ui_font_family(factory: &IDWriteFactory) -> PCWSTR {
+    let preferred = w!("Segoe UI Variable Text");
+    let mut collection: Option<IDWriteFontCollection> = None;
+    // SAFETY: Queries installed system font collection for `Segoe UI Variable Text`.
+    if unsafe { factory.GetSystemFontCollection(&mut collection, false) }.is_ok() {
+        if let Some(col) = collection {
+            let mut idx: u32 = 0;
+            let mut exists = BOOL(0);
+            if unsafe { col.FindFamilyName(preferred, &mut idx, &mut exists) }.is_ok()
+                && exists.as_bool()
+            {
+                return preferred;
+            }
+        }
+    }
+    w!("Segoe UI")
+}
+
 fn create_trimmed_text_format(
     factory: &IDWriteFactory,
+    font_family: PCWSTR,
     font_size_dip: f32,
     horizontal_align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
 ) -> Result<IDWriteTextFormat, String> {
-    // SAFETY: Creates a `Segoe UI` text format with single-line character ellipsis trimming.
+    // SAFETY: Creates a single-line DirectWrite text format with character ellipsis trimming.
     unsafe {
         let fmt = factory
             .CreateTextFormat(
-                w!("Segoe UI"),
+                font_family,
                 None::<&IDWriteFontCollection>,
                 DWRITE_FONT_WEIGHT_MEDIUM,
                 DWRITE_FONT_STYLE_NORMAL,
@@ -965,34 +1061,38 @@ mod tests {
     #[test]
     fn converts_preview_slot_to_dpi_scaled_physical_pixels() {
         let slot = D2D_RECT_F {
-            left: 33.0,
+            left: 18.0,
             top: 32.0,
-            right: 355.0,
-            bottom: 110.0,
+            right: 245.5,
+            bottom: 160.0,
         };
 
         // At rest (`offset_x = 0.0`) under 150% DPI (`scale = 1.5`)
         let rest_px = preview_slot_to_physical_rect(slot, 0.0, 1.5);
-        assert_eq!(rest_px.left, 50);
+        assert_eq!(rest_px.left, 27);
         assert_eq!(rest_px.top, 48);
-        assert_eq!(rest_px.right, 533);
-        assert_eq!(rest_px.bottom, 165);
 
         // Mid-slide (`offset_x = -200.0`) preserves exact physical width & height
         let slide_px = preview_slot_to_physical_rect(slot, -200.0, 1.5);
         assert_eq!(slide_px.right - slide_px.left, rest_px.right - rest_px.left);
-        assert_eq!(slide_px.bottom - slide_px.top, rest_px.bottom - slide_px.top);
+        assert_eq!(slide_px.bottom - slide_px.top, rest_px.bottom - rest_px.top);
         assert!(slide_px.left < 0);
     }
 
     #[test]
-    fn fits_five_to_seven_cards_across_standard_monitor_heights() {
-        // 1080p @ 150% DPI (~672 DIP work height) -> 5 cards
-        assert_eq!(compute_max_visible_cards(672.0), 5);
-        // 1080p @ 125% DPI (~816 DIP work height) -> 6 cards
-        assert_eq!(compute_max_visible_cards(816.0), 6);
-        // 1080p @ 100% DPI (~1032 DIP work height) -> 7 cards (cap)
-        assert_eq!(compute_max_visible_cards(1032.0), 7);
+    fn draws_hairline_border_only_for_selected_or_emphasized_thumbnails() {
+        assert_eq!(compute_active_thumb_border_alpha(false, 0.0), None);
+        assert_eq!(compute_active_thumb_border_alpha(false, 0.08), None);
+        assert_eq!(compute_active_thumb_border_alpha(false, 0.1), None);
+
+        let focused = compute_active_thumb_border_alpha(false, 1.0).unwrap();
+        assert!((focused - 0.55).abs() < 1e-6);
+
+        let selected_rest = compute_active_thumb_border_alpha(true, 0.0);
+        assert!(selected_rest.is_some());
+
+        let neighbor = compute_active_thumb_border_alpha(false, 0.32).unwrap();
+        assert!(neighbor > 0.18 && neighbor < 0.55);
     }
 
     #[test]

@@ -55,13 +55,23 @@ impl DwmThumbnail {
         })
     }
 
+    /// Returns the source window dimensions reported by `DwmQueryThumbnailSourceSize`, if available.
+    pub const fn source_size(&self) -> Option<(i32, i32)> {
+        self.source_size
+    }
+
     /// Updates the live thumbnail's destination rectangle (fitting aspect ratio inside
-    /// `slot_destination_px` in physical pixels), `opacity`, and `fSourceClientAreaOnly = false`.
-    pub fn update_in_slot(&self, slot_destination_px: RECT, opacity: u8) {
+    /// `slot_destination_px` in physical pixels), `opacity`, `fVisible` (auto-hiding when
+    /// slid off-screen horizontally or scrolled outside `0..viewport_height_px`), and
+    /// `fSourceClientAreaOnly = false`.
+    pub fn update_in_slot(
+        &self,
+        slot_destination_px: RECT,
+        viewport_height_px: i32,
+        opacity: u8,
+    ) {
         let rc_dest = fit_aspect_ratio_rect(slot_destination_px, self.source_size);
-        let has_area = rc_dest.right > rc_dest.left && rc_dest.bottom > rc_dest.top;
-        // Hide once completely slid off the left edge (`right <= 0`) or fully transparent.
-        let visible = opacity > 0 && has_area && rc_dest.right > 0;
+        let visible = is_thumbnail_visible_in_viewport(rc_dest, viewport_height_px, opacity);
 
         let props = DWM_THUMBNAIL_PROPERTIES {
             dwFlags: DWM_TNP_RECTDESTINATION
@@ -127,6 +137,32 @@ fn query_thumbnail_source_size(handle: isize, source_hwnd: HWND) -> Option<(i32,
     }
 }
 
+/// Computes an aspect-ratio-preserving `(width_dip, height_dip)` fitting inside
+/// `(max_w_dip, max_h_dip)` from `DwmQueryThumbnailSourceSize`, falling back to
+/// `(fallback_w_dip, fallback_h_dip)` when `source_size` is unavailable.
+pub fn fit_aspect_ratio_size_dip(
+    max_w_dip: f32,
+    max_h_dip: f32,
+    fallback_w_dip: f32,
+    fallback_h_dip: f32,
+    source_size: Option<(i32, i32)>,
+) -> (f32, f32) {
+    let max_w = max_w_dip.max(1.0);
+    let max_h = max_h_dip.max(1.0);
+
+    let Some((src_w, src_h)) = source_size else {
+        return (fallback_w_dip.clamp(1.0, max_w), fallback_h_dip.clamp(1.0, max_h));
+    };
+    if src_w <= 0 || src_h <= 0 {
+        return (fallback_w_dip.clamp(1.0, max_w), fallback_h_dip.clamp(1.0, max_h));
+    }
+
+    let scale = (max_w / (src_w as f32)).min(max_h / (src_h as f32));
+    let w = ((src_w as f32) * scale).clamp(48.0_f32.min(max_w), max_w);
+    let h = ((src_h as f32) * scale).clamp(36.0_f32.min(max_h), max_h);
+    (w, h)
+}
+
 /// Computes an aspect-ratio-preserving `RECT` centered inside `slot` (in physical pixels).
 /// Works smoothly even when `slot.left < 0` while sliding across the left screen edge.
 pub fn fit_aspect_ratio_rect(slot: RECT, source_size: Option<(i32, i32)>) -> RECT {
@@ -161,6 +197,22 @@ pub fn fit_aspect_ratio_rect(slot: RECT, source_size: Option<(i32, i32)>) -> REC
         right: left + fit_w,
         bottom: top + fit_h,
     }
+}
+
+/// Returns `true` only if `rc_dest` has positive dimensions, `opacity > 0`, has not slid
+/// completely past the left edge (`right > 0`), and intersects vertical viewport `0..viewport_h`.
+pub const fn is_thumbnail_visible_in_viewport(
+    rc_dest: RECT,
+    viewport_height_px: i32,
+    opacity: u8,
+) -> bool {
+    if opacity == 0 || viewport_height_px <= 0 {
+        return false;
+    }
+    let has_area = rc_dest.right > rc_dest.left && rc_dest.bottom > rc_dest.top;
+    let in_x = rc_dest.right > 0;
+    let in_y = rc_dest.bottom > 0 && rc_dest.top < viewport_height_px;
+    has_area && in_x && in_y
 }
 
 #[cfg(test)]
@@ -219,5 +271,35 @@ mod tests {
 
         assert_eq!(fit_rest.right - fit_rest.left, fit_slide.right - fit_slide.left);
         assert_eq!(fit_rest.bottom - fit_rest.top, fit_slide.bottom - fit_slide.top);
+    }
+
+    #[test]
+    fn hides_thumbnails_outside_vertical_or_horizontal_viewport() {
+        let visible_rect = RECT {
+            left: 20,
+            top: 50,
+            right: 220,
+            bottom: 160,
+        };
+        assert!(is_thumbnail_visible_in_viewport(visible_rect, 1080, 255));
+        assert!(!is_thumbnail_visible_in_viewport(visible_rect, 1080, 0));
+
+        // Scrolled completely above top edge (`bottom <= 0`)
+        let above = RECT {
+            left: 20,
+            top: -120,
+            right: 220,
+            bottom: 0,
+        };
+        assert!(!is_thumbnail_visible_in_viewport(above, 1080, 255));
+
+        // Scrolled completely below bottom edge (`top >= viewport_height`)
+        let below = RECT {
+            left: 20,
+            top: 1080,
+            right: 220,
+            bottom: 1200,
+        };
+        assert!(!is_thumbnail_visible_in_viewport(below, 1080, 255));
     }
 }

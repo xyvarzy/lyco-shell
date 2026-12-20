@@ -16,6 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use self::hotkey::HotkeyAction;
 use self::keyboard_hook::SwitcherEvent;
+use self::window::MouseEvent;
 
 /// Activates `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` for crisp multi-monitor rendering.
 pub fn enable_per_monitor_dpi_v2() {
@@ -72,6 +73,8 @@ pub enum PumpEvent {
     Hotkey(HotkeyAction),
     /// An Alt+Tab keyboard hook event arrived via `PostMessageW`.
     Switcher(SwitcherEvent),
+    /// A mouse hover, leave, click, or wheel event arrived on the overlay window.
+    Mouse(MouseEvent),
     /// `WM_QUIT` or fatal `GetMessageW` error signaled exit.
     Quit,
 }
@@ -79,6 +82,10 @@ pub enum PumpEvent {
 /// Blocks in the OS kernel (`GetMessageW`) consuming 0% CPU until at least one Win32 message
 /// arrives, then translates/dispatches it and returns the resulting [`PumpEvent`].
 pub fn wait_and_dispatch_one() -> PumpEvent {
+    if let Some(mouse_ev) = window::pop_pending_mouse_event() {
+        return PumpEvent::Mouse(mouse_ev);
+    }
+
     let mut msg = MSG::default();
     // SAFETY: Blocks on the calling thread's Win32 message queue; `msg` is valid stack storage.
     let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
@@ -93,8 +100,12 @@ pub fn wait_and_dispatch_one() -> PumpEvent {
 }
 
 /// Non-blockingly polls and removes at most one pending message via `PeekMessageW(..., PM_REMOVE)`.
-/// Returns `None` immediately if the thread queue is empty.
+/// Returns `None` immediately if both the internal mouse queue and Win32 thread queue are empty.
 pub fn poll_and_dispatch_one() -> Option<PumpEvent> {
+    if let Some(mouse_ev) = window::pop_pending_mouse_event() {
+        return Some(PumpEvent::Mouse(mouse_ev));
+    }
+
     let mut msg = MSG::default();
     // SAFETY: Non-blocking poll of the calling thread's Win32 message queue.
     let has_msg = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool();
@@ -120,10 +131,15 @@ fn handle_fetched_message(msg: &MSG) -> PumpEvent {
         return PumpEvent::Switcher(switcher_event);
     }
 
-    // SAFETY: Standard Win32 message translation and dispatch to `WndProc`.
+    // SAFETY: Standard Win32 message translation and dispatch to `overlay_wnd_proc`.
     unsafe {
         let _ = TranslateMessage(msg);
         DispatchMessageW(msg);
     }
+
+    if let Some(mouse_ev) = window::pop_pending_mouse_event() {
+        return PumpEvent::Mouse(mouse_ev);
+    }
+
     PumpEvent::Dispatched
 }

@@ -39,10 +39,26 @@ impl SpringConfig {
         }
     }
 
-    /// Tuned preset for the desktop overlay slide-in/slide-out panel:
+    /// Tuned preset for the desktop overlay slide-in/slide-out motion:
     /// snappy initial response with smooth, non-bouncy macOS-like deceleration.
     pub fn overlay_slide() -> Self {
         Self::critically_damped(420.0, 1.0)
+    }
+
+    /// Tuned preset for per-card Dock Magnification (`emphasis: 0.0..=1.0`):
+    /// responsive and nearly critically damped (`zeta ~ 0.98`) so cards lift smoothly
+    /// without wild oscillation or DWM thumbnail desync.
+    pub const fn dock_emphasis() -> Self {
+        Self {
+            stiffness: 520.0,
+            damping: 44.5,
+            mass: 1.0,
+        }
+    }
+
+    /// Tuned preset for vertical smooth scrolling (`scroll_offset_dip`).
+    pub fn smooth_scroll() -> Self {
+        Self::critically_damped(460.0, 1.0)
     }
 }
 

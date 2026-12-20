@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Once;
@@ -9,12 +11,16 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetForegroundWindow,
-    HWND_TOPMOST, MA_NOACTIVATE, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SetWindowPos, ShowWindow, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
-    WM_MOUSEACTIVATE, WM_PAINT, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    HWND_TOPMOST, IDC_ARROW, LoadCursorW, MA_NOACTIVATE, PostQuitMessage, RegisterClassExW,
+    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetWindowPos, ShowWindow, WM_CLOSE, WM_DESTROY,
+    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -24,10 +30,60 @@ use crate::win32::keyboard_hook::{
 
 const OVERLAY_CLASS_NAME: PCWSTR = w!("LycoShellOverlayWindow");
 
-/// Static overlay area width in Device-Independent Pixels (DIPs), within the ~380-420px spec.
-pub const OVERLAY_WIDTH_DIP: f32 = 400.0;
+/// Standard Win32 `WM_MOUSELEAVE` message constant (`0x02A3`, emitted by `TrackMouseEvent(TME_LEAVE)`).
+const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+
+/// Static overlay host width in DIPs (`410.0` DIPs fits magnified `1.10x` cards shifted `+12 DIP`
+/// plus their soft drop shadows without clipping).
+pub const OVERLAY_WIDTH_DIP: f32 = 410.0;
 
 static REGISTER_CLASS_ONCE: Once = Once::new();
+
+/// Pointer and scroll events captured by `overlay_wnd_proc` in physical client pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseEvent {
+    Move { x_px: i32, y_px: i32 },
+    Leave,
+    LeftDown { x_px: i32, y_px: i32 },
+    Wheel { delta: i16 },
+}
+
+#[derive(Default)]
+struct ThreadMouseState {
+    tracking_leave: bool,
+    events: VecDeque<MouseEvent>,
+}
+
+thread_local! {
+    static MOUSE_STATE: RefCell<ThreadMouseState> = RefCell::new(ThreadMouseState::default());
+}
+
+/// Pops the next queued [`MouseEvent`] recorded by `overlay_wnd_proc`.
+pub fn pop_pending_mouse_event() -> Option<MouseEvent> {
+    MOUSE_STATE.with(|cell| cell.borrow_mut().events.pop_front())
+}
+
+fn reset_mouse_tracking_state() {
+    MOUSE_STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        st.tracking_leave = false;
+        st.events.clear();
+    });
+}
+
+fn push_mouse_event(event: MouseEvent) {
+    MOUSE_STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        // Coalesce back-to-back high-frequency `WM_MOUSEMOVE` events (e.g. 1000Hz mice)
+        // so hit-testing always evaluates the freshest cursor coordinates without backlog.
+        if let MouseEvent::Move { .. } = event {
+            if let Some(MouseEvent::Move { .. }) = st.events.back() {
+                st.events.pop_back();
+            }
+        }
+        st.events.push_back(event);
+    });
+}
 
 /// Physical pixel geometry and DPI of the static overlay window on the active monitor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,10 +175,14 @@ impl OverlayWindow {
 
         let mut class_err: Option<String> = None;
         REGISTER_CLASS_ONCE.call_once(|| {
+            // SAFETY: Loads system standard arrow cursor so hovering floating cards shows a crisp pointer.
+            let arrow_cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+
             let wc = WNDCLASSEXW {
                 cbSize: size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(overlay_wnd_proc),
                 hInstance: hinstance,
+                hCursor: arrow_cursor,
                 lpszClassName: OVERLAY_CLASS_NAME,
                 ..Default::default()
             };
@@ -233,6 +293,7 @@ impl OverlayWindow {
     }
 
     pub fn hide(&self) {
+        reset_mouse_tracking_state();
         // SAFETY: `self.hwnd` is valid for the lifetime of `OverlayWindow`.
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -242,6 +303,7 @@ impl OverlayWindow {
 
 impl Drop for OverlayWindow {
     fn drop(&mut self) {
+        reset_mouse_tracking_state();
         if !self.hwnd.0.is_null() {
             // SAFETY: `OverlayWindow` uniquely owns `self.hwnd`.
             if let Err(err) = unsafe { DestroyWindow(self.hwnd) } {
@@ -249,6 +311,45 @@ impl Drop for OverlayWindow {
             } else {
                 tracing::debug!("Destroyed overlay window");
             }
+        }
+    }
+}
+
+#[inline]
+const fn unpack_signed_lparam_xy(lparam: LPARAM) -> (i32, i32) {
+    let x = ((lparam.0 & 0xFFFF) as u16 as i16) as i32;
+    let y = (((lparam.0 >> 16) & 0xFFFF) as u16 as i16) as i32;
+    (x, y)
+}
+
+#[inline]
+const fn unpack_wheel_delta(wparam: WPARAM) -> i16 {
+    (((wparam.0 >> 16) & 0xFFFF) as u16) as i16
+}
+
+fn ensure_mouse_leave_tracked(hwnd: HWND) {
+    let needs_arm = MOUSE_STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if st.tracking_leave {
+            false
+        } else {
+            st.tracking_leave = true;
+            true
+        }
+    });
+
+    if needs_arm {
+        let mut tme = TRACKMOUSEEVENT {
+            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: hwnd,
+            dwHoverTime: 0,
+        };
+        // SAFETY: Registers `WM_MOUSELEAVE` delivery when the cursor exits `hwnd`.
+        if unsafe { TrackMouseEvent(&mut tme) }.is_err() {
+            MOUSE_STATE.with(|cell| {
+                cell.borrow_mut().tracking_leave = false;
+            });
         }
     }
 }
@@ -272,6 +373,31 @@ unsafe extern "system" fn overlay_wnd_proc(
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEMOVE => {
+            ensure_mouse_leave_tracked(hwnd);
+            let (x_px, y_px) = unpack_signed_lparam_xy(lparam);
+            push_mouse_event(MouseEvent::Move { x_px, y_px });
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE_MSG => {
+            MOUSE_STATE.with(|cell| {
+                cell.borrow_mut().tracking_leave = false;
+            });
+            push_mouse_event(MouseEvent::Leave);
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let (x_px, y_px) = unpack_signed_lparam_xy(lparam);
+            push_mouse_event(MouseEvent::LeftDown { x_px, y_px });
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = unpack_wheel_delta(wparam);
+            if delta != 0 {
+                push_mouse_event(MouseEvent::Wheel { delta });
+            }
+            LRESULT(0)
+        }
         WM_APP_ALTTAB_STEP | WM_APP_ALTTAB_COMMIT | WM_APP_ALTTAB_CANCEL => LRESULT(0),
         WM_CLOSE => {
             // Request clean loop shutdown; `OverlayWindow::drop` owns `DestroyWindow`.
