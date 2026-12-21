@@ -8,14 +8,19 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_TRANSITIONS_FORCEDISABLED,
     DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow,
     GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, SM_CXVIRTUALSCREEN, SM_XVIRTUALSCREEN, SW_RESTORE,
-    SW_SHOWMAXIMIZED, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos,
-    ShowWindow, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED, WS_EX_TOOLWINDOW,
+    IsWindowVisible, IsZoomed, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SPI_GETWORKAREA, SW_RESTORE, SW_SHOWMAXIMIZED, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetWindowPlacement,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
+    WS_EX_TOOLWINDOW,
 };
 use windows::core::BOOL;
 
@@ -113,6 +118,9 @@ fn is_excluded_shell_or_system_class(class_name: &str, title: &str) -> bool {
         "Shell_TrayWnd",
         "Shell_SecondaryTrayWnd",
         "Windows.UI.Core.CoreWindow",
+        "LycoShellOverlayWindow",
+        crate::win32::dock::DOCK_CLASS_NAME_STR,
+        crate::win32::dock::DOCK_BACKDROP_CLASS_NAME_STR,
     ];
 
     if EXCLUDED_CLASSES
@@ -165,6 +173,7 @@ pub fn activate_window(hwnd: HWND, overlay_hwnd: HWND) -> bool {
     // 1. Fast path: attempt direct foreground activation first.
     // SAFETY: Non-fatal Win32 foreground request.
     if unsafe { SetForegroundWindow(hwnd) }.as_bool() {
+        clamp_window_onto_visible_screen_if_offscreen(hwnd);
         tracing::info!(?hwnd, "Activated selected window directly");
         return true;
     }
@@ -202,6 +211,8 @@ pub fn activate_window(hwnd: HWND, overlay_hwnd: HWND) -> bool {
         // `_attachment` drops here and unconditionally calls `AttachThreadInput(cur_tid, fg_tid, false)`.
     }
 
+    clamp_window_onto_visible_screen_if_offscreen(hwnd);
+
     if activated {
         tracing::info!(
             ?hwnd,
@@ -220,6 +231,104 @@ pub fn activate_window(hwnd: HWND, overlay_hwnd: HWND) -> bool {
         );
         false
     }
+}
+
+/// Off-screen safety clamp: if a restored/activated non-minimized external window landed outside
+/// the entire virtual desktop (e.g. at Stage Manager's `safe_offscreen_x` after being staged then
+/// minimized and restored via Taskbar), pulls it back centered inside the primary monitor's work
+/// area without affecting valid multi-monitor window positions or `lyco-shell`'s own windows.
+pub fn clamp_window_onto_visible_screen_if_offscreen(hwnd: HWND) {
+    if hwnd.is_invalid()
+        || !unsafe { IsWindow(Some(hwnd)) }.as_bool()
+        || unsafe { IsIconic(hwnd) }.as_bool()
+    {
+        return;
+    }
+
+    let mut window_pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut window_pid));
+    }
+    if window_pid != 0 && window_pid == std::process::id() {
+        return;
+    }
+
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err()
+        || rect.right <= rect.left
+        || rect.bottom <= rect.top
+    {
+        return;
+    }
+
+    let mut work_area = RECT::default();
+    let has_work_area = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some((&mut work_area as *mut RECT).cast::<c_void>()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok()
+        && work_area.right > work_area.left
+        && work_area.bottom > work_area.top;
+
+    let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+    let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+    let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+
+    let bounds = if vw > 0 && vh > 0 {
+        RECT {
+            left: vx,
+            top: vy,
+            right: vx.saturating_add(vw),
+            bottom: vy.saturating_add(vh),
+        }
+    } else if has_work_area {
+        work_area
+    } else {
+        return;
+    };
+
+    const VISIBLE_MARGIN_PX: i32 = 40;
+    let is_offscreen = rect.left >= bounds.right - VISIBLE_MARGIN_PX
+        || rect.right <= bounds.left + VISIBLE_MARGIN_PX
+        || rect.top >= bounds.bottom - VISIBLE_MARGIN_PX
+        || rect.bottom <= bounds.top + VISIBLE_MARGIN_PX;
+
+    if !is_offscreen {
+        return;
+    }
+
+    let target_area = if has_work_area { work_area } else { bounds };
+    let win_w = rect.right - rect.left;
+    let win_h = rect.bottom - rect.top;
+    let area_w = (target_area.right - target_area.left).max(1);
+    let area_h = (target_area.bottom - target_area.top).max(1);
+    let new_left = (target_area.left + (area_w - win_w) / 2).max(target_area.left);
+    let new_top = (target_area.top + (area_h - win_h) / 2).max(target_area.top);
+
+    // SAFETY: Moves the stranded off-screen window back into the primary work area.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            new_left,
+            new_top,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
+    tracing::warn!(
+        ?hwnd,
+        ?rect,
+        new_left,
+        new_top,
+        "Clamped off-screen window back into primary work area after activation"
+    );
 }
 
 /// Temporarily disables or re-enables DWM minimize/restore transition animations on `hwnd`
@@ -281,8 +390,16 @@ pub fn stage_window_offscreen(
     if staged.contains_key(&key) {
         return;
     }
-    // SAFETY: Validates live window state and queries its current screen rect & zoomed state.
+    // SAFETY: Validates live window state and never stages any `lyco-shell` own-process
+    // window (such as the persistent GNOME Top Bar or overlay).
     if !unsafe { IsWindow(Some(hwnd)) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
+        return;
+    }
+    let mut window_pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut window_pid));
+    }
+    if window_pid != 0 && window_pid == std::process::id() {
         return;
     }
 
@@ -320,6 +437,8 @@ pub fn stage_window_offscreen(
 
 /// Restores `hwnd` to its saved original `(left, top)` screen position (and maximized state
 /// if `was_maximized` was true) when present in `staged`, removing it from `staged`.
+/// If `hwnd` is currently minimized (`IsIconic`), updates `WINDOWPLACEMENT::rcNormalPosition`
+/// via `SetWindowPlacement` so Windows does not retain `safe_offscreen_x` as its restore rect.
 /// Returns `true` if the window was staged and restored.
 pub fn unstage_window(hwnd: HWND, staged: &mut HashMap<isize, StagedWindow>) -> bool {
     let key = hwnd.0 as isize;
@@ -329,6 +448,55 @@ pub fn unstage_window(hwnd: HWND, staged: &mut HashMap<isize, StagedWindow>) -> 
 
     if hwnd.is_invalid() || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
         return false;
+    }
+
+    restore_staged_window_geometry(hwnd, saved);
+    true
+}
+
+/// Restores all windows currently parked in `staged` back to their original screen positions
+/// (and maximized states) and clears the map. Returns the number of staged windows restored.
+pub fn unstage_all_windows(staged: &mut HashMap<isize, StagedWindow>) -> usize {
+    let mut restored = 0usize;
+    for (key, saved) in staged.drain() {
+        let hwnd = HWND(key as *mut c_void);
+        if !hwnd.is_invalid() && unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+            restore_staged_window_geometry(hwnd, saved);
+            restored += 1;
+        }
+    }
+    if restored > 0 {
+        tracing::info!(restored, "Restored all off-screen staged windows to original positions");
+    }
+    restored
+}
+
+fn restore_staged_window_geometry(hwnd: HWND, saved: StagedWindow) {
+    // If the window is currently minimized (`IsIconic`), `SetWindowPos` alone does not update
+    // its saved restore position; overwrite `WINDOWPLACEMENT::rcNormalPosition` so Windows
+    // restores it cleanly on-screen instead of at `safe_offscreen_x`.
+    if unsafe { IsIconic(hwnd) }.as_bool() {
+        let mut wp = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_ok() {
+            let rc_work = query_window_monitor_work_area(hwnd, RECT::default());
+            // `WINDOWPLACEMENT::rcNormalPosition` expects workspace coordinates (relative to
+            // `rcWork.left`, `rcWork.top`), whereas `saved.window_rect` is in screen coordinates.
+            wp.rcNormalPosition = RECT {
+                left: saved.window_rect.left.saturating_sub(rc_work.left),
+                top: saved.window_rect.top.saturating_sub(rc_work.top),
+                right: saved.window_rect.right.saturating_sub(rc_work.left),
+                bottom: saved.window_rect.bottom.saturating_sub(rc_work.top),
+            };
+            if saved.was_maximized {
+                wp.flags |= WPF_RESTORETOMAXIMIZED;
+            }
+            // SAFETY: `wp.length` is initialized to `size_of::<WINDOWPLACEMENT>()`.
+            let _ = unsafe { SetWindowPlacement(hwnd, &wp) };
+        }
+        return;
     }
 
     // SAFETY: Restores the window to its original screen coordinates synchronously without
@@ -349,40 +517,6 @@ pub fn unstage_window(hwnd: HWND, staged: &mut HashMap<isize, StagedWindow>) -> 
             let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
         }
     }
-    true
-}
-
-/// Restores all windows currently parked in `staged` back to their original screen positions
-/// (and maximized states) and clears the map. Returns the number of staged windows restored.
-pub fn unstage_all_windows(staged: &mut HashMap<isize, StagedWindow>) -> usize {
-    let mut restored = 0usize;
-    for (key, saved) in staged.drain() {
-        let hwnd = HWND(key as *mut c_void);
-        if !hwnd.is_invalid() && unsafe { IsWindow(Some(hwnd)) }.as_bool() {
-            // SAFETY: Restores each staged window to its saved screen coordinates & maximize state.
-            let _ = unsafe {
-                SetWindowPos(
-                    hwnd,
-                    None,
-                    saved.window_rect.left,
-                    saved.window_rect.top,
-                    0,
-                    0,
-                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                )
-            };
-            if saved.was_maximized && !unsafe { IsZoomed(hwnd) }.as_bool() {
-                unsafe {
-                    let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
-                }
-            }
-            restored += 1;
-        }
-    }
-    if restored > 0 {
-        tracing::info!(restored, "Restored all off-screen staged windows to original positions");
-    }
-    restored
 }
 
 /// Captures the active foreground application window (and its target screen `RECT` inside
@@ -455,16 +589,45 @@ pub fn get_window_target_rect(hwnd: HWND, monitor_rect: RECT) -> RECT {
     };
     // SAFETY: `wp` has `length` initialized to `size_of::<WINDOWPLACEMENT>()`.
     if unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_ok() {
+        let rc_work = query_window_monitor_work_area(hwnd, monitor_rect);
         if (wp.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0 {
-            return monitor_rect;
+            return rc_work;
         }
         let normal = wp.rcNormalPosition;
         if normal.right > normal.left && normal.bottom > normal.top {
-            return clamp_or_fit_rect_to_monitor(normal, monitor_rect);
+            // `WINDOWPLACEMENT::rcNormalPosition` is in workspace coordinates (relative to
+            // `rcWork.left`, `rcWork.top`); add `rcWork` origin to convert to screen coordinates.
+            let screen_normal = RECT {
+                left: normal.left.saturating_add(rc_work.left),
+                top: normal.top.saturating_add(rc_work.top),
+                right: normal.right.saturating_add(rc_work.left),
+                bottom: normal.bottom.saturating_add(rc_work.top),
+            };
+            return clamp_or_fit_rect_to_monitor(screen_normal, monitor_rect);
         }
     }
 
     centered_fallback_rect(monitor_rect)
+}
+
+fn query_window_monitor_work_area(hwnd: HWND, fallback: RECT) -> RECT {
+    // SAFETY: Queries the work area (`rcWork`) of the monitor nearest to `hwnd`.
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    if hmon.is_invalid() {
+        return fallback;
+    }
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(hmon, &mut info) }.as_bool()
+        && info.rcWork.right > info.rcWork.left
+        && info.rcWork.bottom > info.rcWork.top
+    {
+        info.rcWork
+    } else {
+        fallback
+    }
 }
 
 /// Clamps `rect` to `monitor_rect` boundaries (trimming invisible maximized borders), or centers
@@ -798,6 +961,9 @@ mod tests {
             "Shell_TrayWnd",
             "Shell_SecondaryTrayWnd",
             "Windows.UI.Core.CoreWindow",
+            "LycoShellOverlayWindow",
+            crate::win32::dock::DOCK_CLASS_NAME_STR,
+            crate::win32::dock::DOCK_BACKDROP_CLASS_NAME_STR,
         ] {
             let mut c = valid_candidate();
             c.class_name = sys_class;

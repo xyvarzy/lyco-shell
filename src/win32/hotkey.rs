@@ -1,13 +1,15 @@
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
-    UnregisterHotKey, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_O, VK_OEM_MINUS, VK_OEM_PERIOD,
-    VK_Q, VK_RETURN, VK_RIGHT, VK_S, VK_SPACE, VK_UP,
+    UnregisterHotKey, VK_BACK, VK_D, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_O, VK_OEM_MINUS,
+    VK_OEM_PERIOD, VK_Q, VK_RETURN, VK_RIGHT, VK_S, VK_SPACE, VK_T, VK_UP,
 };
 
 pub const HOTKEY_ID_QUIT: i32 = 1;
 pub const HOTKEY_ID_TOGGLE: i32 = 2;
 pub const HOTKEY_ID_OVERVIEW: i32 = 3;
 pub const HOTKEY_ID_STAGE_MANAGER: i32 = 4;
+pub const HOTKEY_ID_DOCK_THEME: i32 = 5;
+pub const HOTKEY_ID_TOGGLE_TASKBAR: i32 = 6;
 
 pub const HOTKEY_ID_OVERVIEW_LEFT: i32 = 10;
 pub const HOTKEY_ID_OVERVIEW_RIGHT: i32 = 11;
@@ -35,6 +37,8 @@ pub enum HotkeyAction {
     ToggleOverlay,
     ToggleOverview,
     ToggleStageManager,
+    CycleDockTheme,
+    ToggleWindowsTaskbar,
     OverviewNavLeft,
     OverviewNavRight,
     OverviewNavUp,
@@ -52,6 +56,8 @@ impl HotkeyAction {
             HOTKEY_ID_TOGGLE => Some(Self::ToggleOverlay),
             HOTKEY_ID_OVERVIEW => Some(Self::ToggleOverview),
             HOTKEY_ID_STAGE_MANAGER => Some(Self::ToggleStageManager),
+            HOTKEY_ID_DOCK_THEME => Some(Self::CycleDockTheme),
+            HOTKEY_ID_TOGGLE_TASKBAR => Some(Self::ToggleWindowsTaskbar),
             HOTKEY_ID_OVERVIEW_LEFT => Some(Self::OverviewNavLeft),
             HOTKEY_ID_OVERVIEW_RIGHT => Some(Self::OverviewNavRight),
             HOTKEY_ID_OVERVIEW_UP => Some(Self::OverviewNavUp),
@@ -149,6 +155,8 @@ pub struct HotkeyGuard {
     _toggle: RegisteredHotkey,
     _overview: RegisteredHotkey,
     _stage_manager: RegisteredHotkey,
+    _dock_theme: RegisteredHotkey,
+    _toggle_taskbar: RegisteredHotkey,
 }
 
 impl HotkeyGuard {
@@ -179,12 +187,26 @@ impl HotkeyGuard {
             u32::from(VK_S.0),
             "Ctrl+Shift+Alt+S (Toggle Stage Manager Mode)",
         )?;
+        let dock_theme = RegisteredHotkey::register(
+            HOTKEY_ID_DOCK_THEME,
+            chord,
+            u32::from(VK_D.0),
+            "Ctrl+Shift+Alt+D (Cycle Dock Theme)",
+        )?;
+        let toggle_taskbar = RegisteredHotkey::register(
+            HOTKEY_ID_TOGGLE_TASKBAR,
+            chord,
+            u32::from(VK_T.0),
+            "Ctrl+Shift+Alt+T (Toggle Native Windows Taskbar)",
+        )?;
 
         Ok(Self {
             _quit: quit,
             _toggle: toggle,
             _overview: overview,
             _stage_manager: stage_manager,
+            _dock_theme: dock_theme,
+            _toggle_taskbar: toggle_taskbar,
         })
     }
 }

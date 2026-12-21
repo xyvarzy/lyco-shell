@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetShellWindow, GetWindowPlacement, IsIconic, SetForegroundWindow,
-    WINDOWPLACEMENT, WM_QUIT, WPF_RESTORETOMAXIMIZED,
+    GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindowPlacement, IsIconic, IsWindow,
+    SW_MINIMIZE, SetForegroundWindow, ShowWindow, WINDOWPLACEMENT, WM_QUIT, WPF_RESTORETOMAXIMIZED,
 };
 use windows::core::BOOL;
 
@@ -24,8 +24,10 @@ use crate::anim::{
     navigate_overview_grid, scale_rect_around_center,
 };
 use crate::win32::desktops::{self, VirtualDesktopState};
+use crate::win32::dock::{self, DockAction, FloatingDock};
 use crate::win32::enum_windows::{
-    StagedWindow, activate_window, capture_foreground_outgoing_window, default_selected_index,
+    StagedWindow, activate_window, capture_foreground_outgoing_window,
+    clamp_window_onto_visible_screen_if_offscreen, default_selected_index,
     enumerate_switcher_windows, get_window_target_rect, set_dwm_transitions_disabled,
     stage_window_offscreen, unstage_all_windows, unstage_window,
 };
@@ -41,9 +43,11 @@ use crate::win32::renderer::{
     compute_desktop_strip_pills, compute_slide_offset_x_dip, hit_test_desktop_strip,
     preview_slot_to_physical_rect, spring_progress_to_opacity,
 };
+use crate::win32::system_status;
 use crate::win32::thumbnail::{
     DwmThumbnail, fit_aspect_ratio_rect, fit_aspect_ratio_size_dip,
 };
+use crate::win32::tray_icon::{self, SystemTrayIcon, TrayAction, TrayEvent};
 use crate::win32::window::{
     MouseEvent, OverlayPlacement, OverlayWindow, is_foreground_window,
     screen_rect_to_overlay_client,
@@ -86,8 +90,8 @@ const OVERVIEW_SELECT_SPRING_STIFFNESS: f32 = 190.0;
 
 /// Subtle hover/selection scale lift (`1.00x -> 1.035x`) on Overview grid cards.
 const OVERVIEW_HOVER_SCALE_GAIN: f32 = 0.035;
-/// Starting scale relative to grid slot for minimized windows emerging from screen center.
-const OVERVIEW_MINIMIZED_START_SCALE: f32 = 0.78;
+/// Starting scale relative to grid slot for staged/minimized windows fading in/out in place.
+const OVERVIEW_OFFSCREEN_START_SCALE: f32 = 0.92;
 /// Starting scale relative to target slot when a filtered-out window re-appears on Backspace.
 const OVERVIEW_REAPPEAR_START_SCALE: f32 = 0.84;
 /// Maximum character length accepted in the Overview live search pill.
@@ -481,23 +485,6 @@ fn physical_rect_to_d2d_rect(rect: RECT, dpi_scale: f32) -> D2D_RECT_F {
         top: (rect.top as f32) * inv,
         right: (rect.right as f32) * inv,
         bottom: (rect.bottom as f32) * inv,
-    }
-}
-
-/// Computes a slightly shrunk starting rect centered in the `rcWork` overlay for a minimized
-/// window so it emerges smoothly from the center into its Overview grid slot.
-fn minimized_start_rect_px(slot_rect_px: RECT, work_w_px: i32, work_h_px: i32) -> RECT {
-    let slot_w = (slot_rect_px.right - slot_rect_px.left).max(1) as f32;
-    let slot_h = (slot_rect_px.bottom - slot_rect_px.top).max(1) as f32;
-    let start_w = (slot_w * OVERVIEW_MINIMIZED_START_SCALE).round().max(1.0) as i32;
-    let start_h = (slot_h * OVERVIEW_MINIMIZED_START_SCALE).round().max(1.0) as i32;
-    let left = (work_w_px - start_w) / 2;
-    let top = (work_h_px - start_h) / 2;
-    RECT {
-        left,
-        top,
-        right: left + start_w,
-        bottom: top + start_h,
     }
 }
 
@@ -1272,11 +1259,12 @@ impl OverlayController {
         self.hovered_index = None;
 
         if stage_manager_enabled {
-            // Stage Manager Mode: require a distinct, valid outgoing window A != incoming window B
-            // for fullscreen Dual-Swap.
-            if let (Some(out_id), Some(in_idx)) = (self.outgoing_window_id, target_index) {
+            // Stage Manager Mode: enter `Transitioning` whenever a distinct target window is chosen
+            // (including when `outgoing_window_id` is `None`, e.g. empty desktop, so staged or
+            // minimized windows still fly in smoothly from the left strip).
+            if let Some(in_idx) = target_index {
                 let in_id = self.card_window_ids.get(in_idx).copied().unwrap_or(0);
-                if out_id != 0 && in_id != 0 && in_id != out_id {
+                if in_id != 0 && self.outgoing_window_id != Some(in_id) {
                     self.transition_target_index = Some(in_idx);
                     self.transition_spring = Spring::new(dual_swap_spring_config(), 0.0);
                     self.transition_spring.set_target(1.0);
@@ -1311,6 +1299,36 @@ impl OverlayController {
             target_index,
             was_idle,
         }
+    }
+
+    fn abort_transition_to_closing(&mut self) {
+        self.transition_target_index = None;
+        self.transition_spring = Spring::new(dual_swap_spring_config(), 0.0);
+        self.state = OverlayState::Closing;
+        self.slide_spring.set_target(0.0);
+    }
+
+    /// Forces an active `OverlayState::PoppingIn` transition to complete immediately when the
+    /// wall-clock deadline has elapsed, resetting state cleanly to `OverlayState::Hidden`.
+    fn force_complete_pop_in(&mut self) -> Option<usize> {
+        if self.state != OverlayState::PoppingIn {
+            return None;
+        }
+        let incoming_index = self.transition_target_index;
+        self.reset_to_hidden_clean();
+        incoming_index
+    }
+
+    /// Arms a direct Stage-Manager Dual-Swap from `Hidden` (e.g. clicking an inactive app icon
+    /// on the Floating Bottom Dock while Stage Manager mode is enabled).
+    fn begin_direct_dual_swap(&mut self, incoming_index: usize) {
+        self.slide_spring = Spring::new(strip_slide_spring_config(), 1.0);
+        self.selected_index = Some(incoming_index);
+        self.hovered_index = None;
+        self.transition_target_index = Some(incoming_index);
+        self.transition_spring = Spring::new(dual_swap_spring_config(), 0.0);
+        self.transition_spring.set_target(1.0);
+        self.state = OverlayState::Transitioning;
     }
 
     fn cancel(&mut self) -> CancelOutcome {
@@ -1780,11 +1798,19 @@ struct ActivePopIn {
     incoming_hwnd: HWND,
     incoming_card_index: usize,
     target_rect_px: RECT,
+    started_at: Instant,
     strip_layouts: Vec<CardLayoutDip>,
     strip_slide_x_dip: f32,
     strip_start_alpha: f32,
     strip_selected_index: Option<usize>,
     strip_focus_index: Option<usize>,
+}
+
+impl Drop for ActivePopIn {
+    fn drop(&mut self) {
+        // Defensive fail-safe: ensure DWM transitions are never left disabled on `incoming_hwnd`.
+        set_dwm_transitions_disabled(self.incoming_hwnd, false);
+    }
 }
 
 /// Active dark wake mask (`OverlayState::MinimizedWakeMask`) covering `target_rect` while a
@@ -1812,6 +1838,7 @@ struct OverviewCardStart {
     relayout_from_px: RECT,
     was_visible_before_filter: bool,
     is_minimized: bool,
+    is_offscreen_or_minimized: bool,
     search_title_lower: String,
     search_class_lower: String,
 }
@@ -1822,10 +1849,11 @@ struct ActiveOverviewTransition {
     incoming_index: usize,
     incoming_hwnd: HWND,
     incoming_was_minimized: bool,
+    stage_old_siblings_hwnds: Vec<HWND>,
     start_rects_px: Vec<RECT>,
     end_rects_px: Vec<RECT>,
     start_opacities: Vec<u8>,
-    is_minimized: Vec<bool>,
+    fade_out_sibling: Vec<bool>,
     was_visible: Vec<bool>,
     start_canvas_alpha: f32,
     workspace_rect_dip: D2D_RECT_F,
@@ -1900,11 +1928,13 @@ impl Drop for StagedWindowsGuard {
 
 const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
 const EVENT_SYSTEM_MINIMIZESTART: u32 = 0x0016;
+const EVENT_SYSTEM_MINIMIZEEND: u32 = 0x0017;
+const EVENT_OBJECT_LOCATIONCHANGE: u32 = 0x800B;
 const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
 const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
 const OBJID_WINDOW: i32 = 0;
 const CHILDID_SELF: i32 = 0;
-const MINIMIZE_FALLBACK_SUPPRESS_WINDOW: Duration = Duration::from_millis(120);
+const MINIMIZE_FALLBACK_SUPPRESS_WINDOW: Duration = Duration::from_millis(350);
 
 thread_local! {
     static LAST_MINIMIZE_TIME: Cell<Option<Instant>> = const { Cell::new(None) };
@@ -1920,16 +1950,19 @@ type WinEventProc = unsafe extern "system" fn(
     dwms_event_time: u32,
 );
 
-/// RAII guard for `SetWinEventHook` (`EVENT_SYSTEM_FOREGROUND` + `EVENT_SYSTEM_MINIMIZESTART`)
-/// on the main UI message loop thread:
-/// - Automatically unstages any staged window activated externally (Taskbar click, `Win+E`,
-///   `Ctrl+Shift+Esc`, etc.).
+/// RAII guard for `SetWinEventHook` (`EVENT_SYSTEM_FOREGROUND`, `EVENT_SYSTEM_MINIMIZESTART`,
+/// `EVENT_SYSTEM_MINIMIZEEND`, and `EVENT_OBJECT_LOCATIONCHANGE`) on the main UI message loop thread:
+/// - Automatically unstages any staged window activated or restored externally (Taskbar click,
+///   `Win+E`, `Ctrl+Shift+Esc`, etc.) and clamps stranded off-screen windows back into view.
 /// - Suppresses Windows' automatic Z-order fallback when the user minimizes the active window
-///   (within 120 ms of `EVENT_SYSTEM_MINIMIZESTART`), redirecting focus to the desktop instead.
-/// - Calls `UnhookWinEvent` for both hooks on drop.
+///   (within 350 ms of `EVENT_SYSTEM_MINIMIZESTART`), redirecting focus to the desktop instead.
+/// - Notifies the Floating Bottom Dock on foreground/location/minimize changes for Intellihide.
+/// - Calls `UnhookWinEvent` for all hooks on drop.
 struct ForegroundWinEventHookGuard {
     foreground_hook: *mut c_void,
     minimize_hook: *mut c_void,
+    minimize_end_hook: *mut c_void,
+    location_hook: *mut c_void,
 }
 
 impl ForegroundWinEventHookGuard {
@@ -1968,6 +2001,28 @@ impl ForegroundWinEventHookGuard {
                 flags,
             )
         };
+        let minimize_end_hook = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_MINIMIZEEND,
+                EVENT_SYSTEM_MINIMIZEEND,
+                null_mut(),
+                Some(foreground_win_event_proc),
+                0,
+                0,
+                flags,
+            )
+        };
+        let location_hook = unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_LOCATIONCHANGE,
+                EVENT_OBJECT_LOCATIONCHANGE,
+                null_mut(),
+                Some(foreground_win_event_proc),
+                0,
+                0,
+                flags,
+            )
+        };
 
         if foreground_hook.is_null() {
             tracing::warn!("SetWinEventHook(EVENT_SYSTEM_FOREGROUND) returned null; external auto-unstage disabled");
@@ -1979,10 +2034,22 @@ impl ForegroundWinEventHookGuard {
         } else {
             tracing::debug!("Installed EVENT_SYSTEM_MINIMIZESTART fallback-filter WinEvent hook");
         }
+        if minimize_end_hook.is_null() {
+            tracing::warn!("SetWinEventHook(EVENT_SYSTEM_MINIMIZEEND) returned null; taskbar restore clamp disabled");
+        } else {
+            tracing::debug!("Installed EVENT_SYSTEM_MINIMIZEEND taskbar-restore clamp WinEvent hook");
+        }
+        if location_hook.is_null() {
+            tracing::warn!("SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE) returned null; Dock drag Intellihide fallback active");
+        } else {
+            tracing::debug!("Installed EVENT_OBJECT_LOCATIONCHANGE Dock Intellihide WinEvent hook");
+        }
 
         Self {
             foreground_hook,
             minimize_hook,
+            minimize_end_hook,
+            location_hook,
         }
     }
 }
@@ -1993,6 +2060,17 @@ impl Drop for ForegroundWinEventHookGuard {
             hwineventhook: *mut c_void,
         ) -> BOOL);
 
+        if !self.location_hook.is_null() {
+            let _ = unsafe { UnhookWinEvent(self.location_hook) };
+            self.location_hook = null_mut();
+            tracing::debug!("Unhooked EVENT_OBJECT_LOCATIONCHANGE WinEvent hook");
+        }
+        if !self.minimize_end_hook.is_null() {
+            // SAFETY: Unhooks the handle returned by `SetWinEventHook` on this same thread.
+            let _ = unsafe { UnhookWinEvent(self.minimize_end_hook) };
+            self.minimize_end_hook = null_mut();
+            tracing::debug!("Unhooked EVENT_SYSTEM_MINIMIZEEND WinEvent hook");
+        }
         if !self.minimize_hook.is_null() {
             // SAFETY: Unhooks the handle returned by `SetWinEventHook` on this same thread.
             let _ = unsafe { UnhookWinEvent(self.minimize_hook) };
@@ -2023,8 +2101,30 @@ unsafe extern "system" fn foreground_win_event_proc(
             return;
         }
 
+        if event == EVENT_OBJECT_LOCATIONCHANGE {
+            if unsafe { GetForegroundWindow() } == hwnd {
+                dock::notify_desktop_changed();
+            }
+            return;
+        }
+
         if event == EVENT_SYSTEM_MINIMIZESTART {
             LAST_MINIMIZE_TIME.with(|cell| cell.set(Some(Instant::now())));
+            dock::notify_desktop_changed();
+            return;
+        }
+
+        if event == EVENT_SYSTEM_MINIMIZEEND {
+            if let Ok(mut map) = staged_windows_mutex().try_lock() {
+                if unstage_window(hwnd, &mut map) {
+                    tracing::info!(
+                        ?hwnd,
+                        "Auto-unstaged window restored externally via EVENT_SYSTEM_MINIMIZEEND"
+                    );
+                }
+            }
+            clamp_window_onto_visible_screen_if_offscreen(hwnd);
+            dock::notify_desktop_changed();
             return;
         }
 
@@ -2032,35 +2132,40 @@ unsafe extern "system" fn foreground_win_event_proc(
             return;
         }
 
+        let mut suppressed_minimize_fallback = false;
         if let Ok(mut map) = staged_windows_mutex().try_lock() {
-            if !map.contains_key(&(hwnd.0 as isize)) {
-                return;
-            }
+            if map.contains_key(&(hwnd.0 as isize)) {
+                let is_minimize_fallback = LAST_MINIMIZE_TIME.with(|cell| {
+                    cell.get()
+                        .is_some_and(|t| t.elapsed() < MINIMIZE_FALLBACK_SUPPRESS_WINDOW)
+                });
 
-            let is_minimize_fallback = LAST_MINIMIZE_TIME.with(|cell| {
-                cell.get()
-                    .is_some_and(|t| t.elapsed() < MINIMIZE_FALLBACK_SUPPRESS_WINDOW)
-            });
-
-            if is_minimize_fallback {
-                drop(map);
-                // SAFETY: Redirects focus to the desktop shell so the off-screen staged window
-                // does not silently receive keyboard input after the user minimized the active app.
-                let desktop = unsafe { GetShellWindow() };
-                if !desktop.is_invalid() {
-                    let _ = unsafe { SetForegroundWindow(desktop) };
+                if is_minimize_fallback {
+                    suppressed_minimize_fallback = true;
+                    drop(map);
+                    // SAFETY: Redirects focus to the desktop shell so the off-screen staged window
+                    // does not silently receive keyboard input after the user minimized the active app.
+                    let desktop = unsafe { GetShellWindow() };
+                    if !desktop.is_invalid() {
+                        let _ = unsafe { SetForegroundWindow(desktop) };
+                    }
+                    tracing::debug!(
+                        ?hwnd,
+                        "Suppressed auto-unstage on minimize Z-order fallback; focused desktop"
+                    );
+                } else if unstage_window(hwnd, &mut map) {
+                    tracing::info!(
+                        ?hwnd,
+                        "Auto-unstaged window activated externally via EVENT_SYSTEM_FOREGROUND"
+                    );
                 }
-                tracing::debug!(
-                    ?hwnd,
-                    "Suppressed auto-unstage on minimize Z-order fallback; focused desktop"
-                );
-            } else if unstage_window(hwnd, &mut map) {
-                tracing::info!(
-                    ?hwnd,
-                    "Auto-unstaged window activated externally via EVENT_SYSTEM_FOREGROUND"
-                );
             }
         }
+
+        if !suppressed_minimize_fallback {
+            clamp_window_onto_visible_screen_if_offscreen(hwnd);
+        }
+        dock::notify_desktop_changed();
     }));
 }
 
@@ -2115,16 +2220,24 @@ impl Drop for ConsoleCtrlHandlerGuard {
     }
 }
 
+/// Idempotently restores all off-screen staged windows.
+/// Safe to call from panic hooks, `ConsoleCtrlHandler`, `WM_ENDSESSION`, or `WM_CLOSE`.
+pub fn emergency_restore_staged_windows() {
+    if let Ok(mut map) = staged_windows_mutex().lock() {
+        let _ = unstage_all_windows(&mut map);
+    }
+}
+
 unsafe extern "system" fn console_ctrl_handler_proc(ctrl_type: u32) -> BOOL {
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         match ctrl_type {
             CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT
             | CTRL_SHUTDOWN_EVENT => {
-                // Immediately restore all staged windows in case the OS terminates the process
-                // right after `CTRL_CLOSE_EVENT`.
-                if let Ok(mut map) = staged_windows_mutex().lock() {
-                    let _ = unstage_all_windows(&mut map);
-                }
+                // Immediately restore all staged windows, native Windows Taskbar, and remove tray icon
+                // in case the OS terminates the process right after `CTRL_CLOSE_EVENT`.
+                emergency_restore_staged_windows();
+                dock::force_restore_windows_taskbar();
+                tray_icon::emergency_remove_tray_icon();
 
                 // Wake the main UI message loop with `WM_QUIT` for graceful RAII teardown.
                 let tid = MAIN_UI_THREAD_ID.load(Ordering::SeqCst);
@@ -2189,6 +2302,8 @@ pub struct ShellApp {
     _hotkeys: HotkeyGuard,
     renderer: GpuRenderer,
     window: OverlayWindow,
+    dock: FloatingDock,
+    tray_icon: SystemTrayIcon,
     _com: ComGuard,
 }
 
@@ -2207,6 +2322,9 @@ impl ShellApp {
         )?;
 
         let _ = renderer.render_frame(0.0, &[], &[], None, None, false)?;
+
+        let dock = FloatingDock::create(window.hwnd())?;
+        let tray_icon = SystemTrayIcon::create()?;
 
         let hotkeys = HotkeyGuard::register_all()?;
         let keyboard_hook = KeyboardHookGuard::install(window.hwnd())?;
@@ -2252,21 +2370,23 @@ impl ShellApp {
             _hotkeys: hotkeys,
             renderer,
             window,
+            dock,
+            tray_icon,
             _com: com,
         })
     }
 
     pub fn run(&mut self) -> Result<(), String> {
         tracing::info!(
-            "lyco-shell ready (Floating Dock + Dual-Swap + Fullscreen Overview). Alt+Tab to switch, Ctrl+Shift+Alt+S to toggle Stage Manager mode, Ctrl+Shift+Alt+O for Overview, Ctrl+Shift+Alt+Space to test dock, Ctrl+Shift+Alt+Q to quit."
+            "lyco-shell ready (Floating Dock + Dual-Swap + GNOME Overview + Intellihide Bottom Dock). Alt+Tab to switch, Ctrl+Shift+Alt+S Stage Manager, Ctrl+Shift+Alt+O Overview, Ctrl+Shift+Alt+D Dock Theme, Ctrl+Shift+Alt+T Hide/Show Windows Taskbar, Ctrl+Shift+Alt+Q quit."
         );
 
         let mut running = true;
         let mut last_frame_time: Option<Instant> = None;
 
         while running {
-            // Zero-idle path: block in `GetMessageW` when `Hidden` or `Open` with all springs settled.
-            if !self.controller.has_active_animation() {
+            // Zero-idle path: block in `GetMessageW` when both Overlay and Bottom Dock springs are settled.
+            if !self.controller.has_active_animation() && !self.dock.has_active_animation() {
                 last_frame_time = None;
                 let event = win32::wait_and_dispatch_one();
                 if !self.process_pump_event(event, &mut last_frame_time)? {
@@ -2275,8 +2395,15 @@ impl ShellApp {
                 continue;
             }
 
-            // Active animation path: drain all pending Win32 messages via `PeekMessageW(..., PM_REMOVE)`.
-            while let Some(event) = win32::poll_and_dispatch_one() {
+            // Active animation path: drain pending Win32 messages via `PeekMessageW(..., PM_REMOVE)`,
+            // capped per frame so high-frequency input or paint bursts can NEVER starve VSync ticks.
+            const MAX_PUMP_EVENTS_PER_FRAME: usize = 32;
+            let mut pumped = 0usize;
+            while pumped < MAX_PUMP_EVENTS_PER_FRAME {
+                let Some(event) = win32::poll_and_dispatch_one() else {
+                    break;
+                };
+                pumped += 1;
                 if !self.process_pump_event(event, &mut last_frame_time)? {
                     running = false;
                     break;
@@ -2287,11 +2414,29 @@ impl ShellApp {
                 break;
             }
 
+            // Wall-clock fail-safe for Normal Mode Pop-In: even if a VSync frame stalled or
+            // `dt` collapsed to 0, guarantee completion once `POP_IN_DURATION_SECS` has elapsed
+            // so the fullscreen overlay & low-opacity thumbnail can never stay stuck.
+            if self.controller.state() == OverlayState::PoppingIn {
+                let deadline_reached = self
+                    .pop_in
+                    .as_ref()
+                    .is_none_or(|p| p.started_at.elapsed().as_secs_f32() >= POP_IN_DURATION_SECS);
+                if deadline_reached {
+                    let _ = self.controller.force_complete_pop_in();
+                    self.finish_vsync_segment("completed_pop_in_deadline", &mut last_frame_time);
+                    self.finish_pop_in_and_hide(&mut last_frame_time)?;
+                    continue;
+                }
+            }
+
             // Coalesce high-frequency (e.g. 1000Hz) mouse moves and moving-card hover checks
             // to once per VSync frame before stepping springs.
             self.refresh_hover_under_stationary_pointer();
 
-            if !self.controller.has_active_animation() {
+            let overlay_anim = self.controller.has_active_animation();
+            let dock_anim = self.dock.has_active_animation();
+            if !overlay_anim && !dock_anim {
                 continue;
             }
 
@@ -2302,6 +2447,14 @@ impl ShellApp {
             };
             let dt = clamp_frame_dt(raw_dt);
             last_frame_time = Some(now);
+
+            if dock_anim {
+                // Share a single VSync `DwmFlush()` when overlay is also animating this frame.
+                let _ = self.dock.tick_and_render(dt, !overlay_anim);
+            }
+            if !overlay_anim {
+                continue;
+            }
 
             match self.controller.tick(dt) {
                 TickOutcome::AnimatingStrip(slide_progress) => {
@@ -2411,6 +2564,7 @@ impl ShellApp {
                     self.clear_overview_runtime_state();
                     self.clear_cards_and_thumbnails();
                     self.last_pointer_dip = None;
+                    self.dock.set_overview_active(false);
 
                     let _ = self.renderer.render_frame(0.0, &[], &[], None, None, false)?;
                     tracing::debug!(
@@ -2424,6 +2578,7 @@ impl ShellApp {
                 TickOutcome::CompletedOverviewTransition { .. } => {
                     self.finish_vsync_segment("completed_overview_transition", &mut last_frame_time);
                     self.finish_overview_transition_and_hide()?;
+                    self.dock.set_overview_active(false);
                 }
                 TickOutcome::Idle => {
                     self.finish_vsync_segment("idle", &mut last_frame_time);
@@ -2432,6 +2587,7 @@ impl ShellApp {
         }
 
         let _ = self.staged_windows.unstage_all();
+        self.window.hide();
         self.clear_overview_runtime_state();
         self.dual_swap = None;
         self.pop_in = None;
@@ -2489,21 +2645,16 @@ impl ShellApp {
                 self.on_overview_toggle_hotkey(last_frame_time)?;
             }
             PumpEvent::Hotkey(HotkeyAction::ToggleStageManager) => {
-                self.stage_manager_enabled = !self.stage_manager_enabled;
-                if !self.stage_manager_enabled {
-                    let restored = self.staged_windows.unstage_all();
-                    tracing::info!(
-                        stage_manager_enabled = false,
-                        mode = "Normal",
-                        restored_staged_windows = restored,
-                        "Toggled Alt+Tab Stage Manager mode OFF and restored all staged windows"
-                    );
-                } else {
-                    tracing::info!(
-                        stage_manager_enabled = true,
-                        mode = "Stage Manager",
-                        "Toggled Alt+Tab Stage Manager mode ON"
-                    );
+                self.toggle_stage_manager();
+            }
+            PumpEvent::Hotkey(HotkeyAction::CycleDockTheme) => {
+                let _ = self.dock.cycle_theme();
+            }
+            PumpEvent::Hotkey(HotkeyAction::ToggleWindowsTaskbar) => {
+                let _ = dock::toggle_windows_taskbar();
+                self.dock.sync_taskbar_watchdog_timer();
+                if self.controller.state() == OverlayState::Hidden {
+                    let _ = self.sync_work_area_while_hidden();
                 }
             }
             PumpEvent::Hotkey(HotkeyAction::OverviewNavLeft) => {
@@ -2548,9 +2699,162 @@ impl ShellApp {
             PumpEvent::Mouse(mouse_event) => {
                 self.on_mouse_event(mouse_event, last_frame_time)?;
             }
+            PumpEvent::Dock(dock_event) => {
+                self.dock
+                    .set_stage_manager_active(self.stage_manager_enabled);
+                let defer_heavy = self.controller.has_active_animation();
+                match self
+                    .dock
+                    .handle_event(dock_event, self.window.hwnd(), defer_heavy)
+                {
+                    DockAction::OpenStartMenu => {
+                        dock::open_windows_start_menu();
+                    }
+                    DockAction::ClickApp(target_hwnd) => {
+                        self.on_dock_app_clicked(target_hwnd, last_frame_time)?;
+                    }
+                    DockAction::OpenHiddenIcons => {
+                        system_status::open_windows_hidden_icons_tray();
+                    }
+                    DockAction::OpenQuickSettings => {
+                        system_status::open_windows_quick_settings();
+                    }
+                    DockAction::OpenNotificationCenter => {
+                        system_status::open_windows_notification_center();
+                    }
+                    DockAction::ToggleStageManager => {
+                        self.toggle_stage_manager();
+                    }
+                    DockAction::ToggleHideWindowsTaskbar => {
+                        let _ = dock::toggle_windows_taskbar();
+                        self.dock.sync_taskbar_watchdog_timer();
+                        if self.controller.state() == OverlayState::Hidden {
+                            let _ = self.sync_work_area_while_hidden();
+                        }
+                    }
+                    DockAction::QuitShell => {
+                        dock::emergency_restore_windows_taskbar();
+                        tracing::info!("Quit lyco-shell triggered from Bottom Dock context menu");
+                        return Ok(false);
+                    }
+                    DockAction::None => {}
+                }
+            }
+            PumpEvent::Tray(tray_event) => match tray_event {
+                TrayEvent::RecreateIcon => {
+                    self.tray_icon.add_icon();
+                }
+                TrayEvent::ShowContextMenu => {
+                    match self.tray_icon.show_context_menu(
+                        self.dock.config_path(),
+                        self.dock.is_dock_enabled(),
+                        self.dock.theme_preference(),
+                    ) {
+                        TrayAction::ToggleDockEnabled => {
+                            let next = !self.dock.is_dock_enabled();
+                            self.dock.set_dock_enabled(next);
+                            if self.controller.state() == OverlayState::Hidden {
+                                let _ = self.sync_work_area_while_hidden();
+                            }
+                        }
+                        TrayAction::SetTheme(pref) => {
+                            self.dock.set_theme_preference(pref);
+                        }
+                        TrayAction::RestoreWindowsTaskbar => {
+                            self.dock.sync_taskbar_watchdog_timer();
+                            if self.controller.state() == OverlayState::Hidden {
+                                let _ = self.sync_work_area_while_hidden();
+                            }
+                        }
+                        TrayAction::QuitShell => {
+                            return Ok(false);
+                        }
+                        TrayAction::None => {}
+                    }
+                }
+            },
             PumpEvent::Dispatched => {}
         }
+        self.dock
+            .set_overview_active(self.controller.state().is_overview_mode());
         Ok(true)
+    }
+
+    /// Handles clicking a running application icon on the Intellihide Floating Bottom Dock:
+    /// - Active foreground window -> minimize it.
+    /// - Stage Manager ON + non-foreground target -> trigger `lyco-shell`'s real Dual-Swap animation.
+    /// - Mode Normal -> unstage (if needed) and activate/restore directly via `lyco-shell`.
+    fn on_dock_app_clicked(
+        &mut self,
+        target_hwnd: HWND,
+        last_frame_time: &mut Option<Instant>,
+    ) -> Result<(), String> {
+        if target_hwnd.is_invalid() || !unsafe { IsWindow(Some(target_hwnd)) }.as_bool() {
+            dock::notify_desktop_changed();
+            return Ok(());
+        }
+
+        // 1. Clicking the currently active foreground window minimizes it.
+        let is_active_fg = unsafe { GetForegroundWindow() } == target_hwnd
+            && !unsafe { IsIconic(target_hwnd) }.as_bool();
+        if is_active_fg {
+            unsafe {
+                let _ = ShowWindow(target_hwnd, SW_MINIMIZE);
+            }
+            dock::notify_desktop_changed();
+            tracing::debug!(?target_hwnd, "Minimized foreground window from Bottom Dock click");
+            return Ok(());
+        }
+
+        // 2. Stage Manager Mode ON: route directly into `lyco-shell`'s Stage-Manager Dual-Swap path.
+        if self.stage_manager_enabled && self.controller.state() == OverlayState::Hidden {
+            self.sync_work_area_while_hidden()?;
+            let (base_sizes, card_ids, out_id) = self.capture_and_populate_strip();
+            if let Some(incoming_idx) = card_ids
+                .iter()
+                .position(|&id| id == (target_hwnd.0 as usize))
+            {
+                self.controller
+                    .reset_cards(base_sizes, card_ids, out_id, Some(incoming_idx));
+                self.controller.begin_direct_dual_swap(incoming_idx);
+
+                if self.start_dual_swap_session(incoming_idx)? {
+                    self.begin_vsync_segment("dock_dual_swap", last_frame_time);
+                    return Ok(());
+                }
+
+                // No outgoing desktop windows and target is already visible on screen:
+                // cleanly tear down temp cards and fall through to direct activation.
+                self.controller.reset_to_hidden_immediate();
+            }
+            self.clear_cards_and_thumbnails();
+        }
+
+        // 3. Mode Normal (or direct fallback): unstage if needed and activate/restore via `lyco-shell`.
+        let _ = self.staged_windows.unstage(target_hwnd);
+        let _ = activate_window(target_hwnd, self.window.hwnd());
+        self.z_order_dirty_from_commit = true;
+        dock::notify_desktop_changed();
+        Ok(())
+    }
+
+    fn toggle_stage_manager(&mut self) {
+        self.stage_manager_enabled = !self.stage_manager_enabled;
+        if !self.stage_manager_enabled {
+            let restored = self.staged_windows.unstage_all();
+            tracing::info!(
+                stage_manager_enabled = false,
+                mode = "Normal",
+                restored_staged_windows = restored,
+                "Toggled Alt+Tab Stage Manager mode OFF and restored all staged windows"
+            );
+        } else {
+            tracing::info!(
+                stage_manager_enabled = true,
+                mode = "Stage Manager",
+                "Toggled Alt+Tab Stage Manager mode ON"
+            );
+        }
     }
 
     fn on_mouse_event(
@@ -2890,10 +3194,17 @@ impl ShellApp {
                 if !was_idle && self.perf_tracker.as_ref().is_some_and(|t| t.frame_count > 0) {
                     self.finish_vsync_segment("handed_off_to_dual_swap", last_frame_time);
                 }
-                self.start_dual_swap_session(incoming_index)?;
-                // Reset `last_frame_time` right AFTER `ResizeBuffers`, `DwmRegisterThumbnail`,
-                // and `t = 0.0` buffer prime complete so frame 1 `dt` does not jump.
-                self.begin_vsync_segment("dual_swap", last_frame_time);
+                if self.start_dual_swap_session(incoming_index)? {
+                    // Reset `last_frame_time` right AFTER `DwmRegisterThumbnail` and `t = 0.0`
+                    // buffer prime complete so frame 1 `dt` does not jump.
+                    self.begin_vsync_segment("dual_swap", last_frame_time);
+                } else {
+                    // Both `outgoing_windows.is_empty()` and `!animate_incoming`: activate
+                    // directly and slide the strip closed.
+                    self.controller.abort_transition_to_closing();
+                    self.activate_card_at(Some(incoming_index));
+                    self.begin_vsync_segment("strip_close", last_frame_time);
+                }
             }
             CommitOutcome::Ignored => {}
         }
@@ -2949,6 +3260,7 @@ impl ShellApp {
             incoming_hwnd,
             incoming_card_index: incoming_index,
             target_rect_px,
+            started_at: Instant::now(),
             strip_layouts,
             strip_slide_x_dip,
             strip_start_alpha,
@@ -3045,7 +3357,11 @@ impl ShellApp {
     ///    until `Transitioning` finishes into `Hidden`.
     /// 3. Converts all target `RECT`s into `rcWork` overlay client coordinates by subtracting
     ///    `(rcWork.left, rcWork.top)`.
-    fn start_dual_swap_session(&mut self, incoming_index: usize) -> Result<(), String> {
+    /// Starts a Stage-Manager Dual-Swap animation session.
+    /// Returns `Ok(true)` when the animation session is running (`!outgoing_windows.is_empty() ||
+    /// animate_incoming`), or `Ok(false)` when neither outgoing windows nor an incoming fly-in
+    /// needs animation so the caller should activate directly and close the strip.
+    fn start_dual_swap_session(&mut self, incoming_index: usize) -> Result<bool, String> {
         self.pop_in = None;
 
         self.controller.build_current_layouts(&mut self.layouts_buf);
@@ -3064,6 +3380,42 @@ impl ShellApp {
         let was_minimized = unsafe { IsIconic(incoming_hwnd) }.as_bool();
         let incoming_is_minimized = incoming_was_minimized || was_minimized;
         let animate_incoming = incoming_is_staged || incoming_is_minimized;
+
+        let dest_hwnd = self.window.hwnd();
+
+        // Collect ALL visible, non-minimized, non-staged desktop windows besides `incoming_hwnd`
+        // in front-to-back Z-order from `EnumWindows`.
+        let mut outgoing_hwnds: Vec<HWND> = enumerate_switcher_windows(dest_hwnd)
+            .into_iter()
+            .filter(|entry| {
+                entry.hwnd != incoming_hwnd
+                    && !entry.is_minimized
+                    && !unsafe { IsIconic(entry.hwnd) }.as_bool()
+                    && self.staged_windows.get_rect(entry.hwnd).is_none()
+            })
+            .map(|entry| entry.hwnd)
+            .collect();
+
+        if outgoing_hwnds.is_empty() {
+            if let Some((fg_hwnd, _)) = self.captured_outgoing {
+                if fg_hwnd != incoming_hwnd
+                    && !unsafe { IsIconic(fg_hwnd) }.as_bool()
+                    && self.staged_windows.get_rect(fg_hwnd).is_none()
+                {
+                    outgoing_hwnds.push(fg_hwnd);
+                }
+            }
+        }
+
+        // Only skip Dual-Swap when there are NO outgoing desktop windows AND `incoming_hwnd`
+        // is already visible on the desktop (`!animate_incoming`).
+        if outgoing_hwnds.is_empty() && !animate_incoming {
+            tracing::debug!(
+                ?incoming_hwnd,
+                "Skipping Stage-Manager Dual-Swap (outgoing_windows empty and !animate_incoming)"
+            );
+            return Ok(false);
+        }
 
         let incoming_layout = self
             .layouts_buf
@@ -3092,7 +3444,6 @@ impl ShellApp {
             .collect();
         self.layouts_buf.clear();
 
-        let dest_hwnd = self.window.hwnd();
         let pl = self.window.placement();
         let work = pl.monitor_work_rect;
         let viewport_h_px = pl.height_px as i32;
@@ -3105,30 +3456,6 @@ impl ShellApp {
         for card in &self.cards {
             if let Some(thumb) = &card.thumbnail {
                 thumb.update_dest_rect(RECT::default(), viewport_h_px, 0);
-            }
-        }
-
-        // Collect ALL visible, non-minimized, non-staged desktop windows besides `incoming_hwnd`
-        // in front-to-back Z-order from `EnumWindows`.
-        let mut outgoing_hwnds: Vec<HWND> = enumerate_switcher_windows(dest_hwnd)
-            .into_iter()
-            .filter(|entry| {
-                entry.hwnd != incoming_hwnd
-                    && !entry.is_minimized
-                    && !unsafe { IsIconic(entry.hwnd) }.as_bool()
-                    && self.staged_windows.get_rect(entry.hwnd).is_none()
-            })
-            .map(|entry| entry.hwnd)
-            .collect();
-
-        if outgoing_hwnds.is_empty() {
-            if let Some((fg_hwnd, _)) = self.captured_outgoing {
-                if fg_hwnd != incoming_hwnd
-                    && !unsafe { IsIconic(fg_hwnd) }.as_bool()
-                    && self.staged_windows.get_rect(fg_hwnd).is_none()
-                {
-                    outgoing_hwnds.push(fg_hwnd);
-                }
             }
         }
 
@@ -3203,7 +3530,7 @@ impl ShellApp {
                 self.staged_windows.stage(out.hwnd, work);
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     fn render_active_dual_swap_step(
@@ -3329,10 +3656,12 @@ impl ShellApp {
         self.captured_outgoing = None;
         self.last_pointer_dip = None;
 
-        // 3. Disable DWM zoom-restore animation and wake/activate the real window behind overlay.
+        // 3. Disable DWM zoom-restore animation, activate (`SW_RESTORE`) the minimized window
+        //    behind overlay, and THEN call `unstage` so any window that was staged off-screen
+        //    before being minimized is moved back to its original `window_rect` after `SW_RESTORE`.
         set_dwm_transitions_disabled(incoming_hwnd, true);
-        let _ = self.staged_windows.unstage(incoming_hwnd);
         let _ = activate_window(incoming_hwnd, self.window.hwnd());
+        let _ = self.staged_windows.unstage(incoming_hwnd);
         self.z_order_dirty_from_commit = true;
 
         // 4. Enter `OverlayState::MinimizedWakeMask` (keep overlay visible until `>= 270 ms`).
@@ -3375,6 +3704,18 @@ impl ShellApp {
         }
         keyboard_hook::notify_overlay_closing();
         self.last_pointer_dip = None;
+
+        if self.controller.state() == OverlayState::PoppingIn {
+            let _ = self.controller.force_complete_pop_in();
+            self.finish_vsync_segment("canceled_pop_in", last_frame_time);
+            self.window.hide();
+            self.pop_in = None;
+            self.clear_cards_and_thumbnails();
+            self.captured_outgoing = None;
+            let _ = self.renderer.render_frame(0.0, &[], &[], None, None, false);
+            tracing::debug!("Canceled in-flight Normal Mode Pop-In via Escape; SW_HIDE");
+            return;
+        }
 
         if let CancelOutcome::StartClosing { was_idle } = self.controller.cancel() {
             tracing::debug!("Canceled floating dock switcher via Escape");
@@ -3443,8 +3784,6 @@ impl ShellApp {
         let dest_hwnd = self.window.hwnd();
         let pl = self.window.placement();
         let work = pl.monitor_work_rect;
-        let work_w_px = pl.width_px as i32;
-        let work_h_px = pl.height_px as i32;
         let dpi_scale = self.renderer.dpi_scale();
 
         let entries = enumerate_switcher_windows(dest_hwnd);
@@ -3526,8 +3865,12 @@ impl ShellApp {
                 .get(idx)
                 .map(|s| rect_f_to_physical_rect(s.thumb_rect, dpi_scale))
                 .unwrap_or_default();
-            let start_rect_px = if card.entry.is_minimized {
-                minimized_start_rect_px(slot_thumb_px, work_w_px, work_h_px)
+            let is_staged = self.staged_windows.get_rect(card.entry.hwnd).is_some();
+            let is_minimized =
+                card.entry.is_minimized || unsafe { IsIconic(card.entry.hwnd) }.as_bool();
+            let is_offscreen_or_minimized = is_staged || is_minimized;
+            let start_rect_px = if is_offscreen_or_minimized {
+                scale_physical_rect_around_center(slot_thumb_px, OVERVIEW_OFFSCREEN_START_SCALE)
             } else {
                 let screen_rc = self.resolve_target_rect(card.entry.hwnd, work);
                 screen_rect_to_overlay_client(screen_rc, work.left, work.top)
@@ -3536,7 +3879,8 @@ impl ShellApp {
                 start_rect_px,
                 relayout_from_px: slot_thumb_px,
                 was_visible_before_filter: true,
-                is_minimized: card.entry.is_minimized,
+                is_minimized,
+                is_offscreen_or_minimized,
                 search_title_lower: card.entry.title.to_lowercase(),
                 search_class_lower: query_window_class_name_lower(card.entry.hwnd),
             });
@@ -3843,16 +4187,26 @@ impl ShellApp {
         let mut start_rects_px = Vec::with_capacity(count);
         let mut end_rects_px = Vec::with_capacity(count);
         let mut start_opacities = Vec::with_capacity(count);
-        let mut is_minimized = Vec::with_capacity(count);
+        let mut fade_out_sibling = Vec::with_capacity(count);
         let mut was_visible = Vec::with_capacity(count);
+        let mut stage_old_siblings_hwnds = Vec::new();
 
         for idx in 0..count {
             let item = &self.overview_items_buf[idx];
             let start_meta = &self.overview_starts[idx];
+            let should_stage_old =
+                self.stage_manager_enabled && idx != incoming_index && !start_meta.is_offscreen_or_minimized;
+            if should_stage_old {
+                if let Some(card) = self.cards.get(idx) {
+                    stage_old_siblings_hwnds.push(card.entry.hwnd);
+                }
+            }
+            let fade_out = idx != incoming_index
+                && (start_meta.is_offscreen_or_minimized || should_stage_old);
             let end_rect = if idx == incoming_index {
                 incoming_end_px
             } else {
-                // Non-minimized siblings return cleanly to their exact desktop `DWMWA_EXTENDED_FRAME_BOUNDS`.
+                // Normal on-desktop siblings return cleanly to their exact desktop bounds.
                 start_meta.start_rect_px
             };
             let start_rect = if item.visible {
@@ -3864,7 +4218,7 @@ impl ShellApp {
             start_rects_px.push(start_rect);
             end_rects_px.push(end_rect);
             start_opacities.push(if item.visible { item.opacity } else { 0 });
-            is_minimized.push(start_meta.is_minimized);
+            fade_out_sibling.push(fade_out);
             was_visible.push(item.visible);
         }
 
@@ -3895,10 +4249,11 @@ impl ShellApp {
             incoming_index,
             incoming_hwnd,
             incoming_was_minimized,
+            stage_old_siblings_hwnds,
             start_rects_px,
             end_rects_px,
             start_opacities,
-            is_minimized,
+            fade_out_sibling,
             was_visible,
             start_canvas_alpha,
             workspace_rect_dip,
@@ -3967,7 +4322,15 @@ impl ShellApp {
                 target_thumb_px
             };
             let thumb_rect_px = if progress < 0.9995 {
-                lerp_rect(start.start_rect_px, grid_rect_px, progress)
+                if start.is_offscreen_or_minimized {
+                    // Staged & minimized windows fade + scale gently (0.92 <-> 1.0) in place at
+                    // their grid slot instead of flying out of / back into the desktop center.
+                    let in_place_scale =
+                        OVERVIEW_OFFSCREEN_START_SCALE + (1.0 - OVERVIEW_OFFSCREEN_START_SCALE) * p;
+                    scale_physical_rect_around_center(grid_rect_px, in_place_scale)
+                } else {
+                    lerp_rect(start.start_rect_px, grid_rect_px, progress)
+                }
             } else {
                 grid_rect_px
             };
@@ -3983,7 +4346,7 @@ impl ShellApp {
                 bottom: pill_top + OVERVIEW_TITLE_HEIGHT_DIP,
             };
 
-            let base_opacity = if start.is_minimized {
+            let base_opacity = if start.is_offscreen_or_minimized {
                 spring_progress_to_opacity(progress)
             } else {
                 u8::MAX
@@ -4106,7 +4469,7 @@ impl ShellApp {
         self.overview_items_buf.reserve(count);
         for card_idx in 0..count {
             let start = &self.overview_starts[card_idx];
-            let visible = !start.is_minimized;
+            let visible = !start.is_offscreen_or_minimized;
             self.overview_items_buf.push(OverviewRenderItem {
                 thumb_rect_px: if visible {
                     start.start_rect_px
@@ -4159,7 +4522,7 @@ impl ShellApp {
             .min(tr.start_rects_px.len())
             .min(tr.end_rects_px.len())
             .min(tr.start_opacities.len())
-            .min(tr.is_minimized.len())
+            .min(tr.fade_out_sibling.len())
             .min(tr.was_visible.len());
         self.overview_transition_rects_buf.clear();
         self.overview_transition_opacities_buf.clear();
@@ -4174,14 +4537,15 @@ impl ShellApp {
                     t,
                 ));
                 self.overview_transition_opacities_buf.push(u8::MAX);
-            } else if tr.is_minimized[idx] {
-                // Only minimized sibling windows fade out smoothly to opacity 0.
+            } else if tr.fade_out_sibling[idx] {
+                // Staged/minimized siblings (and old desktop siblings being staged in Stage Mode)
+                // fade out smoothly in place to opacity 0.
                 self.overview_transition_rects_buf
                     .push(tr.start_rects_px[idx]);
                 self.overview_transition_opacities_buf
                     .push(compute_overview_sibling_opacity(tr.start_opacities[idx], t));
             } else if tr.was_visible[idx] {
-                // Non-minimized sibling windows stay at full opacity (255) and glide back
+                // Normal on-desktop sibling windows stay at full opacity (255) and glide back
                 // to their exact desktop `DWMWA_EXTENDED_FRAME_BOUNDS` in lockstep with wallpaper zoom.
                 self.overview_transition_rects_buf.push(lerp_rect(
                     tr.start_rects_px[idx],
@@ -4224,8 +4588,14 @@ impl ShellApp {
         //    (t = 1.0), hide minimized siblings, and lock wallpaper at fullscreen `rcWork`.
         let _ = self.render_active_overview_transition_step(1.0, false)?;
 
-        // 2. Unstage if parked off-screen, then activate (and restore if minimized) real target
-        //    window underneath our `rcWork` overlay.
+        // 2. If Stage Mode is active, stage old on-desktop siblings off-screen; then unstage
+        //    the selected window (if parked) and activate/restore it underneath our `rcWork` overlay.
+        let work = self.window.placement().monitor_work_rect;
+        if let Some(tr) = &self.overview_transition {
+            for &old_hwnd in &tr.stage_old_siblings_hwnds {
+                self.staged_windows.stage(old_hwnd, work);
+            }
+        }
         if let Some(target_hwnd) = incoming_hwnd {
             let _ = self.staged_windows.unstage(target_hwnd);
             let _ = activate_window(target_hwnd, self.window.hwnd());
@@ -4355,7 +4725,11 @@ impl ShellApp {
 
         let dest_hwnd = self.window.hwnd();
         let monitor_work = self.window.placement().monitor_work_rect;
-        self.captured_outgoing = capture_foreground_outgoing_window(dest_hwnd, monitor_work);
+        // Never treat an off-screen staged window as the visible foreground outgoing window:
+        // after minimizing the active app, Windows may briefly leave foreground on a staged
+        // window, which would otherwise make `incoming == outgoing` and skip its fly-in animation.
+        self.captured_outgoing = capture_foreground_outgoing_window(dest_hwnd, monitor_work)
+            .filter(|(hwnd, _)| self.staged_windows.get_rect(*hwnd).is_none());
         let outgoing_id = self.captured_outgoing.map(|(hwnd, _)| hwnd.0 as usize);
 
         let entries = enumerate_switcher_windows(dest_hwnd);
@@ -4404,7 +4778,14 @@ impl ShellApp {
 
 impl Drop for ShellApp {
     fn drop(&mut self) {
+        self.window.hide();
+        self.dual_swap = None;
+        self.pop_in = None;
+        self.wake_mask = None;
+        self.clear_cards_and_thumbnails();
         let _ = self.staged_windows.unstage_all();
+        dock::emergency_restore_windows_taskbar();
+        tray_icon::emergency_remove_tray_icon();
     }
 }
 
@@ -4495,18 +4876,19 @@ mod tests {
         );
         assert_eq!(ctrl.state(), OverlayState::Closing);
 
-        // Also verify skipping when `outgoing_window_id` is `None` (e.g. desktop had focus) in Stage Manager mode
+        // When `outgoing_window_id` is `None` (e.g. empty desktop after minimize) in Stage Manager
+        // mode, still enter `BeginDualSwap` so staged/minimized windows fly in from the left strip.
         let mut no_out_ctrl = OverlayController::new();
         no_out_ctrl.begin_alt_tab_from_hidden(standard_16_9_sizes(3), ids, None, false);
         let _ = no_out_ctrl.tick(1.0 / 60.0);
         assert_eq!(
             no_out_ctrl.commit(true),
-            CommitOutcome::DirectActivateAndClose {
-                target_index: Some(1),
+            CommitOutcome::BeginDualSwap {
+                incoming_index: 1,
                 was_idle: false,
             }
         );
-        assert_eq!(no_out_ctrl.state(), OverlayState::Closing);
+        assert_eq!(no_out_ctrl.state(), OverlayState::Transitioning);
     }
 
     #[test]
