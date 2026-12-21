@@ -6,7 +6,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HINSTANCE, HMODULE, HWND,
@@ -105,7 +105,7 @@ use windows::core::{BOOL, Interface, PCSTR, PCWSTR, PWSTR, w};
 use crate::anim::{Spring, SpringConfig};
 use crate::config::{
     AppConfig, PinnedApp, TaskbarPinsSignature, compute_taskbar_pins_signature,
-    extract_exe_filename_lower, scan_windows_taskbar_pins,
+    extract_exe_filename_lower, file_modified_time, scan_windows_taskbar_pins,
 };
 use crate::win32::enum_windows::{WindowEntry, enumerate_switcher_windows};
 use crate::win32::keyboard_hook::LYCO_INJECTED_TAG;
@@ -182,6 +182,7 @@ const TIMER_ID_TRAY_STATUS: usize = 13;
 const TIMER_ID_TASKBAR_WATCHDOG: usize = 14;
 const TIMER_ID_TASKBAR_PINS_SYNC: usize = 15;
 const TIMER_ID_CC_REPOSITION: usize = 16;
+const TIMER_ID_CONFIG_POLL: usize = 17;
 
 const EDGE_POLL_INTERVAL_MS: u32 = 28;
 const APPS_SYNC_INTERVAL_MS: u32 = 1_500;
@@ -190,6 +191,7 @@ const TRAY_STATUS_INTERVAL_MS: u32 = 1_500;
 const TASKBAR_WATCHDOG_INTERVAL_MS: u32 = 100;
 const TASKBAR_PINS_SYNC_INTERVAL_MS: u32 = 3_000;
 const CC_REPOSITION_INTERVAL_MS: u32 = 10;
+const CONFIG_POLL_INTERVAL_MS: u32 = 500;
 
 /// Standard Win32 `WM_MOUSELEAVE` message constant (`0x02A3`).
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
@@ -211,6 +213,7 @@ pub enum DockEvent {
     TrayStatusTick,
     TaskbarPinsSyncTick,
     ControlCenterRepositionTick,
+    ConfigPollTick,
     TaskbarCreated,
     DesktopChanged,
     DisplayChanged,
@@ -236,6 +239,8 @@ pub enum DockAction {
     UnstuckWindows,
     /// User toggled Hide Windows Taskbar (`Shell_TrayWnd`) from the Dock right-click menu.
     ToggleHideWindowsTaskbar,
+    /// External `config.toml` live-reload changed `dock_enabled`; Shell should re-sync work area.
+    ConfigDockEnabledChanged,
     /// User chose "Quit lyco-shell" from the Dock right-click menu.
     QuitShell,
 }
@@ -329,6 +334,7 @@ fn push_dock_event(event: DockEvent) {
                 Some(DockEvent::ControlCenterRepositionTick),
                 DockEvent::ControlCenterRepositionTick,
             ) => true,
+            (Some(DockEvent::ConfigPollTick), DockEvent::ConfigPollTick) => true,
             (Some(DockEvent::DesktopChanged), DockEvent::DesktopChanged) => true,
             (Some(DockEvent::DisplayChanged), DockEvent::DisplayChanged) => true,
             _ => false,
@@ -2132,6 +2138,7 @@ pub struct FloatingDock {
     renderer: DockRenderer,
     config: AppConfig,
     config_path: PathBuf,
+    last_config_mtime: Option<SystemTime>,
     taskbar_pins: Vec<PinnedApp>,
     taskbar_pins_sig: Option<TaskbarPinsSignature>,
     status_monitor: SystemStatusMonitor,
@@ -2254,7 +2261,8 @@ impl FloatingDock {
             }
         };
 
-        // Light fallback apps sync timer + live Windows Taskbar `.lnk` pinned folder sync (~3s).
+        // Light fallback apps sync timer + live Windows Taskbar `.lnk` pinned folder sync (~3s)
+        // + lightweight `config.toml` mtime live-reload poll (~500ms).
         unsafe {
             let _ = SetTimer(Some(hwnd), TIMER_ID_APPS_SYNC, APPS_SYNC_INTERVAL_MS, None);
             let _ = SetTimer(
@@ -2263,9 +2271,16 @@ impl FloatingDock {
                 TASKBAR_PINS_SYNC_INTERVAL_MS,
                 None,
             );
+            let _ = SetTimer(
+                Some(hwnd),
+                TIMER_ID_CONFIG_POLL,
+                CONFIG_POLL_INTERVAL_MS,
+                None,
+            );
         }
 
         let (config, config_path) = AppConfig::load_or_create();
+        let last_config_mtime = file_modified_time(&config_path);
         let taskbar_pins_sig = compute_taskbar_pins_signature();
         let taskbar_pins = scan_windows_taskbar_pins();
         let (clock_time, clock_date) = query_dock_clock_lines();
@@ -2285,6 +2300,7 @@ impl FloatingDock {
             renderer,
             config,
             config_path,
+            last_config_mtime,
             taskbar_pins,
             taskbar_pins_sig,
             status_monitor: SystemStatusMonitor::new(),
@@ -2372,14 +2388,98 @@ impl FloatingDock {
         self.dock_enabled
     }
 
+    /// Saves `self.config` to `self.config_path` and records the resulting file `mtime`
+    /// so the 500ms live-reload watcher ignores internal writes (preventing self-trigger loops).
+    fn save_config(&mut self) -> Result<(), String> {
+        let res = self.config.save(&mut self.config_path);
+        if res.is_ok() {
+            self.last_config_mtime = file_modified_time(&self.config_path);
+        }
+        res
+    }
+
+    /// Checks `config.toml`'s last-modified timestamp and live-applies external changes
+    /// (e.g. from `lyco-settings.exe` or manual edits) without restarting `lyco-shell`.
+    /// Transient read/parse errors (e.g. mid-write) are ignored and retried on the next tick.
+    fn poll_and_reload_config(&mut self, overlay_hwnd: HWND) -> DockAction {
+        let Some(current_mtime) = file_modified_time(&self.config_path) else {
+            return DockAction::None;
+        };
+        if self.last_config_mtime == Some(current_mtime) {
+            return DockAction::None;
+        }
+
+        let new_cfg = match AppConfig::try_load_from_path(&self.config_path) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                tracing::debug!(
+                    path = %self.config_path.display(),
+                    error = %err,
+                    "Skipped config.toml live-reload (will retry on next poll tick)"
+                );
+                return DockAction::None;
+            }
+        };
+
+        self.last_config_mtime = Some(current_mtime);
+
+        let dock_enabled_changed = new_cfg.dock_enabled != self.dock_enabled;
+        let dock_theme_changed = new_cfg.dock_theme != self.theme;
+        let pins_changed = new_cfg.pinned_apps != self.config.pinned_apps
+            || new_cfg.hidden_taskbar_pins != self.config.hidden_taskbar_pins;
+
+        if !dock_enabled_changed && !dock_theme_changed && !pins_changed {
+            self.config = new_cfg;
+            return DockAction::None;
+        }
+
+        tracing::info!(
+            path = %self.config_path.display(),
+            dock_enabled_changed,
+            dock_theme_changed,
+            pins_changed,
+            "Detected external config.toml change; applying live reload"
+        );
+
+        self.config = new_cfg;
+
+        if dock_theme_changed {
+            self.apply_theme(self.config.dock_theme, false);
+        }
+        if dock_enabled_changed {
+            self.apply_dock_enabled(self.config.dock_enabled, false);
+        }
+        if pins_changed {
+            let apps_changed = self.refresh_running_apps(overlay_hwnd, true);
+            if apps_changed && self.dock_enabled && !self.has_active_animation() {
+                self.recompute_layout_and_hit_rect();
+                if self.is_window_shown {
+                    let _ = self.render_current(false);
+                }
+            }
+        }
+
+        if dock_enabled_changed {
+            DockAction::ConfigDockEnabledChanged
+        } else {
+            DockAction::None
+        }
+    }
+
     /// Enables or disables `lyco-shell`'s Bottom Dock live, persists `dock_enabled` to
     /// `config.toml`, synchronizes the native Windows Taskbar, and immediately adjusts any
     /// currently visible Control Center or Hidden Icons popup to the active anchor.
     pub fn set_dock_enabled(&mut self, enabled: bool) {
+        self.apply_dock_enabled(enabled, true);
+    }
+
+    fn apply_dock_enabled(&mut self, enabled: bool, persist: bool) {
         self.dock_enabled = enabled;
         self.config.dock_enabled = enabled;
-        if let Err(err) = self.config.save(&mut self.config_path) {
-            tracing::warn!(error = %err, "Failed to persist dock_enabled to config.toml");
+        if persist {
+            if let Err(err) = self.save_config() {
+                tracing::warn!(error = %err, "Failed to persist dock_enabled to config.toml");
+            }
         }
 
         sync_windows_taskbar(enabled);
@@ -2442,12 +2542,20 @@ impl FloatingDock {
 
     /// Applies `theme` immediately (live redraw) and persists `dock_theme` to `config.toml`.
     pub fn set_theme(&mut self, theme: DockTheme) {
+        self.apply_theme(theme, true);
+    }
+
+    fn apply_theme(&mut self, theme: DockTheme, persist: bool) {
         self.theme = theme;
         self.config.dock_theme = theme;
-        if let Err(err) = self.config.save(&mut self.config_path) {
-            tracing::warn!(error = %err, "Failed to persist dock_theme to config.toml");
+        if persist {
+            if let Err(err) = self.save_config() {
+                tracing::warn!(error = %err, "Failed to persist dock_theme to config.toml");
+            }
         }
-        let _ = self.render_current(false);
+        if self.dock_enabled && self.is_window_shown {
+            let _ = self.render_current(false);
+        }
         tracing::info!(theme = self.theme.label(), "Updated Bottom Dock theme");
     }
 
@@ -2912,6 +3020,12 @@ impl FloatingDock {
                 self.reposition_control_center_tick();
                 DockAction::None
             }
+            DockEvent::ConfigPollTick => {
+                if !defer_heavy_poll && !self.has_active_animation() {
+                    return self.poll_and_reload_config(overlay_hwnd);
+                }
+                DockAction::None
+            }
             DockEvent::TaskbarCreated => {
                 sync_windows_taskbar(self.dock_enabled);
                 self.sync_taskbar_watchdog_timer();
@@ -3157,7 +3271,7 @@ impl FloatingDock {
                         }
                     };
                     if let Some(name) = unpinned_name {
-                        if let Err(err) = self.config.save(&mut self.config_path) {
+                        if let Err(err) = self.save_config() {
                             tracing::warn!(error = %err, "Failed to save config.toml after Unpin");
                         } else {
                             tracing::info!(name = %name, "Unpinned app from Bottom Dock");
@@ -3229,7 +3343,7 @@ impl FloatingDock {
                     if let Some(pin_entry) = new_pin {
                         let pin_name = pin_entry.name.clone();
                         if self.config.pin_app(pin_entry) {
-                            if let Err(err) = self.config.save(&mut self.config_path) {
+                            if let Err(err) = self.save_config() {
                                 tracing::warn!(error = %err, "Failed to save config.toml after Pin");
                             } else {
                                 tracing::info!(name = %pin_name, "Pinned app to Bottom Dock");
@@ -3771,7 +3885,7 @@ impl FloatingDock {
         }
 
         if config_healed {
-            if let Err(err) = self.config.save(&mut self.config_path) {
+            if let Err(err) = self.save_config() {
                 tracing::warn!(error = %err, "Failed to save auto-healed AUMID to config.toml");
             } else {
                 tracing::info!("Auto-healed missing AUMID in config.toml for pinned Store/MSIX app");
@@ -4709,6 +4823,7 @@ impl Drop for FloatingDock {
                 let _ = KillTimer(Some(hwnd), TIMER_ID_TASKBAR_WATCHDOG);
                 let _ = KillTimer(Some(hwnd), TIMER_ID_TASKBAR_PINS_SYNC);
                 let _ = KillTimer(Some(hwnd), TIMER_ID_CC_REPOSITION);
+                let _ = KillTimer(Some(hwnd), TIMER_ID_CONFIG_POLL);
             }
         }
 
@@ -5866,6 +5981,7 @@ unsafe extern "system" fn dock_wnd_proc(
                 TIMER_ID_TASKBAR_WATCHDOG => enforce_windows_taskbar_hidden(),
                 TIMER_ID_TASKBAR_PINS_SYNC => push_dock_event(DockEvent::TaskbarPinsSyncTick),
                 TIMER_ID_CC_REPOSITION => push_dock_event(DockEvent::ControlCenterRepositionTick),
+                TIMER_ID_CONFIG_POLL => push_dock_event(DockEvent::ConfigPollTick),
                 _ => {}
             }
             LRESULT(0)

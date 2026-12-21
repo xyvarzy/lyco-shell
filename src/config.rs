@@ -2,7 +2,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
@@ -215,6 +215,16 @@ impl AppConfig {
             "Could not write initial config.toml; running with in-memory defaults"
         );
         (default_cfg, target)
+    }
+
+    /// Reads and parses `config.toml` from `path` without modifying disk or panicking.
+    /// Intended for external live-reload polling (transient read/parse errors during writes
+    /// are returned as `Err` so the caller can retry on the next poll tick).
+    pub fn try_load_from_path(path: &Path) -> Result<Self, String> {
+        let contents = fs::read_to_string(path)
+            .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+        toml::from_str::<Self>(&contents)
+            .map_err(|err| format!("failed to parse {}: {err}", path.display()))
     }
 
     /// Saves this configuration to `preferred_path`, automatically falling back to
@@ -474,6 +484,11 @@ fn windows_taskbar_pins_dir() -> Option<PathBuf> {
             .join("User Pinned")
             .join("TaskBar"),
     )
+}
+
+/// Returns the last-modified timestamp of `path`, or `None` if unavailable.
+pub fn file_modified_time(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).ok()?.modified().ok()
 }
 
 /// Extracts the lowercase filename portion from a Windows or POSIX path (e.g. `"C:\Windows\explorer.exe"` -> `"explorer.exe"`).

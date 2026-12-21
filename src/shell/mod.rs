@@ -31,6 +31,7 @@ use crate::anim::{
 };
 use crate::win32::desktops::{self, VirtualDesktopState};
 use crate::win32::dock::{self, DockAction, FloatingDock};
+use crate::win32::tray::{self, SystemTray, TrayAction, TrayEvent};
 use crate::win32::enum_windows::{
     StagedWindow, activate_window, capture_foreground_outgoing_window,
     clamp_window_onto_visible_screen_if_offscreen, default_selected_index,
@@ -2181,6 +2182,7 @@ fn install_cleanup_panic_hook() {
         std::panic::set_hook(Box::new(move |panic_info| {
             let _ = restore_all_staged_windows();
             dock::emergency_restore_windows_taskbar();
+            tray::emergency_remove_tray_icon();
             prev_hook(panic_info);
         }));
     });
@@ -2785,6 +2787,7 @@ pub struct ShellApp {
     renderer: GpuRenderer,
     window: OverlayWindow,
     dock: FloatingDock,
+    tray: SystemTray,
     _com: ComGuard,
 }
 
@@ -2808,6 +2811,7 @@ impl ShellApp {
         let _ = renderer.render_frame(0.0, &[], &[], None, None, false)?;
 
         let dock = FloatingDock::create(window.hwnd())?;
+        let tray = SystemTray::create()?;
 
         let hotkeys = HotkeyGuard::register_all()?;
         let keyboard_hook = KeyboardHookGuard::install(window.hwnd())?;
@@ -2855,6 +2859,7 @@ impl ShellApp {
             renderer,
             window,
             dock,
+            tray,
             _com: com,
         })
     }
@@ -3066,6 +3071,7 @@ impl ShellApp {
 
         let _ = restore_all_staged_windows();
         dock::emergency_restore_windows_taskbar();
+        self.tray.remove();
         self.clear_overview_runtime_state();
         self.dual_swap = None;
         self.pop_in = None;
@@ -3211,14 +3217,44 @@ impl ShellApp {
                             let _ = self.sync_work_area_while_hidden();
                         }
                     }
+                    DockAction::ConfigDockEnabledChanged => {
+                        if self.controller.state() == OverlayState::Hidden {
+                            let _ = self.sync_work_area_while_hidden();
+                        }
+                    }
                     DockAction::QuitShell => {
                         dock::emergency_restore_windows_taskbar();
+                        self.tray.remove();
                         tracing::info!("Quit lyco-shell triggered from Bottom Dock context menu");
                         return Ok(false);
                     }
                     DockAction::None => {}
                 }
             }
+            PumpEvent::Tray(tray_event) => match tray_event {
+                TrayEvent::ContextMenu => {
+                    match self.tray.show_context_menu(self.dock.is_dock_enabled()) {
+                        TrayAction::OpenSettings => {
+                            tray::launch_settings_app();
+                        }
+                        TrayAction::ToggleDock => {
+                            let _ = self.dock.toggle_dock_enabled();
+                            if self.controller.state() == OverlayState::Hidden {
+                                let _ = self.sync_work_area_while_hidden();
+                            }
+                        }
+                        TrayAction::UnstuckWindows => {
+                            self.unstuck_all_windows();
+                        }
+                        TrayAction::Quit => {
+                            tracing::info!("Quit lyco-shell triggered from System Tray menu");
+                            self.tray.remove();
+                            return Ok(false);
+                        }
+                        TrayAction::None => {}
+                    }
+                }
+            },
             PumpEvent::Dispatched => {}
         }
         self.dock
@@ -5373,6 +5409,7 @@ impl Drop for ShellApp {
     fn drop(&mut self) {
         let _ = self.staged_windows.unstage_all();
         dock::emergency_restore_windows_taskbar();
+        self.tray.remove();
     }
 }
 

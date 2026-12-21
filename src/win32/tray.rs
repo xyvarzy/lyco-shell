@@ -1,0 +1,363 @@
+use std::collections::VecDeque;
+use std::mem::size_of;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{Mutex, Once};
+
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    GetCursorPos, HICON, HMENU, IDI_APPLICATION, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, PostMessageW, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW,
+    WS_OVERLAPPED,
+};
+use windows::core::{PCWSTR, w};
+
+const TRAY_CLASS_NAME: PCWSTR = w!("LycoShellSystemTrayWindow");
+const TRAY_ICON_ID: u32 = 1;
+const WM_TRAY_ICON: u32 = WM_APP + 101;
+const TRAY_TOOLTIP: &str = "lyco-shell";
+const SETTINGS_EXE_NAME: &str = "lyco-settings.exe";
+
+const CMD_OPEN_SETTINGS: usize = 1;
+const CMD_SHOW_DOCK: usize = 2;
+const CMD_UNSTUCK_WINDOWS: usize = 3;
+const CMD_QUIT: usize = 4;
+
+static REGISTER_TRAY_CLASS_ONCE: Once = Once::new();
+static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+static TRAY_HICON: AtomicIsize = AtomicIsize::new(0);
+static TRAY_ICON_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+static PENDING_TRAY_EVENTS: Mutex<VecDeque<TrayEvent>> = Mutex::new(VecDeque::new());
+
+/// Raw event posted by the System Tray window procedure to the main shell loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayEvent {
+    /// User right-clicked the `lyco-shell` System Tray icon.
+    ContextMenu,
+}
+
+/// High-level action selected by the user from the System Tray popup menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayAction {
+    None,
+    OpenSettings,
+    ToggleDock,
+    UnstuckWindows,
+    Quit,
+}
+
+/// Pops the next queued System Tray event for the main shell loop.
+pub fn pop_pending_event() -> Option<TrayEvent> {
+    PENDING_TRAY_EVENTS
+        .lock()
+        .ok()
+        .and_then(|mut queue| queue.pop_front())
+}
+
+fn push_tray_event(event: TrayEvent) {
+    if let Ok(mut queue) = PENDING_TRAY_EVENTS.lock() {
+        if queue.back().copied() == Some(event) {
+            return;
+        }
+        queue.push_back(event);
+    }
+}
+
+fn clear_pending_events() {
+    if let Ok(mut queue) = PENDING_TRAY_EVENTS.lock() {
+        queue.clear();
+    }
+}
+
+/// Idempotently removes the `lyco-shell` Notification Area icon (`NIM_DELETE`).
+/// Safe to invoke during normal shutdown, `Drop`, or from the panic hook.
+pub fn emergency_remove_tray_icon() {
+    if !TRAY_ICON_ACTIVE.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    let raw_hwnd = TRAY_HWND.load(Ordering::Acquire);
+    if raw_hwnd == 0 {
+        return;
+    }
+    let nid = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: HWND(raw_hwnd as *mut core::ffi::c_void),
+        uID: TRAY_ICON_ID,
+        ..Default::default()
+    };
+    // SAFETY: `nid` has valid `cbSize`, `hWnd`, and `uID` matching the prior `NIM_ADD`.
+    let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
+    tracing::debug!("Removed lyco-shell System Tray icon (NIM_DELETE)");
+}
+
+/// Launches `lyco-settings.exe` from the same folder as `lyco-shell.exe` via `explorer.exe`
+/// so the settings UI runs at normal Medium Integrity instead of inheriting `uiAccess="true"`.
+pub fn launch_settings_app() {
+    let settings_path = match std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|dir| dir.join(SETTINGS_EXE_NAME)))
+    {
+        Some(path) => path,
+        None => {
+            tracing::warn!("Could not resolve current_exe directory to launch lyco-settings.exe");
+            return;
+        }
+    };
+
+    if !settings_path.exists() {
+        tracing::warn!(
+            path = %settings_path.display(),
+            "lyco-settings.exe not found beside lyco-shell.exe; skipping launch"
+        );
+        return;
+    }
+
+    // Launch through `explorer.exe "<full_path>"` so `lyco-settings.exe` drops the
+    // `uiAccess="true"` token and runs in standard Medium Integrity (required for WebView2).
+    match Command::new("explorer.exe").arg(&settings_path).spawn() {
+        Ok(_) => {
+            tracing::info!(
+                path = %settings_path.display(),
+                "Launched lyco-settings.exe via explorer.exe"
+            );
+        }
+        Err(err) => {
+            tracing::warn!(
+                path = %settings_path.display(),
+                error = %err,
+                "Failed to launch lyco-settings.exe via explorer.exe"
+            );
+        }
+    }
+}
+
+/// Manages the persistent Windows Notification Area (`Shell_NotifyIconW`) icon and its
+/// top-level hidden message window (required to receive `TaskbarCreated` broadcasts).
+pub struct SystemTray {
+    hwnd: HWND,
+    hicon: HICON,
+}
+
+impl SystemTray {
+    pub fn create() -> Result<Self, String> {
+        let hmodule = unsafe { GetModuleHandleW(None) }
+            .map_err(|err| format!("GetModuleHandleW(SystemTray) failed: {err}"))?;
+        let hinstance = HINSTANCE::from(hmodule);
+
+        let mut class_err: Option<String> = None;
+        REGISTER_TRAY_CLASS_ONCE.call_once(|| {
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(tray_wnd_proc),
+                hInstance: hinstance,
+                lpszClassName: TRAY_CLASS_NAME,
+                ..Default::default()
+            };
+            if unsafe { RegisterClassExW(&wc) } == 0 {
+                class_err = Some("RegisterClassExW(SystemTray) returned 0".to_owned());
+            }
+        });
+        if let Some(err) = class_err {
+            return Err(err);
+        }
+
+        // Use a hidden top-level window (NOT `HWND_MESSAGE`) so Windows delivers the
+        // `TaskbarCreated` broadcast whenever `explorer.exe` restarts.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                TRAY_CLASS_NAME,
+                w!("lyco-shell tray"),
+                WS_OVERLAPPED,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(hinstance),
+                None,
+            )
+        }
+        .map_err(|err| format!("CreateWindowExW(SystemTray) failed: {err}"))?;
+
+        let msg_tc = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+        if msg_tc != 0 {
+            WM_TASKBAR_CREATED.store(msg_tc, Ordering::Release);
+        }
+
+        // Prefer embedded application icon (resource ID 1) if present; fall back to `IDI_APPLICATION`.
+        let hicon = unsafe { LoadIconW(Some(hinstance), PCWSTR(1 as *const u16)) }
+            .or_else(|_| unsafe { LoadIconW(None, IDI_APPLICATION) })
+            .unwrap_or_default();
+
+        TRAY_HWND.store(hwnd.0 as isize, Ordering::Release);
+        TRAY_HICON.store(hicon.0 as isize, Ordering::Release);
+
+        if register_notify_icon(hwnd, hicon) {
+            TRAY_ICON_ACTIVE.store(true, Ordering::SeqCst);
+            tracing::info!("Registered lyco-shell System Tray icon");
+        } else {
+            tracing::warn!("Shell_NotifyIconW(NIM_ADD) failed; will retry on TaskbarCreated");
+            // Still mark active so `TaskbarCreated` re-registers if Explorer was restarting.
+            TRAY_ICON_ACTIVE.store(true, Ordering::SeqCst);
+        }
+
+        Ok(Self { hwnd, hicon })
+    }
+
+    /// Removes the tray icon immediately (idempotent).
+    pub fn remove(&mut self) {
+        emergency_remove_tray_icon();
+    }
+
+    /// Displays the Win32 right-click popup menu at the current cursor position and returns
+    /// the selected [`TrayAction`].
+    pub fn show_context_menu(&self, dock_enabled: bool) -> TrayAction {
+        let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
+            return TrayAction::None;
+        };
+        let _menu_guard = TrayMenuGuard(hmenu);
+
+        let show_dock_flags = MF_STRING
+            | if dock_enabled {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+
+        unsafe {
+            let _ = AppendMenuW(hmenu, MF_STRING, CMD_OPEN_SETTINGS, w!("Open Settings"));
+            let _ = AppendMenuW(hmenu, show_dock_flags, CMD_SHOW_DOCK, w!("Show Dock"));
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                CMD_UNSTUCK_WINDOWS,
+                w!("Unstuck Windows"),
+            );
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(hmenu, MF_STRING, CMD_QUIT, w!("Quit"));
+        }
+
+        let mut pt = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut pt) };
+
+        // Standard Win32 System Tray popup pattern: `SetForegroundWindow` before
+        // `TrackPopupMenu` and `PostMessageW(WM_NULL)` after so clicking outside dismisses it.
+        unsafe {
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+        let flags = TPM_RETURNCMD
+            | TPM_LEFTALIGN
+            | TPM_BOTTOMALIGN
+            | TPM_NONOTIFY
+            | TPM_RIGHTBUTTON;
+        let cmd = unsafe { TrackPopupMenu(hmenu, flags, pt.x, pt.y, Some(0), self.hwnd, None) }.0
+            as usize;
+        unsafe {
+            let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        }
+
+        match cmd {
+            CMD_OPEN_SETTINGS => TrayAction::OpenSettings,
+            CMD_SHOW_DOCK => TrayAction::ToggleDock,
+            CMD_UNSTUCK_WINDOWS => TrayAction::UnstuckWindows,
+            CMD_QUIT => TrayAction::Quit,
+            _ => TrayAction::None,
+        }
+    }
+}
+
+impl Drop for SystemTray {
+    fn drop(&mut self) {
+        clear_pending_events();
+        emergency_remove_tray_icon();
+        TRAY_HWND.store(0, Ordering::Release);
+        TRAY_HICON.store(0, Ordering::Release);
+        let _ = self.hicon;
+
+        if !self.hwnd.is_invalid() {
+            if let Err(err) = unsafe { DestroyWindow(self.hwnd) } {
+                tracing::warn!(
+                    error = %err,
+                    "DestroyWindow(SystemTray) returned an error during cleanup"
+                );
+            }
+        }
+    }
+}
+
+fn register_notify_icon(hwnd: HWND, hicon: HICON) -> bool {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_TRAY_ICON,
+        hIcon: hicon,
+        ..Default::default()
+    };
+
+    for (dst, src) in nid.szTip.iter_mut().zip(TRAY_TOOLTIP.encode_utf16()) {
+        *dst = src;
+    }
+
+    // SAFETY: `nid` is properly sized and initialized for `NIM_ADD`.
+    unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool()
+}
+
+struct TrayMenuGuard(HMENU);
+
+impl Drop for TrayMenuGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            let _ = unsafe { DestroyMenu(self.0) };
+        }
+    }
+}
+
+unsafe extern "system" fn tray_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_TRAY_ICON => {
+            let mouse_msg = (lparam.0 & 0xFFFF) as u32;
+            if mouse_msg == WM_RBUTTONUP || mouse_msg == WM_CONTEXTMENU {
+                push_tray_event(TrayEvent::ContextMenu);
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            emergency_remove_tray_icon();
+            LRESULT(0)
+        }
+        other => {
+            let taskbar_created = WM_TASKBAR_CREATED.load(Ordering::Acquire);
+            if taskbar_created != 0 && other == taskbar_created {
+                if TRAY_ICON_ACTIVE.load(Ordering::Acquire) {
+                    let raw_icon = TRAY_HICON.load(Ordering::Acquire);
+                    let hicon = HICON(raw_icon as *mut core::ffi::c_void);
+                    if register_notify_icon(hwnd, hicon) {
+                        tracing::info!(
+                            "Re-registered lyco-shell System Tray icon after TaskbarCreated"
+                        );
+                    }
+                }
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+    }
+}

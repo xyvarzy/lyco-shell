@@ -78,8 +78,9 @@ fn init_logging() {
 /// and backtrace through `tracing` so crashes are persisted in `lyco-shell.log`.
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|panic_info| {
-        // Emergency cleanup: always restore native Windows Taskbar if hidden.
+        // Emergency cleanup: always restore native Windows Taskbar if hidden and remove tray icon.
         win32::dock::emergency_restore_windows_taskbar();
+        win32::tray::emergency_remove_tray_icon();
 
         let payload = if let Some(msg) = panic_info.payload().downcast_ref::<&str>() {
             *msg
