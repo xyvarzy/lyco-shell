@@ -21,6 +21,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
 WizardStyle=modern
+SetupIconFile=..\assets\icons\lyco-shell.ico
 UninstallDisplayIcon={app}\lyco-shell.exe
 
 [Languages]
