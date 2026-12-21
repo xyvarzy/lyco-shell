@@ -461,6 +461,13 @@ pub fn emergency_restore_windows_taskbar() {
 /// Opens the native Windows Start Menu by sending a `VK_LWIN` press & release via `SendInput`
 /// tagged with `LYCO_INJECTED_TAG` so `lyco-shell`'s `WH_KEYBOARD_LL` hook lets it pass straight through.
 pub fn open_windows_start_menu() {
+    if crate::win32::enum_windows::is_foreground_fullscreen_game_or_elevated() {
+        tracing::debug!(
+            "Suppressed Start Menu SendInput while foreground is a fullscreen game or elevated process"
+        );
+        return;
+    }
+
     let make = |flags: KEYBD_EVENT_FLAGS| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -549,21 +556,23 @@ fn try_close_windows_hidden_icons_if_open() -> bool {
         return false;
     };
 
-    let make = |flags: KEYBD_EVENT_FLAGS| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: VK_ESCAPE,
-                wScan: 0,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: LYCO_INJECTED_TAG,
+    if !crate::win32::enum_windows::is_foreground_fullscreen_game_or_elevated() {
+        let make = |flags: KEYBD_EVENT_FLAGS| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_ESCAPE,
+                    wScan: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: LYCO_INJECTED_TAG,
+                },
             },
-        },
-    };
-    let inputs = [make(KEYBD_EVENT_FLAGS(0)), make(KEYEVENTF_KEYUP)];
-    // SAFETY: `inputs` is a valid contiguous stack array of `INPUT` structs.
-    let _ = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+        };
+        let inputs = [make(KEYBD_EVENT_FLAGS(0)), make(KEYEVENTF_KEYUP)];
+        // SAFETY: `inputs` is a valid contiguous stack array of `INPUT` structs.
+        let _ = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+    }
 
     if unsafe { GetForegroundWindow() } != overflow_hwnd {
         let _ = unsafe { PostMessageW(Some(overflow_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };

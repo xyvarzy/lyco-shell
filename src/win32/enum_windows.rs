@@ -3,7 +3,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_TRANSITIONS_FORCEDISABLED,
     DwmGetWindowAttribute, DwmSetWindowAttribute,
@@ -11,16 +11,18 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow,
-    GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SPI_GETWORKAREA, SW_RESTORE, SW_SHOWMAXIMIZED, SWP_NOACTIVATE, SWP_NOSIZE,
-    SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetWindowPlacement,
-    SetWindowPos, ShowWindow, SystemParametersInfoW, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
-    WS_EX_TOOLWINDOW,
+    BringWindowToTop, EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
+    GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowPlacement,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, IsZoomed, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETWORKAREA, SW_RESTORE, SW_SHOWMAXIMIZED,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SetForegroundWindow, SetWindowPlacement, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_EX_TOOLWINDOW, WS_THICKFRAME,
 };
 use windows::core::BOOL;
 
@@ -251,6 +253,14 @@ pub fn clamp_window_onto_visible_screen_if_offscreen(hwnd: HWND) {
     if window_pid != 0 && window_pid == std::process::id() {
         return;
     }
+    // Hands-off protection: never move or clamp fullscreen games or elevated processes.
+    if is_fullscreen_game_or_elevated(hwnd) {
+        tracing::debug!(
+            ?hwnd,
+            "Skipping off-screen clamp for protected fullscreen game / elevated window"
+        );
+        return;
+    }
 
     let mut rect = RECT::default();
     if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err()
@@ -331,9 +341,12 @@ pub fn clamp_window_onto_visible_screen_if_offscreen(hwnd: HWND) {
 }
 
 /// Temporarily disables or re-enables DWM minimize/restore transition animations on `hwnd`
-/// via `DWMWA_TRANSITIONS_FORCEDISABLED`. Silently ignores errors (e.g. closed or unsupported windows).
+/// via `DWMWA_TRANSITIONS_FORCEDISABLED` (no-op for fullscreen games or elevated processes).
 pub fn set_dwm_transitions_disabled(hwnd: HWND, disabled: bool) {
-    if hwnd.is_invalid() || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+    if hwnd.is_invalid()
+        || !unsafe { IsWindow(Some(hwnd)) }.as_bool()
+        || is_fullscreen_game_or_elevated(hwnd)
+    {
         return;
     }
     let val = BOOL(i32::from(disabled));
@@ -346,6 +359,172 @@ pub fn set_dwm_transitions_disabled(hwnd: HWND, disabled: bool) {
             size_of::<BOOL>() as u32,
         )
     };
+}
+
+/// RAII guard for Win32 kernel `HANDLE`s (`OpenProcess` / `OpenProcessToken`).
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: Closes a handle owned exclusively by this guard.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Returns `true` when Windows reports an active exclusive Direct3D fullscreen application
+/// (`SHQueryUserNotificationState() == QUNS_RUNNING_D3D_FULL_SCREEN`).
+pub fn is_d3d_fullscreen_active() -> bool {
+    // SAFETY: Read-only Shell query for current user notification / fullscreen state.
+    unsafe { SHQueryUserNotificationState() }
+        .is_ok_and(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN)
+}
+
+/// Returns `true` when `hwnd` is a borderless/exclusive fullscreen window covering its entire
+/// monitor (`rcMonitor`) without `WS_CAPTION` / `WS_THICKFRAME` (excluding desktop/Explorer).
+fn is_fullscreen_game_window(hwnd: HWND) -> bool {
+    if hwnd.is_invalid()
+        || !unsafe { IsWindow(Some(hwnd)) }.as_bool()
+        || !unsafe { IsWindowVisible(hwnd) }.as_bool()
+        || unsafe { IsIconic(hwnd) }.as_bool()
+    {
+        return false;
+    }
+
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid != 0 && pid == std::process::id() {
+        return false;
+    }
+
+    let class_name = read_window_class(hwnd);
+    if is_excluded_shell_or_system_class(&class_name, "")
+        || class_name.eq_ignore_ascii_case("CabinetWClass")
+    {
+        return false;
+    }
+
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    let is_borderless = (style & WS_CAPTION.0) == 0 && (style & WS_THICKFRAME.0) == 0;
+    if !is_borderless {
+        return false;
+    }
+
+    let mut win_rc = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut win_rc) }.is_err() {
+        return false;
+    }
+
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
+        return false;
+    }
+
+    let mon = mi.rcMonitor;
+    win_rc.left <= mon.left
+        && win_rc.top <= mon.top
+        && win_rc.right >= mon.right
+        && win_rc.bottom >= mon.bottom
+}
+
+/// Returns `true` when `hwnd`'s owning process is elevated (Administrator) or inaccessible
+/// (`ERROR_ACCESS_DENIED` under `PROCESS_QUERY_LIMITED_INFORMATION` / `TOKEN_QUERY`), such as
+/// anti-cheat protected games or elevated system tools.
+fn is_process_elevated_or_inaccessible(hwnd: HWND) -> bool {
+    let mut pid: u32 = 0;
+    // SAFETY: Read-only query for owning process ID.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+
+    // SAFETY: Minimal read-only access right (`PROCESS_QUERY_LIMITED_INFORMATION`).
+    let Ok(proc_handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+    else {
+        // `ERROR_ACCESS_DENIED` on anti-cheat/protected/elevated process -> treat as protected.
+        return true;
+    };
+    let _proc_guard = OwnedHandle(proc_handle);
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ELEVATION_CLASS: u32 = 20;
+
+    windows::core::link!("advapi32.dll" "system" fn OpenProcessToken(
+        processhandle: HANDLE,
+        desiredaccess: u32,
+        tokenhandle: *mut HANDLE,
+    ) -> BOOL);
+    windows::core::link!("advapi32.dll" "system" fn GetTokenInformation(
+        tokenhandle: HANDLE,
+        tokeninformationclass: u32,
+        tokeninformation: *mut c_void,
+        tokeninformationlength: u32,
+        returnlength: *mut u32,
+    ) -> BOOL);
+
+    let mut token = HANDLE::default();
+    // SAFETY: Read-only token query on `proc_handle`.
+    if !unsafe { OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token) }.as_bool() {
+        return true;
+    }
+    let _token_guard = OwnedHandle(token);
+
+    let mut token_is_elevated: u32 = 0;
+    let mut ret_len: u32 = 0;
+    // SAFETY: `token_is_elevated` matches `TOKEN_ELEVATION` (`DWORD TokenIsElevated`, 4 bytes).
+    if !unsafe {
+        GetTokenInformation(
+            token,
+            TOKEN_ELEVATION_CLASS,
+            (&mut token_is_elevated as *mut u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+            &mut ret_len,
+        )
+    }
+    .as_bool()
+    {
+        return false;
+    }
+
+    token_is_elevated != 0
+}
+
+/// Anti-cheat-safe read-only/hands-off classifier:
+/// Returns `true` if `hwnd` is a fullscreen borderless/D3D game window OR belongs to an
+/// elevated / access-denied process. `lyco-shell` must never inject `SendInput`, modify styles,
+/// hide, move, or resize such windows.
+pub fn is_fullscreen_game_or_elevated(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    if is_fullscreen_game_window(hwnd) {
+        return true;
+    }
+    if is_process_elevated_or_inaccessible(hwnd) {
+        return true;
+    }
+    (unsafe { GetForegroundWindow() }) == hwnd && is_d3d_fullscreen_active()
+}
+
+/// Returns `true` when the current foreground window is a fullscreen game or elevated process
+/// (or exclusive D3D fullscreen is active). Used to suppress synthetic `SendInput` calls.
+pub fn is_foreground_fullscreen_game_or_elevated() -> bool {
+    if is_d3d_fullscreen_active() {
+        return true;
+    }
+    let fg = unsafe { GetForegroundWindow() };
+    !fg.is_invalid() && is_fullscreen_game_or_elevated(fg)
 }
 
 /// Saved original geometry and maximize state of a window parked off-screen by Stage Manager.
@@ -399,6 +578,14 @@ pub fn stage_window_offscreen(
         GetWindowThreadProcessId(hwnd, Some(&mut window_pid));
     }
     if window_pid != 0 && window_pid == std::process::id() {
+        return;
+    }
+    // Hands-off protection: never move, hide, or stage fullscreen games or elevated processes.
+    if is_fullscreen_game_or_elevated(hwnd) {
+        tracing::debug!(
+            ?hwnd,
+            "Skipping off-screen staging for protected fullscreen game / elevated window"
+        );
         return;
     }
 

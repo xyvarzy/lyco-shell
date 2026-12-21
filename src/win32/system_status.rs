@@ -511,7 +511,15 @@ fn make_key_input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     }
 }
 
-fn send_win_chord(vk: VIRTUAL_KEY) {
+fn send_win_chord(vk: VIRTUAL_KEY) -> bool {
+    if crate::win32::enum_windows::is_foreground_fullscreen_game_or_elevated() {
+        tracing::debug!(
+            vk = vk.0,
+            "Suppressed system status SendInput while foreground is a fullscreen game or elevated process"
+        );
+        return false;
+    }
+
     let inputs = [
         make_key_input(VK_LWIN, KEYEVENTF_EXTENDEDKEY),
         make_key_input(vk, KEYBD_EVENT_FLAGS(0)),
@@ -528,28 +536,36 @@ fn send_win_chord(vk: VIRTUAL_KEY) {
             "SendInput did not inject all Win+key events"
         );
     }
+    true
 }
 
 /// Opens Windows 11 Quick Settings (`Win + A`) via `SendInput`.
 pub fn open_windows_quick_settings() {
-    send_win_chord(VK_A);
-    tracing::debug!("Triggered Windows Quick Settings via SendInput (Win+A)");
+    if send_win_chord(VK_A) {
+        tracing::debug!("Triggered Windows Quick Settings via SendInput (Win+A)");
+    }
 }
 
 /// Opens Windows 11 Notification Center (`Win + N`) via `SendInput`.
 pub fn open_windows_notification_center() {
-    send_win_chord(VK_N);
-    tracing::debug!("Triggered Windows Notification Center via SendInput (Win+N)");
+    if send_win_chord(VK_N) {
+        tracing::debug!("Triggered Windows Notification Center via SendInput (Win+N)");
+    }
 }
 
 /// Triggers the native Windows Hidden Icons tray overflow (`Win + B`, then `Enter`)
 /// on a short detached helper thread so the UI message pump never blocks during the brief gap.
 pub fn open_windows_hidden_icons_tray() {
-    send_win_chord(VK_B);
+    if !send_win_chord(VK_B) {
+        return;
+    }
     let _ = thread::Builder::new()
         .name("lyco-tray-overflow".to_owned())
         .spawn(|| {
             thread::sleep(Duration::from_millis(60));
+            if crate::win32::enum_windows::is_foreground_fullscreen_game_or_elevated() {
+                return;
+            }
             let enter = [
                 make_key_input(VK_RETURN, KEYBD_EVENT_FLAGS(0)),
                 make_key_input(VK_RETURN, KEYEVENTF_KEYUP),

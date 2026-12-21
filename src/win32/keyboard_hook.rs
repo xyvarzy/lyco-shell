@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-    KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_LMENU, VK_LWIN,
-    VK_MENU, VK_RIGHT, VK_RMENU, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+    VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_LMENU, VK_LWIN, VK_MENU, VK_RIGHT, VK_RMENU,
+    VK_RWIN, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_INJECTED, PostMessageW,
@@ -164,6 +164,9 @@ struct HookKeyInput {
     flags: u32,
     extra_info: usize,
     shift_down: bool,
+    async_lwin_down: bool,
+    async_rwin_down: bool,
+    async_alt_down: bool,
     ctrl_down_with_shift: bool,
 }
 
@@ -302,13 +305,20 @@ fn evaluate_hook_key(state: &mut HookSessionState, input: HookKeyInput) -> HookD
         return HookDecision::PASS;
     }
 
-    let alt_held = (input.flags & LLKHF_ALTDOWN.0) != 0 || state.alt_down;
-    let win_held = state.lwin_down || state.rwin_down;
+    let alt_held = (input.flags & LLKHF_ALTDOWN.0) != 0 || state.alt_down || input.async_alt_down;
+    let win_held =
+        state.lwin_down || state.rwin_down || input.async_lwin_down || input.async_rwin_down;
 
     if input.vk_code == u32::from(VK_TAB.0) {
         // 1. Native `Win + Tab` (or 3-finger Precision Touchpad swipe up): toggle Overview,
         //    swallow Tab keydown + paired keyup, ignore auto-repeat, and inject `0xE8` mask key.
         if is_keydown && win_held && !alt_held {
+            if input.async_lwin_down {
+                state.lwin_down = true;
+            }
+            if input.async_rwin_down {
+                state.rwin_down = true;
+            }
             if !state.win_tab_swallow_up {
                 state.win_tab_swallow_up = true;
                 return HookDecision {
@@ -335,6 +345,9 @@ fn evaluate_hook_key(state: &mut HookSessionState, input: HookKeyInput) -> HookD
 
         // 2. `Alt + Tab` / `Alt + Shift + Tab` (or 3-finger horizontal swipe): step Floating Dock.
         if is_keydown && alt_held && !input.ctrl_down_with_shift {
+            if input.async_alt_down {
+                state.alt_down = true;
+            }
             state.overlay_active = true;
             state.commit_on_alt_release = true;
             return HookDecision {
@@ -386,24 +399,25 @@ fn evaluate_hook_key(state: &mut HookSessionState, input: HookKeyInput) -> HookD
     HookDecision::PASS
 }
 
-/// Injects an unassigned dummy key (`0xE8`) tagged with [`LYCO_INJECTED_TAG`] so Windows sees
-/// that `Win` was used in a shortcut chord and does not open Start Menu when `Win` is released.
+/// Injects a single unassigned mask key (`0xFF`, `KEYEVENTF_KEYUP`) tagged with
+/// [`LYCO_INJECTED_TAG`] exclusively when `Win+Tab` is swallowed, so Windows sees that `Win`
+/// was used in a chord and does not flash Start Menu / Search when `LWin`/`RWin` is released
+/// (including when the foreground window is a fullscreen game or elevated process).
 fn inject_win_mask_key() {
-    const VK_WIN_MASK: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
-    let make = |flags: KEYBD_EVENT_FLAGS| INPUT {
+    const VK_WIN_MASK: VIRTUAL_KEY = VIRTUAL_KEY(0xFF);
+    let inputs = [INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: VK_WIN_MASK,
                 wScan: 0,
-                dwFlags: flags,
+                dwFlags: KEYEVENTF_KEYUP,
                 time: 0,
                 dwExtraInfo: LYCO_INJECTED_TAG,
             },
         },
-    };
-    let inputs = [make(KEYBD_EVENT_FLAGS(0)), make(KEYEVENTF_KEYUP)];
-    // SAFETY: `inputs` is a valid contiguous stack array of `INPUT` structs.
+    }];
+    // SAFETY: `inputs` is a valid contiguous stack array of 1 `INPUT` struct.
     let _ = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
 }
 
@@ -470,14 +484,24 @@ unsafe extern "system" fn low_level_keyboard_proc(
             commit_on_alt_release: COMMIT_ON_ALT_RELEASE.load(Ordering::Acquire),
         };
 
-        // Only query `GetAsyncKeyState(VK_SHIFT)` when `VK_TAB` is pressed to keep every other
-        // keystroke on the system as close to zero cost as possible.
-        let shift_down = if kb.vkCode == u32::from(VK_TAB.0) {
-            // SAFETY: Single Win32 key state bit read.
-            unsafe { GetAsyncKeyState(i32::from(VK_SHIFT.0)) < 0 }
-        } else {
-            false
-        };
+        // Only query `GetAsyncKeyState` when `VK_TAB` is pressed to keep every other
+        // keystroke on the system as close to zero cost as possible, while still catching
+        // `Win+Tab` / `Alt+Tab` / 3-finger touchpad gestures even if a modifier keydown was
+        // missed during a fullscreen game focus transition.
+        let (shift_down, async_lwin_down, async_rwin_down, async_alt_down) =
+            if kb.vkCode == u32::from(VK_TAB.0) {
+                // SAFETY: Read-only Win32 key state bit queries.
+                unsafe {
+                    (
+                        GetAsyncKeyState(i32::from(VK_SHIFT.0)) < 0,
+                        GetAsyncKeyState(i32::from(VK_LWIN.0)) < 0,
+                        GetAsyncKeyState(i32::from(VK_RWIN.0)) < 0,
+                        GetAsyncKeyState(i32::from(VK_MENU.0)) < 0,
+                    )
+                }
+            } else {
+                (false, false, false, false)
+            };
 
         let decision = evaluate_hook_key(
             &mut session,
@@ -487,6 +511,9 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 flags: kb.flags.0,
                 extra_info: kb.dwExtraInfo,
                 shift_down,
+                async_lwin_down,
+                async_rwin_down,
+                async_alt_down,
                 ctrl_down_with_shift: false,
             },
         );
@@ -544,6 +571,9 @@ mod tests {
             flags,
             extra_info: 0,
             shift_down: false,
+            async_lwin_down: false,
+            async_rwin_down: false,
+            async_alt_down: false,
             ctrl_down_with_shift: false,
         }
     }
@@ -716,5 +746,19 @@ mod tests {
         let rwin_down = evaluate_hook_key(&mut state, key(WM_KEYDOWN, VK_RWIN, 0));
         assert_eq!(rwin_down.post_event, None);
         assert!(rwin_down.swallow_key);
+    }
+
+    #[test]
+    fn intercepts_win_tab_via_async_key_state_even_if_win_keydown_was_missed() {
+        let mut state = HookSessionState::default();
+        let mut tab_down = key(WM_KEYDOWN, VK_TAB, LLKHF_INJECTED.0);
+        tab_down.async_lwin_down = true;
+
+        let decision = evaluate_hook_key(&mut state, tab_down);
+        assert_eq!(decision.post_event, Some(SwitcherEvent::OverviewToggle));
+        assert!(decision.swallow_key);
+        assert!(decision.inject_win_mask);
+        assert!(state.lwin_down);
+        assert!(state.win_tab_swallow_up);
     }
 }

@@ -334,6 +334,14 @@ fn make_key_input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
 }
 
 fn send_win_ctrl_chord(key: VIRTUAL_KEY, key_extended: bool) {
+    if crate::win32::enum_windows::is_foreground_fullscreen_game_or_elevated() {
+        tracing::debug!(
+            vk = key.0,
+            "Suppressed Virtual Desktop SendInput while foreground is a fullscreen game or elevated process"
+        );
+        return;
+    }
+
     let key_down_flags = if key_extended {
         KEYEVENTF_EXTENDEDKEY
     } else {

@@ -28,8 +28,8 @@ use crate::win32::dock::{self, DockAction, FloatingDock};
 use crate::win32::enum_windows::{
     StagedWindow, activate_window, capture_foreground_outgoing_window,
     clamp_window_onto_visible_screen_if_offscreen, default_selected_index,
-    enumerate_switcher_windows, get_window_target_rect, set_dwm_transitions_disabled,
-    stage_window_offscreen, unstage_all_windows, unstage_window,
+    enumerate_switcher_windows, get_window_target_rect, is_fullscreen_game_or_elevated,
+    set_dwm_transitions_disabled, stage_window_offscreen, unstage_all_windows, unstage_window,
 };
 use crate::win32::hotkey::{HotkeyAction, HotkeyGuard, OverviewNavHotkeysGuard};
 use crate::win32::keyboard_hook::{self, KeyboardHookGuard, SwitcherEvent};
@@ -2812,8 +2812,12 @@ impl ShellApp {
             return Ok(());
         }
 
-        // 2. Stage Manager Mode ON: route directly into `lyco-shell`'s Stage-Manager Dual-Swap path.
-        if self.stage_manager_enabled && self.controller.state() == OverlayState::Hidden {
+        // 2. Stage Manager Mode ON: route directly into `lyco-shell`'s Stage-Manager Dual-Swap path
+        //    (skip for protected fullscreen games / elevated windows — focus directly instead).
+        if self.stage_manager_enabled
+            && self.controller.state() == OverlayState::Hidden
+            && !is_fullscreen_game_or_elevated(target_hwnd)
+        {
             self.sync_work_area_while_hidden()?;
             let (base_sizes, card_ids, out_id) = self.capture_and_populate_strip();
             if let Some(incoming_idx) = card_ids
@@ -3211,11 +3215,28 @@ impl ShellApp {
                 incoming_index,
                 was_idle,
             } => {
-                if !was_idle && self.perf_tracker.as_ref().is_some_and(|t| t.frame_count > 0) {
-                    self.finish_vsync_segment("handed_off_to_pop_in", last_frame_time);
+                let protected_target = self
+                    .cards
+                    .get(incoming_index)
+                    .is_some_and(|c| is_fullscreen_game_or_elevated(c.entry.hwnd));
+                if protected_target {
+                    tracing::debug!(
+                        incoming_index,
+                        "Skipping Pop-In for protected fullscreen game / elevated window; focusing directly"
+                    );
+                    if !was_idle && self.perf_tracker.as_ref().is_some_and(|t| t.frame_count > 0) {
+                        self.finish_vsync_segment("protected_direct_activate", last_frame_time);
+                    }
+                    self.controller.abort_transition_to_closing();
+                    self.activate_card_at(Some(incoming_index));
+                    self.begin_vsync_segment("strip_close", last_frame_time);
+                } else {
+                    if !was_idle && self.perf_tracker.as_ref().is_some_and(|t| t.frame_count > 0) {
+                        self.finish_vsync_segment("handed_off_to_pop_in", last_frame_time);
+                    }
+                    self.start_pop_in_session(incoming_index)?;
+                    self.begin_vsync_segment("pop_in", last_frame_time);
                 }
-                self.start_pop_in_session(incoming_index)?;
-                self.begin_vsync_segment("pop_in", last_frame_time);
             }
             CommitOutcome::BeginDualSwap {
                 incoming_index,
@@ -3402,6 +3423,15 @@ impl ShellApp {
             .get(incoming_index)
             .map(|c| (c.entry.hwnd, c.entry.is_minimized))
             .ok_or_else(|| "invalid incoming_index for Dual-Swap".to_owned())?;
+        // Hands-off protection: when switching to a fullscreen game or elevated window,
+        // skip Stage Manager Dual-Swap and switch focus directly without touching styles/bounds.
+        if is_fullscreen_game_or_elevated(incoming_hwnd) {
+            tracing::debug!(
+                ?incoming_hwnd,
+                "Skipping Stage-Manager Dual-Swap for protected fullscreen game / elevated target"
+            );
+            return Ok(false);
+        }
         // Animate `incoming_hwnd` ONLY when it is currently staged off-screen or minimized.
         // If it is already visible on the desktop, leave the real window untouched and animate
         // only outgoing windows flying to the left strip.
@@ -3412,8 +3442,8 @@ impl ShellApp {
 
         let dest_hwnd = self.window.hwnd();
 
-        // Collect ALL visible, non-minimized, non-staged desktop windows besides `incoming_hwnd`
-        // in front-to-back Z-order from `EnumWindows`.
+        // Collect ALL visible, non-minimized, non-staged, non-protected desktop windows besides
+        // `incoming_hwnd` in front-to-back Z-order from `EnumWindows`.
         let mut outgoing_hwnds: Vec<HWND> = enumerate_switcher_windows(dest_hwnd)
             .into_iter()
             .filter(|entry| {
@@ -3421,6 +3451,7 @@ impl ShellApp {
                     && !entry.is_minimized
                     && !unsafe { IsIconic(entry.hwnd) }.as_bool()
                     && self.staged_windows.get_rect(entry.hwnd).is_none()
+                    && !is_fullscreen_game_or_elevated(entry.hwnd)
             })
             .map(|entry| entry.hwnd)
             .collect();
@@ -3430,6 +3461,7 @@ impl ShellApp {
                 if fg_hwnd != incoming_hwnd
                     && !unsafe { IsIconic(fg_hwnd) }.as_bool()
                     && self.staged_windows.get_rect(fg_hwnd).is_none()
+                    && !is_fullscreen_game_or_elevated(fg_hwnd)
                 {
                     outgoing_hwnds.push(fg_hwnd);
                 }
@@ -4219,8 +4251,14 @@ impl ShellApp {
         for idx in 0..count {
             let item = &self.overview_items_buf[idx];
             let start_meta = &self.overview_starts[idx];
-            let should_stage_old =
-                self.stage_manager_enabled && idx != incoming_index && !start_meta.is_offscreen_or_minimized;
+            let is_protected = self
+                .cards
+                .get(idx)
+                .is_some_and(|c| is_fullscreen_game_or_elevated(c.entry.hwnd));
+            let should_stage_old = self.stage_manager_enabled
+                && idx != incoming_index
+                && !start_meta.is_offscreen_or_minimized
+                && !is_protected;
             if should_stage_old {
                 if let Some(card) = self.cards.get(idx) {
                     stage_old_siblings_hwnds.push(card.entry.hwnd);
