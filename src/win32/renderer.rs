@@ -48,9 +48,9 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
 };
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICFormatConverter,
-    IWICImagingFactory, IWICPalette, WICBitmapDitherTypeNone, WICBitmapPaletteTypeMedianCut,
-    WICDecodeMetadataCacheOnDemand,
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapScaler, IWICBitmapSource,
+    IWICFormatConverter, IWICImagingFactory, IWICPalette, WICBitmapDitherTypeNone,
+    WICBitmapInterpolationModeFant, WICBitmapPaletteTypeMedianCut, WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
@@ -59,9 +59,10 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, GCLP_HICON, GetClassLongPtrW, GetWindowThreadProcessId, HICON, ICON_BIG,
-    ICON_SMALL2, SMTO_ABORTIFHUNG, SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SendMessageTimeoutW, SystemParametersInfoW, WM_GETICON,
+    DestroyIcon, GCLP_HICON, GetClassLongPtrW, GetSystemMetrics, GetWindowThreadProcessId, HICON,
+    ICON_BIG, ICON_SMALL2, IsWindow, SM_CXSCREEN, SM_CYSCREEN, SMTO_ABORTIFHUNG,
+    SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageTimeoutW,
+    SystemParametersInfoW, WM_GETICON,
 };
 use windows::core::{BOOL, Interface, PCWSTR, PWSTR, w};
 
@@ -506,8 +507,7 @@ impl GpuRenderer {
                 Quality: 0,
             },
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            // Triple-buffered flip queue prevents DXGI backbuffer starvation on 120/144/240Hz DWM pipelines.
-            BufferCount: 3,
+            BufferCount: 2,
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
             AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
@@ -728,7 +728,10 @@ impl GpuRenderer {
             return;
         };
 
-        match load_wallpaper_bitmap_wic(&self.d2d_context, &path) {
+        let screen_w = (unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1) as u32).max(self.width_px);
+        let screen_h = (unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(1) as u32).max(self.height_px);
+
+        match load_wallpaper_bitmap_wic(&self.d2d_context, &path, screen_w, screen_h) {
             Ok((bitmap, brush)) => {
                 tracing::info!(path = %path, "Loaded and cached Windows desktop wallpaper for Overview");
                 self.wallpaper_bitmap = Some(bitmap);
@@ -747,7 +750,12 @@ impl GpuRenderer {
     /// Extracts and caches `ID2D1Bitmap1` application icons (via `WM_GETICON` -> `GCLP_HICON` ->
     /// `SHGetFileInfoW` -> WIC `CreateBitmapFromHICON`) for all `hwnds` not yet present in cache.
     pub fn warm_window_icons(&mut self, hwnds: &[HWND]) {
-        // Keep cache bounded by pruning closed HWNDs when it grows large.
+        // Always evict closed HWNDs immediately so `ID2D1Bitmap1` textures never accumulate;
+        // if cache still exceeds 64 live windows, trim strictly to the current active `hwnds` set.
+        self.icon_cache.retain(|&key, _| {
+            hwnds.iter().any(|h| (h.0 as isize) == key)
+                || unsafe { IsWindow(Some(HWND(key as *mut c_void))) }.as_bool()
+        });
         if self.icon_cache.len() > 64 {
             self.icon_cache
                 .retain(|&key, _| hwnds.iter().any(|h| (h.0 as isize) == key));
@@ -2868,13 +2876,19 @@ fn resolve_desktop_wallpaper_path() -> Option<String> {
     None
 }
 
-/// Decodes a wallpaper image file with WIC (`GUID_WICPixelFormat32bppPBGRA`) and uploads it
-/// to Direct2D as a cached `ID2D1Bitmap1` + `ID2D1BitmapBrush1`.
+/// Decodes a wallpaper image file with WIC (`GUID_WICPixelFormat32bppPBGRA`), downscaling
+/// oversized sources (e.g. 4K/8K) via `IWICBitmapScaler` (`WICBitmapInterpolationModeFant`) to
+/// cover `(target_w_px, target_h_px)` without upscaling smaller images, and uploads it to
+/// Direct2D as a cached `ID2D1Bitmap1` + `ID2D1BitmapBrush1`.
 fn load_wallpaper_bitmap_wic(
     d2d_context: &ID2D1DeviceContext,
     path: &str,
+    target_w_px: u32,
+    target_h_px: u32,
 ) -> Result<(ID2D1Bitmap1, ID2D1BitmapBrush1), String> {
     let path_wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let target_w = target_w_px.max(1);
+    let target_h = target_h_px.max(1);
 
     // SAFETY: COM is initialized on the main UI thread via `ComGuard`; all WIC/D2D COM pointers
     // are owned by RAII wrappers and validated via `Result`.
@@ -2896,13 +2910,55 @@ fn load_wallpaper_bitmap_wic(
             .GetFrame(0)
             .map_err(|err| format!("IWICBitmapDecoder::GetFrame(0) failed: {err}"))?;
 
+        let mut src_w: u32 = 0;
+        let mut src_h: u32 = 0;
+        frame
+            .GetSize(&mut src_w, &mut src_h)
+            .map_err(|err| format!("IWICBitmapFrameDecode::GetSize failed: {err}"))?;
+
+        // Cover aspect-ratio scale: only downscale when BOTH source dimensions exceed target
+        // (`cover_scale < 1.0`), ensuring smaller images are never upscaled.
+        let source: IWICBitmapSource = if src_w > target_w && src_h > target_h {
+            let cover_scale = ((target_w as f64) / (src_w as f64))
+                .max((target_h as f64) / (src_h as f64));
+            let scaled_w = ((src_w as f64) * cover_scale).round().max(1.0) as u32;
+            let scaled_h = ((src_h as f64) * cover_scale).round().max(1.0) as u32;
+
+            if scaled_w < src_w && scaled_h < src_h {
+                let scaler: IWICBitmapScaler = wic_factory
+                    .CreateBitmapScaler()
+                    .map_err(|err| format!("CreateBitmapScaler failed: {err}"))?;
+                scaler
+                    .Initialize(&frame, scaled_w, scaled_h, WICBitmapInterpolationModeFant)
+                    .map_err(|err| format!("IWICBitmapScaler::Initialize failed: {err}"))?;
+                tracing::debug!(
+                    src_w,
+                    src_h,
+                    scaled_w,
+                    scaled_h,
+                    "Downscaled oversized desktop wallpaper in WIC before D2D upload"
+                );
+                scaler
+                    .cast()
+                    .map_err(|err| format!("IWICBitmapScaler -> IWICBitmapSource failed: {err}"))?
+            } else {
+                frame
+                    .cast()
+                    .map_err(|err| format!("IWICBitmapFrameDecode -> IWICBitmapSource failed: {err}"))?
+            }
+        } else {
+            frame
+                .cast()
+                .map_err(|err| format!("IWICBitmapFrameDecode -> IWICBitmapSource failed: {err}"))?
+        };
+
         let converter: IWICFormatConverter = wic_factory
             .CreateFormatConverter()
             .map_err(|err| format!("CreateFormatConverter failed: {err}"))?;
 
         converter
             .Initialize(
-                &frame,
+                &source,
                 &GUID_WICPixelFormat32bppPBGRA,
                 WICBitmapDitherTypeNone,
                 None::<&IWICPalette>,
