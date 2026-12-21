@@ -42,7 +42,7 @@ impl DockTheme {
     }
 }
 
-const fn default_dock_enabled() -> bool {
+const fn default_true() -> bool {
     true
 }
 
@@ -74,7 +74,9 @@ fn default_pinned_apps() -> Vec<PinnedAppView> {
 /// Mirrors `lyco-shell`'s `AppConfig` while capturing any unknown future fields via `flatten`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredConfig {
-    #[serde(default = "default_dock_enabled")]
+    #[serde(default = "default_true")]
+    shell_enabled: bool,
+    #[serde(default = "default_true")]
     dock_enabled: bool,
     #[serde(default)]
     dock_theme: DockTheme,
@@ -89,6 +91,7 @@ struct StoredConfig {
 impl Default for StoredConfig {
     fn default() -> Self {
         Self {
+            shell_enabled: true,
             dock_enabled: true,
             dock_theme: DockTheme::Dark,
             pinned_apps: default_pinned_apps(),
@@ -104,6 +107,7 @@ impl Default for StoredConfig {
 pub struct ConfigPayload {
     pub config_path: String,
     pub file_exists: bool,
+    pub shell_enabled: bool,
     pub dock_enabled: bool,
     pub dock_theme: DockTheme,
     pub pinned_apps_count: usize,
@@ -114,6 +118,7 @@ pub struct ConfigPayload {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveConfigInput {
+    pub shell_enabled: Option<bool>,
     pub dock_enabled: Option<bool>,
     pub dock_theme: Option<DockTheme>,
     pub clear_hidden_taskbar_pins: Option<bool>,
@@ -299,6 +304,7 @@ fn build_payload(cfg: &StoredConfig, path: &Path, file_exists: bool) -> ConfigPa
     ConfigPayload {
         config_path: path.display().to_string(),
         file_exists,
+        shell_enabled: cfg.shell_enabled,
         dock_enabled: cfg.dock_enabled,
         dock_theme: cfg.dock_theme,
         pinned_apps_count: cfg.pinned_apps.len(),
@@ -422,6 +428,9 @@ fn save_config(
             .map_err(|err| format!("Failed to prepare default TOML document: {err}"))?
     };
 
+    if let Some(shell_enabled) = input.shell_enabled {
+        doc["shell_enabled"] = Item::Value(Value::from(shell_enabled));
+    }
     if let Some(enabled) = input.dock_enabled {
         doc["dock_enabled"] = Item::Value(Value::from(enabled));
     }

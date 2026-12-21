@@ -3196,6 +3196,9 @@ impl ShellApp {
                     DockAction::ClickApp(target_hwnd) => {
                         self.on_dock_app_clicked(target_hwnd, last_frame_time)?;
                     }
+                    DockAction::ActivatePreviewWindow(target_hwnd) => {
+                        self.on_dock_preview_window_selected(target_hwnd, last_frame_time)?;
+                    }
                     DockAction::OpenHiddenIcons => {
                         system_status::open_windows_hidden_icons_tray();
                     }
@@ -3222,6 +3225,15 @@ impl ShellApp {
                             let _ = self.sync_work_area_while_hidden();
                         }
                     }
+                    DockAction::ConfigRequestQuit => {
+                        tracing::info!(
+                            "Cooperative graceful shutdown triggered by config.toml (shell_enabled = false)"
+                        );
+                        let _ = restore_all_staged_windows();
+                        dock::emergency_restore_windows_taskbar();
+                        self.tray.remove();
+                        return Ok(false);
+                    }
                     DockAction::QuitShell => {
                         dock::emergency_restore_windows_taskbar();
                         self.tray.remove();
@@ -3229,6 +3241,13 @@ impl ShellApp {
                         return Ok(false);
                     }
                     DockAction::None => {}
+                }
+            }
+            PumpEvent::DockPreview(preview_event) => {
+                if let DockAction::ActivatePreviewWindow(target_hwnd) =
+                    self.dock.handle_preview_event(preview_event)
+                {
+                    self.on_dock_preview_window_selected(target_hwnd, last_frame_time)?;
                 }
             }
             PumpEvent::Tray(tray_event) => match tray_event {
@@ -3317,6 +3336,55 @@ impl ShellApp {
         }
 
         // 3. Mode Normal (or direct fallback): unstage if needed and activate/restore via `lyco-shell`.
+        let _ = self.staged_windows.unstage(target_hwnd);
+        let _ = activate_window(target_hwnd, self.window.hwnd());
+        self.z_order_dirty_from_commit = true;
+        dock::notify_desktop_changed();
+        Ok(())
+    }
+
+    /// Handles clicking a window card in the Dock's Hover Window Preview popup:
+    /// always restores (if minimized via `SW_RESTORE`) and raises `target_hwnd` to the foreground
+    /// (without toggling minimize if `target_hwnd` was already active).
+    fn on_dock_preview_window_selected(
+        &mut self,
+        target_hwnd: HWND,
+        last_frame_time: &mut Option<Instant>,
+    ) -> Result<(), String> {
+        if target_hwnd.is_invalid() || !unsafe { IsWindow(Some(target_hwnd)) }.as_bool() {
+            dock::notify_desktop_changed();
+            return Ok(());
+        }
+
+        let is_already_active_fg = unsafe { GetForegroundWindow() } == target_hwnd
+            && !unsafe { IsIconic(target_hwnd) }.as_bool();
+        if is_already_active_fg {
+            return Ok(());
+        }
+
+        if self.stage_manager_enabled
+            && self.controller.state() == OverlayState::Hidden
+            && !should_keep_hands_off(target_hwnd)
+        {
+            self.sync_work_area_while_hidden()?;
+            let (base_sizes, card_ids, out_id) = self.capture_and_populate_strip();
+            if let Some(incoming_idx) = card_ids
+                .iter()
+                .position(|&id| id == (target_hwnd.0 as usize))
+            {
+                self.controller
+                    .reset_cards(base_sizes, card_ids, out_id, Some(incoming_idx));
+                self.controller.begin_direct_dual_swap(incoming_idx);
+
+                if self.start_dual_swap_session(incoming_idx)? {
+                    self.begin_vsync_segment("dock_preview_dual_swap", last_frame_time);
+                    return Ok(());
+                }
+                self.controller.reset_to_hidden_immediate();
+            }
+            self.clear_cards_and_thumbnails();
+        }
+
         let _ = self.staged_windows.unstage(target_hwnd);
         let _ = activate_window(target_hwnd, self.window.hwnd());
         self.z_order_dirty_from_commit = true;

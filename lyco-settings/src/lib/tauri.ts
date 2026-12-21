@@ -9,6 +9,7 @@ import type {
 const FALLBACK_CONFIG: ConfigPayload = {
   configPath: "config.toml",
   fileExists: false,
+  shellEnabled: true,
   dockEnabled: true,
   dockTheme: "dark",
   pinnedAppsCount: 1,
@@ -42,6 +43,7 @@ export async function persistConfig(
     return {
       ...FALLBACK_CONFIG,
       fileExists: true,
+      shellEnabled: input.shellEnabled ?? FALLBACK_CONFIG.shellEnabled,
       dockEnabled: input.dockEnabled ?? FALLBACK_CONFIG.dockEnabled,
       dockTheme: input.dockTheme ?? FALLBACK_CONFIG.dockTheme,
       hiddenTaskbarPinsCount: input.clearHiddenTaskbarPins

@@ -48,16 +48,21 @@ impl DockTheme {
     }
 }
 
-const fn default_dock_enabled() -> bool {
+const fn default_true() -> bool {
     true
 }
 
 /// Persistent configuration for `lyco-shell` stored in `config.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppConfig {
+    /// Cooperative runtime toggle controlled by `lyco-settings`.
+    /// Automatically reset to `true` on startup; when changed externally to `false`,
+    /// `lyco-shell` performs a graceful self-exit.
+    #[serde(default = "default_true")]
+    pub shell_enabled: bool,
     /// Whether `lyco-shell`'s Floating Bottom Dock is enabled (`true` hides native Windows Taskbar;
     /// `false` hides `lyco-shell` Dock and restores native Windows Taskbar).
-    #[serde(default = "default_dock_enabled")]
+    #[serde(default = "default_true")]
     pub dock_enabled: bool,
     /// Visual theme of the Floating Bottom Dock (`"dark" | "light" | "acrylic" | "translucent"`).
     #[serde(default)]
@@ -133,6 +138,7 @@ impl PinnedApp {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            shell_enabled: true,
             dock_enabled: true,
             dock_theme: DockTheme::Dark,
             pinned_apps: vec![PinnedApp {

@@ -20,6 +20,7 @@ export interface SegmentDef {
 export interface ConfigPayload {
   configPath: string;
   fileExists: boolean;
+  shellEnabled: boolean;
   dockEnabled: boolean;
   dockTheme: DockTheme;
   pinnedAppsCount: number;
@@ -27,6 +28,7 @@ export interface ConfigPayload {
 }
 
 export interface SaveConfigInput {
+  shellEnabled?: boolean;
   dockEnabled?: boolean;
   dockTheme?: DockTheme;
   clearHiddenTaskbarPins?: boolean;

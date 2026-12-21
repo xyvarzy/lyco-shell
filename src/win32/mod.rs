@@ -1,5 +1,6 @@
 pub mod desktops;
 pub mod dock;
+pub mod dock_preview;
 pub mod enum_windows;
 pub mod hotkey;
 pub mod keyboard_hook;
@@ -19,6 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use self::dock::DockEvent;
+use self::dock_preview::DockPreviewEvent;
 use self::hotkey::HotkeyAction;
 use self::keyboard_hook::SwitcherEvent;
 use self::tray::TrayEvent;
@@ -83,6 +85,8 @@ pub enum PumpEvent {
     Mouse(MouseEvent),
     /// A pointer, timer, repaint, or desktop-change event arrived on the Floating Bottom Dock.
     Dock(DockEvent),
+    /// A pointer or paint event arrived on the Floating Dock's Hover Window Preview popup.
+    DockPreview(DockPreviewEvent),
     /// A System Tray icon interaction arrived from the Windows Notification Area.
     Tray(TrayEvent),
     /// `WM_QUIT` or fatal `GetMessageW` error signaled exit.
@@ -97,6 +101,9 @@ pub fn wait_and_dispatch_one() -> PumpEvent {
     }
     if let Some(dock_ev) = dock::pop_pending_event() {
         return PumpEvent::Dock(dock_ev);
+    }
+    if let Some(prev_ev) = dock_preview::pop_pending_event() {
+        return PumpEvent::DockPreview(prev_ev);
     }
     if let Some(tray_ev) = tray::pop_pending_event() {
         return PumpEvent::Tray(tray_ev);
@@ -123,6 +130,9 @@ pub fn poll_and_dispatch_one() -> Option<PumpEvent> {
     }
     if let Some(dock_ev) = dock::pop_pending_event() {
         return Some(PumpEvent::Dock(dock_ev));
+    }
+    if let Some(prev_ev) = dock_preview::pop_pending_event() {
+        return Some(PumpEvent::DockPreview(prev_ev));
     }
     if let Some(tray_ev) = tray::pop_pending_event() {
         return Some(PumpEvent::Tray(tray_ev));
@@ -164,6 +174,9 @@ fn handle_fetched_message(msg: &MSG) -> PumpEvent {
     }
     if let Some(dock_ev) = dock::pop_pending_event() {
         return PumpEvent::Dock(dock_ev);
+    }
+    if let Some(prev_ev) = dock_preview::pop_pending_event() {
+        return PumpEvent::DockPreview(prev_ev);
     }
     if let Some(tray_ev) = tray::pop_pending_event() {
         return PumpEvent::Tray(tray_ev);

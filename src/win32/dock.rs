@@ -73,8 +73,9 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, SendInput, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VK_LWIN,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, ReleaseCapture, SendInput, SetCapture, TME_LEAVE,
+    TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VK_LBUTTON, VK_LWIN, VK_RBUTTON,
 };
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
@@ -92,9 +93,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SendMessageTimeoutW,
     SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TrackPopupMenuEx, WM_CLOSE,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETICON, WM_LBUTTONDOWN,
-    WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_NULL, WM_PAINT,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TrackPopupMenuEx,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_GETICON, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_NCHITTEST, WM_NULL, WM_PAINT,
     WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSCOMMAND, WM_TIMER,
     WNDCLASSEXW, WS_CAPTION,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
@@ -106,6 +108,9 @@ use crate::anim::{Spring, SpringConfig};
 use crate::config::{
     AppConfig, PinnedApp, TaskbarPinsSignature, compute_taskbar_pins_signature,
     extract_exe_filename_lower, file_modified_time, scan_windows_taskbar_pins,
+};
+use crate::win32::dock_preview::{
+    DockPreviewEvent, DockPreviewOutcome, DockPreviewPopup, PreviewWindowSpec,
 };
 use crate::win32::enum_windows::{WindowEntry, enumerate_switcher_windows};
 use crate::win32::keyboard_hook::LYCO_INJECTED_TAG;
@@ -174,6 +179,14 @@ const EXIT_SPRING_STIFFNESS: f32 = 260.0;
 const EXIT_SPRING_DAMPING: f32 = 32.0; // smooth critically damped drop on exit
 const EXIT_PRUNE_WEIGHT: f32 = 0.02;
 
+/// Tactile click feedback (squish on press + spring bounce overshoot on valid release).
+const CLICK_SQUISH_SCALE: f32 = 0.86;
+const CLICK_PRESS_STIFFNESS: f32 = 540.0;
+const CLICK_PRESS_DAMPING: f32 = 42.0; // snappy critically-damped squish to 0.86
+const CLICK_RELEASE_STIFFNESS: f32 = 560.0;
+const CLICK_RELEASE_DAMPING: f32 = 24.0; // underdamped spring (~250ms settle, ~1.06-1.08 peak)
+const CLICK_BOUNCE_IMPULSE: f32 = 3.4;
+
 /// Win32 timer IDs & intervals.
 const TIMER_ID_EDGE_POLL: usize = 10;
 const TIMER_ID_APPS_SYNC: usize = 11;
@@ -183,6 +196,8 @@ const TIMER_ID_TASKBAR_WATCHDOG: usize = 14;
 const TIMER_ID_TASKBAR_PINS_SYNC: usize = 15;
 const TIMER_ID_CC_REPOSITION: usize = 16;
 const TIMER_ID_CONFIG_POLL: usize = 17;
+const TIMER_ID_PREVIEW_HOVER: usize = 18;
+const TIMER_ID_PREVIEW_WATCH: usize = 19;
 
 const EDGE_POLL_INTERVAL_MS: u32 = 28;
 const APPS_SYNC_INTERVAL_MS: u32 = 1_500;
@@ -192,6 +207,9 @@ const TASKBAR_WATCHDOG_INTERVAL_MS: u32 = 100;
 const TASKBAR_PINS_SYNC_INTERVAL_MS: u32 = 3_000;
 const CC_REPOSITION_INTERVAL_MS: u32 = 10;
 const CONFIG_POLL_INTERVAL_MS: u32 = 500;
+const PREVIEW_HOVER_DELAY_MS: u32 = 200;
+const PREVIEW_WATCH_INTERVAL_MS: u32 = 40;
+const PREVIEW_BRIDGE_GRACE_DURATION: Duration = Duration::from_millis(250);
 
 /// Standard Win32 `WM_MOUSELEAVE` message constant (`0x02A3`).
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
@@ -205,6 +223,8 @@ pub enum DockEvent {
     MouseMove { x_px: i32, y_px: i32 },
     MouseLeave,
     LeftDown { x_px: i32, y_px: i32 },
+    LeftUp { x_px: i32, y_px: i32 },
+    CaptureChanged,
     MiddleDown { x_px: i32, y_px: i32 },
     RightUp { x_px: i32, y_px: i32 },
     EdgePollTick,
@@ -214,6 +234,8 @@ pub enum DockEvent {
     TaskbarPinsSyncTick,
     ControlCenterRepositionTick,
     ConfigPollTick,
+    PreviewHoverTick,
+    PreviewWatchTick,
     TaskbarCreated,
     DesktopChanged,
     DisplayChanged,
@@ -227,6 +249,8 @@ pub enum DockAction {
     OpenStartMenu,
     /// User clicked a running app icon in the Bottom Dock.
     ClickApp(HWND),
+    /// User clicked a window card in the Hover Window Preview popup (always focus & restore).
+    ActivatePreviewWindow(HWND),
     /// User clicked `^` (Hidden Icons overflow).
     OpenHiddenIcons,
     /// User clicked Wi-Fi / Audio / Battery cluster (`Win + A`).
@@ -241,6 +265,8 @@ pub enum DockAction {
     ToggleHideWindowsTaskbar,
     /// External `config.toml` live-reload changed `dock_enabled`; Shell should re-sync work area.
     ConfigDockEnabledChanged,
+    /// External `config.toml` live-reload set `shell_enabled = false`; Shell should exit gracefully.
+    ConfigRequestQuit,
     /// User chose "Quit lyco-shell" from the Dock right-click menu.
     QuitShell,
 }
@@ -335,6 +361,8 @@ fn push_dock_event(event: DockEvent) {
                 DockEvent::ControlCenterRepositionTick,
             ) => true,
             (Some(DockEvent::ConfigPollTick), DockEvent::ConfigPollTick) => true,
+            (Some(DockEvent::PreviewHoverTick), DockEvent::PreviewHoverTick) => true,
+            (Some(DockEvent::PreviewWatchTick), DockEvent::PreviewWatchTick) => true,
             (Some(DockEvent::DesktopChanged), DockEvent::DesktopChanged) => true,
             (Some(DockEvent::DisplayChanged), DockEvent::DisplayChanged) => true,
             _ => false,
@@ -650,6 +678,8 @@ struct DockAppItem {
     kind: DockSlotKind,
     /// Matched running window handle (`None` when a Pinned App is not currently running).
     hwnd: Option<HWND>,
+    /// All active running windows belonging to this Dock slot (1..N for running apps, 0 when closed).
+    windows: Vec<PreviewWindowSpec>,
     /// Stable identity across periodic syncs so hover & lifecycle animations never snap mid-flight.
     stable_key: String,
     title_utf16: Vec<u16>,
@@ -669,6 +699,9 @@ struct DockAppItem {
     scale_target: f32,
     lift_y: f32,
     lift_target: f32,
+    click_scale: f32,
+    click_velocity: f32,
+    is_pressed: bool,
 }
 
 impl DockAppItem {
@@ -703,6 +736,9 @@ impl DockAppItem {
             || (self.scale - self.scale_target).abs() > ICON_ANIM_SETTLE_EPS
             || (self.lift_y - self.lift_target).abs() > 0.05
             || (self.hover_progress - self.hover_target).abs() > ICON_ANIM_SETTLE_EPS
+            || self.is_pressed
+            || (self.click_scale - 1.0).abs() > ICON_ANIM_SETTLE_EPS
+            || self.click_velocity.abs() > ICON_ANIM_SETTLE_EPS
     }
 
     fn step_animation(&mut self, dt: f32, lerp_alpha: f32) {
@@ -718,6 +754,13 @@ impl DockAppItem {
         if (self.hover_progress - self.hover_target).abs() <= ICON_ANIM_SETTLE_EPS {
             self.hover_progress = self.hover_target;
         }
+
+        step_click_scale_spring(
+            &mut self.click_scale,
+            &mut self.click_velocity,
+            self.is_pressed,
+            dt,
+        );
 
         if self.lifecycle == DockItemLifecycle::Present {
             return;
@@ -785,6 +828,53 @@ fn step_1d_spring(
         *vel += accel * h;
         *pos += (*vel) * h;
     }
+}
+
+/// Advances tactile click squish (`0.86` while pressed) and spring bounce (`~1.06-1.08 -> 1.0`
+/// on release), snapping cleanly to `1.0` so idle CPU/GPU overhead returns to 0%.
+fn step_click_scale_spring(scale: &mut f32, velocity: &mut f32, is_pressed: bool, dt: f32) {
+    let clamped_dt = dt.clamp(0.0, 1.0 / 30.0);
+    if is_pressed {
+        if (*scale - CLICK_SQUISH_SCALE).abs() > ICON_ANIM_SETTLE_EPS
+            || velocity.abs() > ICON_ANIM_SETTLE_EPS
+        {
+            step_1d_spring(
+                scale,
+                velocity,
+                CLICK_SQUISH_SCALE,
+                CLICK_PRESS_STIFFNESS,
+                CLICK_PRESS_DAMPING,
+                clamped_dt,
+            );
+            *scale = scale.clamp(0.78, 1.14);
+            if (*scale - CLICK_SQUISH_SCALE).abs() <= ICON_ANIM_SETTLE_EPS
+                && velocity.abs() <= ICON_ANIM_SETTLE_EPS
+            {
+                *scale = CLICK_SQUISH_SCALE;
+                *velocity = 0.0;
+            }
+        }
+    } else if (*scale - 1.0).abs() > ICON_ANIM_SETTLE_EPS || velocity.abs() > ICON_ANIM_SETTLE_EPS {
+        step_1d_spring(
+            scale,
+            velocity,
+            1.0,
+            CLICK_RELEASE_STIFFNESS,
+            CLICK_RELEASE_DAMPING,
+            clamped_dt,
+        );
+        *scale = scale.clamp(0.78, 1.14);
+        if (*scale - 1.0).abs() <= ICON_ANIM_SETTLE_EPS && velocity.abs() <= ICON_ANIM_SETTLE_EPS {
+            *scale = 1.0;
+            *velocity = 0.0;
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PressedDockTarget {
+    Start,
+    App(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1296,6 +1386,7 @@ impl DockRenderer {
         drawer_expanded: bool,
         is_overflow_open: bool,
         start_scale: f32,
+        start_click_scale: f32,
         start_hover_progress: f32,
         layout: &DockLayout,
         apps: &[DockAppItem],
@@ -1539,14 +1630,15 @@ impl DockRenderer {
                 // --- 0. Windows 11 Start Button (2x2 vector grid) + 1px Hairline Divider ---
                 {
                     let start_cx = (layout.start_rect.left + layout.start_rect.right) * 0.5;
-                    let start_size = ICON_BASE_SIZE * start_scale;
-                    let start_bottom = icon_baseline_y;
-                    let start_top = start_bottom - start_size;
+                    let start_base_size = ICON_BASE_SIZE * start_scale;
+                    let start_base_top = icon_baseline_y - start_base_size;
+                    let start_cy = start_base_top + start_base_size * 0.5;
+                    let start_draw_size = start_base_size * start_click_scale;
                     let start_icon_rc = D2D_RECT_F {
-                        left: start_cx - start_size * 0.5,
-                        top: start_top,
-                        right: start_cx + start_size * 0.5,
-                        bottom: start_bottom,
+                        left: start_cx - start_draw_size * 0.5,
+                        top: start_cy - start_draw_size * 0.5,
+                        right: start_cx + start_draw_size * 0.5,
+                        bottom: start_cy + start_draw_size * 0.5,
                     };
                     let start_brush = if start_hover_progress > 0.25 {
                         &self.text_bright_brush
@@ -1563,7 +1655,7 @@ impl DockRenderer {
                             b'r' as u16,
                             b't' as u16,
                         ];
-                        tooltip_anchor = Some((start_cx, start_top, START_LABEL_UTF16));
+                        tooltip_anchor = Some((start_cx, start_base_top, START_LABEL_UTF16));
                     }
 
                     let start_div = D2D_RECT_F {
@@ -1595,20 +1687,22 @@ impl DockRenderer {
                     }
                     let hp = app.hover_progress.clamp(0.0, 1.0);
                     let icon_cx = (slot_rc.left + slot_rc.right) * 0.5;
-                    let icon_size = ICON_BASE_SIZE * app.scale;
-                    let icon_bottom = icon_baseline_y + app.lift_y + app.entry_y;
-                    let icon_top = icon_bottom - icon_size;
+                    let base_icon_size = ICON_BASE_SIZE * app.scale;
+                    let base_icon_bottom = icon_baseline_y + app.lift_y + app.entry_y;
+                    let base_icon_top = base_icon_bottom - base_icon_size;
+                    let icon_cy = (base_icon_top + base_icon_bottom) * 0.5;
+                    let draw_size = base_icon_size * app.click_scale;
                     let icon_rc = D2D_RECT_F {
-                        left: icon_cx - icon_size * 0.5,
-                        top: icon_top,
-                        right: icon_cx + icon_size * 0.5,
-                        bottom: icon_bottom,
+                        left: icon_cx - draw_size * 0.5,
+                        top: icon_cy - draw_size * 0.5,
+                        right: icon_cx + draw_size * 0.5,
+                        bottom: icon_cy + draw_size * 0.5,
                     };
 
                     if tooltip_item == Some(TooltipItem::App(idx))
                         && app.lifecycle != DockItemLifecycle::Exiting
                     {
-                        tooltip_anchor = Some((icon_cx, icon_top, &app.title_utf16));
+                        tooltip_anchor = Some((icon_cx, base_icon_top, &app.title_utf16));
                     }
 
                     let base_alpha = vis * item_opacity;
@@ -1617,6 +1711,55 @@ impl DockRenderer {
                     } else {
                         base_alpha
                     };
+
+                    // Windows 11-style stacked card plate peeking behind the right edge when > 1 window.
+                    if app.windows.len() > 1 {
+                        let peek_x = (3.5 * app.scale * app.click_scale).clamp(2.5, 5.0);
+                        let inset_y = (draw_size * 0.08).clamp(1.5, 3.5);
+                        let card_rc = D2D_RECT_F {
+                            left: icon_rc.left + peek_x,
+                            top: icon_rc.top + inset_y,
+                            right: icon_rc.right + peek_x,
+                            bottom: icon_rc.bottom - inset_y,
+                        };
+                        let card_r = (draw_size * 0.22).clamp(5.0, 8.0);
+                        let card_rr = D2D1_ROUNDED_RECT {
+                            rect: card_rc,
+                            radiusX: card_r,
+                            radiusY: card_r,
+                        };
+                        let (fill_col, stroke_col) = match theme {
+                            DockTheme::Dark => (
+                                rgba_u8(0xFF, 0xFF, 0xFF, 0.14),
+                                rgba_u8(0xFF, 0xFF, 0xFF, 0.24),
+                            ),
+                            DockTheme::Light => (
+                                rgba_u8(0x18, 0x18, 0x1E, 0.12),
+                                rgba_u8(0x18, 0x18, 0x1E, 0.22),
+                            ),
+                            DockTheme::Acrylic => (
+                                rgba_u8(0xFF, 0xFF, 0xFF, 0.18),
+                                rgba_u8(0xFF, 0xFF, 0xFF, 0.30),
+                            ),
+                            DockTheme::Translucent => (
+                                rgba_u8(0x16, 0x16, 0x1B, 0.38),
+                                rgba_u8(0xFF, 0xFF, 0xFF, 0.26),
+                            ),
+                        };
+                        self.shadow_brush.SetColor(&fill_col);
+                        self.shadow_brush.SetOpacity(base_alpha);
+                        self.d2d_context
+                            .FillRoundedRectangle(&card_rr, &self.shadow_brush);
+                        self.border_solid_brush.SetColor(&stroke_col);
+                        self.border_solid_brush.SetOpacity(base_alpha);
+                        self.d2d_context.DrawRoundedRectangle(
+                            &card_rr,
+                            &self.border_solid_brush,
+                            1.0,
+                            None::<&ID2D1StrokeStyle>,
+                        );
+                        self.shadow_brush.SetColor(&rgba_u8(0, 0, 0, 0.25));
+                    }
 
                     // Icon lookup priority: AUMID Shell image (UWP/Store) -> Pinned exe/.lnk path -> HWND icon.
                     let aumid_bmp = app
@@ -2151,15 +2294,21 @@ pub struct FloatingDock {
     /// Sticky `HWND -> AUMID` cache so minimizing an `ApplicationFrameHost.exe` UWP window
     /// (which temporarily detaches its `CoreWindow` child) never downgrades its AUMID/icon to `None`.
     hwnd_aumid_cache: HashMap<isize, String>,
+    /// Tracks the last active `HWND` per grouped Dock slot (`stable_key`) for smart group click focus.
+    last_active_group_hwnd: HashMap<String, HWND>,
     /// Tracks running non-maximized HWNDs that already received native `DWMWCP_ROUND`.
     rounded_hwnds: HashSet<isize>,
     pinned_count: usize,
     layout: DockLayout,
     hover: DockHoverTarget,
+    pressed_target: Option<PressedDockTarget>,
     start_scale: f32,
     start_scale_target: f32,
     start_hover_progress: f32,
     start_hover_target: f32,
+    start_click_scale: f32,
+    start_click_velocity: f32,
+    start_is_pressed: bool,
     tooltip_item: Option<TooltipItem>,
     tooltip_alpha: f32,
     tooltip_target: f32,
@@ -2189,6 +2338,12 @@ pub struct FloatingDock {
     is_click_through: bool,
     is_window_shown: bool,
     mon_rect: RECT,
+    preview_popup: DockPreviewPopup,
+    preview_hover_pending_key: Option<String>,
+    preview_hover_timer_active: bool,
+    preview_watch_timer_active: bool,
+    preview_grace_deadline: Option<Instant>,
+    preview_outside_mouse_was_down: bool,
     hwnd_guard: DockHwndGuard,
 }
 
@@ -2279,7 +2434,21 @@ impl FloatingDock {
             );
         }
 
-        let (config, config_path) = AppConfig::load_or_create();
+        let (mut config, mut config_path) = AppConfig::load_or_create();
+        if !config.shell_enabled {
+            config.shell_enabled = true;
+            if let Err(err) = config.save(&mut config_path) {
+                tracing::warn!(
+                    error = %err,
+                    "Failed to reset shell_enabled = true in config.toml on startup"
+                );
+            } else {
+                tracing::info!(
+                    path = %config_path.display(),
+                    "Reset shell_enabled = true in config.toml on startup"
+                );
+            }
+        }
         let last_config_mtime = file_modified_time(&config_path);
         let taskbar_pins_sig = compute_taskbar_pins_signature();
         let taskbar_pins = scan_windows_taskbar_pins();
@@ -2296,6 +2465,13 @@ impl FloatingDock {
 
         let initial_dock_enabled = config.dock_enabled;
         let initial_theme = config.dock_theme;
+        let preview_popup = match DockPreviewPopup::create(initial_theme) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = unsafe { DestroyWindow(hwnd) };
+                return Err(err);
+            }
+        };
         let mut dock = Self {
             renderer,
             config,
@@ -2311,14 +2487,19 @@ impl FloatingDock {
             clock_date_utf16,
             apps: Vec::new(),
             hwnd_aumid_cache: HashMap::new(),
+            last_active_group_hwnd: HashMap::new(),
             rounded_hwnds: HashSet::new(),
             pinned_count: 0,
             layout: DockLayout::default(),
             hover: DockHoverTarget::None,
+            pressed_target: None,
             start_scale: 1.0,
             start_scale_target: 1.0,
             start_hover_progress: 0.0,
             start_hover_target: 0.0,
+            start_click_scale: 1.0,
+            start_click_velocity: 0.0,
+            start_is_pressed: false,
             tooltip_item: None,
             tooltip_alpha: 0.0,
             tooltip_target: 0.0,
@@ -2348,6 +2529,12 @@ impl FloatingDock {
             is_click_through: true,
             is_window_shown: true,
             mon_rect,
+            preview_popup,
+            preview_hover_pending_key: None,
+            preview_hover_timer_active: false,
+            preview_watch_timer_active: false,
+            preview_grace_deadline: None,
+            preview_outside_mouse_was_down: false,
             hwnd_guard: DockHwndGuard(hwnd),
         };
 
@@ -2423,6 +2610,15 @@ impl FloatingDock {
 
         self.last_config_mtime = Some(current_mtime);
 
+        if !new_cfg.shell_enabled {
+            tracing::info!(
+                path = %self.config_path.display(),
+                "Detected shell_enabled = false in config.toml; initiating cooperative graceful shutdown"
+            );
+            self.config = new_cfg;
+            return DockAction::ConfigRequestQuit;
+        }
+
         let dock_enabled_changed = new_cfg.dock_enabled != self.dock_enabled;
         let dock_theme_changed = new_cfg.dock_theme != self.theme;
         let pins_changed = new_cfg.pinned_apps != self.config.pinned_apps
@@ -2486,6 +2682,7 @@ impl FloatingDock {
         self.sync_taskbar_watchdog_timer();
 
         if !enabled {
+            self.close_preview_popup();
             self.edge_revealed = false;
             self.edge_dwell_start = None;
             self.edge_leave_start = None;
@@ -2536,6 +2733,9 @@ impl FloatingDock {
                 .is_settled(DOCK_SPRING_POS_EPS, DOCK_SPRING_VEL_EPS)
             || (self.start_scale - self.start_scale_target).abs() > ICON_ANIM_SETTLE_EPS
             || (self.start_hover_progress - self.start_hover_target).abs() > ICON_ANIM_SETTLE_EPS
+            || self.start_is_pressed
+            || (self.start_click_scale - 1.0).abs() > ICON_ANIM_SETTLE_EPS
+            || self.start_click_velocity.abs() > ICON_ANIM_SETTLE_EPS
             || (self.tooltip_alpha - self.tooltip_target).abs() > ICON_ANIM_SETTLE_EPS
             || self.apps.iter().any(DockAppItem::is_animating)
     }
@@ -2548,6 +2748,7 @@ impl FloatingDock {
     fn apply_theme(&mut self, theme: DockTheme, persist: bool) {
         self.theme = theme;
         self.config.dock_theme = theme;
+        self.preview_popup.set_theme(theme);
         if persist {
             if let Err(err) = self.save_config() {
                 tracing::warn!(error = %err, "Failed to persist dock_theme to config.toml");
@@ -2574,6 +2775,8 @@ impl FloatingDock {
         }
         self.overview_active = active;
         if active {
+            self.cancel_pressed_icon();
+            self.close_preview_popup();
             self.edge_revealed = false;
             self.edge_dwell_start = None;
             self.edge_leave_start = None;
@@ -2638,6 +2841,12 @@ impl FloatingDock {
                     self.start_hover_progress = self.start_hover_target;
                 }
             }
+            step_click_scale_spring(
+                &mut self.start_click_scale,
+                &mut self.start_click_velocity,
+                self.start_is_pressed,
+                dt,
+            );
             for app in &mut self.apps {
                 if app.is_animating() {
                     app.step_animation(dt, lerp_alpha);
@@ -2808,6 +3017,7 @@ impl FloatingDock {
     }
 
     fn hide_window_completely(&mut self) {
+        self.cancel_pressed_icon();
         self.set_click_through(true);
         if self.is_window_shown {
             self.is_window_shown = false;
@@ -2869,6 +3079,20 @@ impl FloatingDock {
                         tray_tip_changed = true;
                     }
                 }
+                // Cancel active tactile press smoothly if cursor drags outside the pressed icon.
+                if let Some(ref pressed) = self.pressed_target {
+                    let still_over_pressed = match (pressed, hit) {
+                        (PressedDockTarget::Start, DockHoverTarget::Start) => true,
+                        (PressedDockTarget::App(key), DockHoverTarget::App(idx)) => self
+                            .apps
+                            .get(idx)
+                            .is_some_and(|a| a.stable_key == *key && a.lifecycle != DockItemLifecycle::Exiting),
+                        _ => false,
+                    };
+                    if !still_over_pressed {
+                        self.cancel_pressed_icon();
+                    }
+                }
                 self.update_hover_and_magnification(hit, mag_cursor_x);
                 if (hover_changed || tray_tip_changed) && !self.has_active_animation() {
                     let _ = self.render_current(false);
@@ -2876,6 +3100,7 @@ impl FloatingDock {
                 DockAction::None
             }
             DockEvent::MouseLeave => {
+                self.cancel_pressed_icon();
                 self.clear_tray_tooltip(false);
                 self.update_hover_and_magnification(DockHoverTarget::None, None);
                 if !self.has_active_animation() {
@@ -2883,39 +3108,39 @@ impl FloatingDock {
                 }
                 DockAction::None
             }
+            DockEvent::CaptureChanged => {
+                self.cancel_pressed_icon();
+                DockAction::None
+            }
             DockEvent::LeftDown { x_px, y_px } => {
+                self.close_preview_popup();
                 self.clear_tray_tooltip(true);
+                self.cancel_pressed_icon();
                 let drawer_interactive = self.drawer_spring.position() > 0.35;
                 match self
                     .layout
                     .hit_test(x_px as f32, y_px as f32, drawer_interactive)
                 {
-                    DockHoverTarget::Start => DockAction::OpenStartMenu,
-                    DockHoverTarget::App(idx) => {
-                        if let Some(app) = self.apps.get(idx).cloned() {
-                            if app.lifecycle == DockItemLifecycle::Exiting {
-                                return DockAction::None;
-                            }
-                            // Dismiss temporary edge-reveal smoothly after launching/switching.
-                            if self.edge_revealed && !self.drawer_expanded {
-                                self.edge_revealed = false;
-                                self.edge_dwell_start = None;
-                                self.edge_leave_start = None;
-                            }
-                            if let Some(target_hwnd) = app.hwnd {
-                                DockAction::ClickApp(target_hwnd)
-                            } else if let DockSlotKind::Pinned {
-                                path, args, aumid, ..
-                            } = app.kind
-                            {
-                                launch_pinned_target(&path, args.as_deref(), aumid.as_deref());
-                                DockAction::None
-                            } else {
-                                DockAction::None
-                            }
-                        } else {
-                            DockAction::None
+                    DockHoverTarget::Start => {
+                        self.start_is_pressed = true;
+                        self.pressed_target = Some(PressedDockTarget::Start);
+                        unsafe {
+                            let _ = SetCapture(self.hwnd());
                         }
+                        DockAction::None
+                    }
+                    DockHoverTarget::App(idx) => {
+                        if let Some(app) = self.apps.get_mut(idx) {
+                            if app.lifecycle != DockItemLifecycle::Exiting {
+                                app.is_pressed = true;
+                                self.pressed_target =
+                                    Some(PressedDockTarget::App(app.stable_key.clone()));
+                                unsafe {
+                                    let _ = SetCapture(self.hwnd());
+                                }
+                            }
+                        }
+                        DockAction::None
                     }
                     DockHoverTarget::Chevron => {
                         self.toggle_drawer();
@@ -2947,7 +3172,84 @@ impl FloatingDock {
                     DockHoverTarget::None => DockAction::None,
                 }
             }
+            DockEvent::LeftUp { x_px, y_px } => {
+                let Some(pressed) = self.pressed_target.take() else {
+                    return DockAction::None;
+                };
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                let drawer_interactive = self.drawer_spring.position() > 0.35;
+                let hit = self
+                    .layout
+                    .hit_test(x_px as f32, y_px as f32, drawer_interactive);
+
+                match (pressed, hit) {
+                    (PressedDockTarget::Start, DockHoverTarget::Start) => {
+                        self.start_is_pressed = false;
+                        self.start_click_velocity = CLICK_BOUNCE_IMPULSE;
+                        DockAction::OpenStartMenu
+                    }
+                    (PressedDockTarget::App(key), DockHoverTarget::App(idx)) => {
+                        let valid_match = self.apps.get(idx).is_some_and(|a| {
+                            a.stable_key == key && a.lifecycle != DockItemLifecycle::Exiting
+                        });
+                        if valid_match {
+                            let app = {
+                                let slot = &mut self.apps[idx];
+                                slot.is_pressed = false;
+                                slot.click_velocity = CLICK_BOUNCE_IMPULSE;
+                                slot.clone()
+                            };
+                            // Dismiss temporary edge-reveal smoothly after launching/switching.
+                            if self.edge_revealed && !self.drawer_expanded {
+                                self.edge_revealed = false;
+                                self.edge_dwell_start = None;
+                                self.edge_leave_start = None;
+                            }
+                            if app.windows.len() > 1 {
+                                // Multi-window group click:
+                                // - If one window in the group is already focused -> cycle to next window.
+                                // - Otherwise -> focus the last active window in this group.
+                                let target_hwnd = if let Some(fg_pos) =
+                                    app.windows.iter().position(|w| w.is_foreground)
+                                {
+                                    app.windows[(fg_pos + 1) % app.windows.len()].hwnd
+                                } else {
+                                    self.last_active_group_hwnd
+                                        .get(&app.stable_key)
+                                        .copied()
+                                        .filter(|last| app.windows.iter().any(|w| w.hwnd == *last))
+                                        .or(app.hwnd)
+                                        .unwrap_or(app.windows[0].hwnd)
+                                };
+                                self.last_active_group_hwnd
+                                    .insert(app.stable_key.clone(), target_hwnd);
+                                DockAction::ActivatePreviewWindow(target_hwnd)
+                            } else if let Some(target_hwnd) = app.hwnd {
+                                DockAction::ClickApp(target_hwnd)
+                            } else if let DockSlotKind::Pinned {
+                                path, args, aumid, ..
+                            } = app.kind
+                            {
+                                launch_pinned_target(&path, args.as_deref(), aumid.as_deref());
+                                DockAction::None
+                            } else {
+                                DockAction::None
+                            }
+                        } else {
+                            self.release_all_pressed_flags();
+                            DockAction::None
+                        }
+                    }
+                    _ => {
+                        self.release_all_pressed_flags();
+                        DockAction::None
+                    }
+                }
+            }
             DockEvent::MiddleDown { x_px, y_px } => {
+                self.close_preview_popup();
                 let drawer_interactive = self.drawer_spring.position() > 0.35;
                 if let DockHoverTarget::App(idx) =
                     self.layout
@@ -2977,6 +3279,7 @@ impl FloatingDock {
                 DockAction::None
             }
             DockEvent::RightUp { x_px, y_px } => {
+                self.close_preview_popup();
                 self.clear_tray_tooltip(true);
                 let x = x_px as f32;
                 let y = y_px as f32;
@@ -3024,6 +3327,14 @@ impl FloatingDock {
                 if !defer_heavy_poll && !self.has_active_animation() {
                     return self.poll_and_reload_config(overlay_hwnd);
                 }
+                DockAction::None
+            }
+            DockEvent::PreviewHoverTick => {
+                self.on_preview_hover_timer_fired();
+                DockAction::None
+            }
+            DockEvent::PreviewWatchTick => {
+                self.on_preview_watch_tick();
                 DockAction::None
             }
             DockEvent::TaskbarCreated => {
@@ -3163,13 +3474,303 @@ impl FloatingDock {
                 self.tooltip_target = 1.0;
             }
             DockHoverTarget::App(h) if h < self.apps.len() => {
-                self.tooltip_item = Some(TooltipItem::App(h));
-                self.tooltip_target = 1.0;
+                let suppress_tooltip = self.preview_popup.is_visible()
+                    && !self.apps[h].windows.is_empty();
+                if suppress_tooltip {
+                    self.tooltip_target = 0.0;
+                    self.tooltip_alpha = 0.0;
+                } else {
+                    self.tooltip_item = Some(TooltipItem::App(h));
+                    self.tooltip_target = 1.0;
+                }
             }
             _ => {
                 self.tooltip_target = 0.0;
             }
         }
+
+        self.sync_preview_on_hover_target(target);
+    }
+
+    /// Processes an event from `LycoShellDockPreviewWindow` (hover, leave, card click, or `×` close).
+    pub fn handle_preview_event(&mut self, event: DockPreviewEvent) -> DockAction {
+        if matches!(event, DockPreviewEvent::MouseMove { .. }) {
+            self.preview_grace_deadline = None;
+        }
+
+        match self.preview_popup.handle_event(event) {
+            DockPreviewOutcome::None => DockAction::None,
+            DockPreviewOutcome::ActivateWindow(target_hwnd) => {
+                self.close_preview_popup();
+                if self.edge_revealed && !self.drawer_expanded {
+                    self.edge_revealed = false;
+                    self.edge_dwell_start = None;
+                    self.edge_leave_start = None;
+                }
+                DockAction::ActivatePreviewWindow(target_hwnd)
+            }
+            DockPreviewOutcome::ClosedWindow(_) => {
+                if !self.preview_popup.is_visible() {
+                    self.stop_preview_watch_timer();
+                    self.preview_grace_deadline = None;
+                }
+                notify_desktop_changed();
+                DockAction::None
+            }
+        }
+    }
+
+    fn sync_preview_on_hover_target(&mut self, target: DockHoverTarget) {
+        if !self.dock_enabled
+            || self.fullscreen_active
+            || self.overview_active
+            || self.context_menu_open
+        {
+            self.close_preview_popup();
+            return;
+        }
+
+        let valid_running_app = match target {
+            DockHoverTarget::App(idx) => self.apps.get(idx).and_then(|app| {
+                if app.lifecycle != DockItemLifecycle::Exiting && !app.windows.is_empty() {
+                    Some((idx, app.stable_key.clone()))
+                } else {
+                    None
+                }
+            }),
+            _ => None,
+        };
+
+        if let Some((idx, app_key)) = valid_running_app {
+            self.preview_grace_deadline = None;
+            if self.preview_popup.is_visible() {
+                self.stop_preview_hover_timer();
+                if self.preview_popup.current_app_key() != Some(app_key.as_str()) {
+                    // Direct app-to-app transition: update preview cards immediately without delay.
+                    self.open_preview_for_app(idx);
+                }
+            } else if self.preview_hover_pending_key.as_deref() != Some(app_key.as_str()) {
+                self.preview_hover_pending_key = Some(app_key);
+                unsafe {
+                    let _ = SetTimer(
+                        Some(self.hwnd()),
+                        TIMER_ID_PREVIEW_HOVER,
+                        PREVIEW_HOVER_DELAY_MS,
+                        None,
+                    );
+                }
+                self.preview_hover_timer_active = true;
+            }
+        } else {
+            self.stop_preview_hover_timer();
+            if self.preview_popup.is_visible() && self.preview_grace_deadline.is_none() {
+                // Bridge grace timer (~250ms): give the cursor time to cross the 8px gap
+                // onto the preview popup (or switch directly to another running Dock icon).
+                self.preview_grace_deadline =
+                    Some(Instant::now() + PREVIEW_BRIDGE_GRACE_DURATION);
+            }
+        }
+    }
+
+    fn on_preview_hover_timer_fired(&mut self) {
+        let pending_key = self.preview_hover_pending_key.clone();
+        self.stop_preview_hover_timer();
+
+        if !self.dock_enabled
+            || self.fullscreen_active
+            || self.overview_active
+            || self.context_menu_open
+        {
+            return;
+        }
+
+        let Some(expected_key) = pending_key else {
+            return;
+        };
+        let DockHoverTarget::App(idx) = self.hover else {
+            return;
+        };
+        let Some(app) = self.apps.get(idx) else {
+            return;
+        };
+        if app.lifecycle == DockItemLifecycle::Exiting
+            || app.stable_key != expected_key
+            || app.windows.is_empty()
+        {
+            return;
+        }
+
+        // Re-verify Fullscreen Game Hands-Off right before showing the popup.
+        let (is_fs, _) = evaluate_foreground_obstruction(self.mon_rect);
+        if is_fs {
+            self.fullscreen_active = true;
+            return;
+        }
+
+        self.open_preview_for_app(idx);
+        self.tooltip_target = 0.0;
+        self.tooltip_alpha = 0.0;
+        if !self.has_active_animation() {
+            let _ = self.render_current(false);
+        }
+    }
+
+    fn open_preview_for_app(&mut self, idx: usize) {
+        let Some(app) = self.apps.get(idx) else {
+            return;
+        };
+        if app.windows.is_empty() {
+            self.close_preview_popup();
+            return;
+        }
+
+        let icon_client_cx = self
+            .layout
+            .app_rects
+            .get(idx)
+            .map(|rc| (rc.left + rc.right) * 0.5)
+            .or_else(|| self.layout.app_rest_centers_x.get(idx).copied())
+            .unwrap_or((self.layout.pill_rect.left + self.layout.pill_rect.right) * 0.5);
+
+        let win_origin_x = self.mon_rect.left;
+        let win_origin_y = self.mon_rect.bottom - DOCK_WINDOW_HEIGHT_PX;
+        let icon_screen_cx = win_origin_x + (icon_client_cx.round() as i32);
+        let pill_top_screen_y = win_origin_y + (self.layout.pill_rect.top.round() as i32);
+
+        let app_key = app.stable_key.clone();
+        let specs = app.windows.clone();
+        self.preview_popup.show_for_app(
+            &app_key,
+            &specs,
+            icon_screen_cx,
+            pill_top_screen_y,
+            self.mon_rect,
+            self.theme,
+        );
+
+        if self.preview_popup.is_visible() {
+            self.preview_grace_deadline = None;
+            self.preview_outside_mouse_was_down = is_any_mouse_button_down();
+            self.start_preview_watch_timer();
+        } else {
+            self.stop_preview_watch_timer();
+        }
+    }
+
+    fn on_preview_watch_tick(&mut self) {
+        if !self.preview_popup.is_visible() {
+            self.stop_preview_watch_timer();
+            return;
+        }
+        if !self.dock_enabled
+            || self.overview_active
+            || self.fullscreen_active
+            || self.context_menu_open
+        {
+            self.close_preview_popup();
+            return;
+        }
+
+        if self.preview_popup.prune_closed_windows() {
+            self.stop_preview_watch_timer();
+            self.preview_grace_deadline = None;
+            return;
+        }
+
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_err() {
+            return;
+        }
+
+        let on_preview = self.preview_popup.contains_screen_point(pt);
+        let on_active_icon = self.is_screen_point_on_active_preview_icon(pt);
+
+        let mouse_down = is_any_mouse_button_down();
+        if mouse_down && !self.preview_outside_mouse_was_down && !on_preview {
+            self.close_preview_popup();
+            return;
+        }
+        self.preview_outside_mouse_was_down = mouse_down;
+
+        if on_preview || on_active_icon {
+            self.preview_grace_deadline = None;
+        } else {
+            let now = Instant::now();
+            match self.preview_grace_deadline {
+                None => {
+                    self.preview_grace_deadline = Some(now + PREVIEW_BRIDGE_GRACE_DURATION);
+                }
+                Some(deadline) if now >= deadline => {
+                    self.close_preview_popup();
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    fn is_screen_point_on_active_preview_icon(&self, pt: POINT) -> bool {
+        let Some(active_key) = self.preview_popup.current_app_key() else {
+            return false;
+        };
+        let Some(idx) = self
+            .apps
+            .iter()
+            .position(|a| a.stable_key == active_key && a.lifecycle != DockItemLifecycle::Exiting)
+        else {
+            return false;
+        };
+        let Some(&rc) = self.layout.app_rects.get(idx) else {
+            return false;
+        };
+
+        let win_origin_x = self.mon_rect.left;
+        let win_origin_y = self.mon_rect.bottom - DOCK_WINDOW_HEIGHT_PX;
+        let client_x = (pt.x - win_origin_x) as f32;
+        let client_y = (pt.y - win_origin_y) as f32;
+        client_x >= rc.left - 4.0
+            && client_x <= rc.right + 4.0
+            && client_y >= self.layout.pill_rect.top - 8.0
+            && client_y <= (DOCK_WINDOW_HEIGHT_PX as f32) + 4.0
+    }
+
+    fn stop_preview_hover_timer(&mut self) {
+        self.preview_hover_pending_key = None;
+        if self.preview_hover_timer_active {
+            self.preview_hover_timer_active = false;
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd()), TIMER_ID_PREVIEW_HOVER);
+            }
+        }
+    }
+
+    fn start_preview_watch_timer(&mut self) {
+        if !self.preview_watch_timer_active {
+            self.preview_watch_timer_active = true;
+            unsafe {
+                let _ = SetTimer(
+                    Some(self.hwnd()),
+                    TIMER_ID_PREVIEW_WATCH,
+                    PREVIEW_WATCH_INTERVAL_MS,
+                    None,
+                );
+            }
+        }
+    }
+
+    fn stop_preview_watch_timer(&mut self) {
+        if self.preview_watch_timer_active {
+            self.preview_watch_timer_active = false;
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd()), TIMER_ID_PREVIEW_WATCH);
+            }
+        }
+    }
+
+    pub fn close_preview_popup(&mut self) {
+        self.stop_preview_hover_timer();
+        self.stop_preview_watch_timer();
+        self.preview_grace_deadline = None;
+        self.preview_popup.hide();
     }
 
     fn toggle_drawer(&mut self) {
@@ -3702,6 +4303,9 @@ impl FloatingDock {
             scale_target: f32,
             lift_y: f32,
             lift_target: f32,
+            click_scale: f32,
+            click_velocity: f32,
+            is_pressed: bool,
             icon_retry_count: u8,
             next_icon_retry_at: Option<Instant>,
         }
@@ -3725,6 +4329,9 @@ impl FloatingDock {
                         scale_target: a.scale_target,
                         lift_y: a.lift_y,
                         lift_target: a.lift_target,
+                        click_scale: a.click_scale,
+                        click_velocity: a.click_velocity,
+                        is_pressed: a.is_pressed,
                         icon_retry_count: a.icon_retry_count,
                         next_icon_retry_at: a.next_icon_retry_at,
                     },
@@ -3740,6 +4347,9 @@ impl FloatingDock {
                 item.scale_target = prev.scale_target;
                 item.lift_y = prev.lift_y;
                 item.lift_target = prev.lift_target;
+                item.click_scale = prev.click_scale;
+                item.click_velocity = prev.click_velocity;
+                item.is_pressed = prev.is_pressed;
                 item.slot_weight = prev.slot_weight;
                 item.opacity = prev.opacity;
                 item.entry_y = prev.entry_y;
@@ -3812,6 +4422,7 @@ impl FloatingDock {
                 .filter(|e| e != "applicationframehost.exe");
 
             let mut best: Option<&RunningMeta<'_>> = None;
+            let mut matched_windows: Vec<PreviewWindowSpec> = Vec::new();
             for rm in &running_meta {
                 let is_match = if let Some(ref expected_aumid) = pin_aumid_lower {
                     rm.aumid_key.as_deref() == Some(expected_aumid.as_str())
@@ -3824,6 +4435,11 @@ impl FloatingDock {
                     continue;
                 }
                 claimed_hwnds.insert(rm.entry.hwnd.0 as isize);
+                matched_windows.push(PreviewWindowSpec {
+                    hwnd: rm.entry.hwnd,
+                    title_utf16: rm.entry.display_title_utf16().to_vec(),
+                    is_foreground: rm.entry.hwnd == fg && !rm.entry.is_minimized,
+                });
                 let better = match best {
                     None => true,
                     Some(cur) => {
@@ -3868,6 +4484,7 @@ impl FloatingDock {
                 }
             }
 
+            matched_windows.sort_by_key(|w| w.hwnd.0 as usize);
             let inherited_aumid = pin.aumid.clone().or(matched_aumid);
             let mut item = make_pinned_dock_item(
                 source,
@@ -3876,6 +4493,7 @@ impl FloatingDock {
                 inherited_aumid,
                 stable_key.clone(),
                 best.map(|m| m.entry),
+                matched_windows,
                 fg,
             );
             apply_prev_or_enter(&mut item);
@@ -3910,6 +4528,7 @@ impl FloatingDock {
                     let mut exiting = prev.clone();
                     exiting.lifecycle = DockItemLifecycle::Exiting;
                     exiting.hwnd = None;
+                    exiting.windows.clear();
                     exiting.is_foreground = false;
                     exiting.hover_target = 0.0;
                     exiting.scale_target = 1.0;
@@ -3921,40 +4540,90 @@ impl FloatingDock {
 
         let pinned_count = new_pinned.len();
 
-        // 2. Unpinned Running Apps (preserving stable visual order + smooth Exiting glide-out).
+        // 2. Unpinned Running Apps grouped by normalized app key (AUMID -> lowercase exe -> HWND)
+        // so multiple windows/processes of the same app (e.g. normal + Admin powershell.exe)
+        // collapse into a single Dock icon with `windows: Vec<PreviewWindowSpec>`.
         let unpinned_meta: Vec<&RunningMeta<'_>> = running_meta
             .iter()
             .filter(|rm| !claimed_hwnds.contains(&(rm.entry.hwnd.0 as isize)))
             .collect();
 
-        let mut new_unpinned: Vec<DockAppItem> = Vec::new();
-        let mut placed_unpinned_hwnds: HashSet<isize> = HashSet::new();
+        let mut unpinned_groups: HashMap<String, Vec<&RunningMeta<'_>>> = HashMap::new();
+        let mut unpinned_group_order: Vec<String> = Vec::new();
+        for rm in unpinned_meta {
+            let gkey = unpinned_group_key(
+                rm.aumid_key.as_deref(),
+                rm.exe_name_lower.as_deref(),
+                rm.entry.hwnd,
+            );
+            if !unpinned_groups.contains_key(&gkey) {
+                unpinned_group_order.push(gkey.clone());
+            }
+            unpinned_groups.entry(gkey).or_default().push(rm);
+        }
 
-        for prev in &self.apps[prev_pinned_count..] {
-            if let Some(prev_hwnd) = prev.hwnd {
-                if let Some(rm) = unpinned_meta.iter().find(|rm| rm.entry.hwnd == prev_hwnd) {
-                    if active_count < MAX_DOCK_APPS {
-                        let mut item = make_unpinned_dock_item(
-                            rm.entry,
-                            rm.exe_path.clone(),
-                            rm.exe_name_lower.clone(),
-                            rm.aumid.clone(),
-                            fg,
-                        );
-                        apply_prev_or_enter(&mut item);
-                        placed_unpinned_hwnds.insert(rm.entry.hwnd.0 as isize);
-                        new_unpinned.push(item);
-                        active_count += 1;
-                        continue;
+        let build_unpinned_group_item = |gkey: &str, members: &[&RunningMeta<'_>]| -> DockAppItem {
+            let mut best: Option<&RunningMeta<'_>> = None;
+            let mut matched_windows: Vec<PreviewWindowSpec> = Vec::with_capacity(members.len());
+            for &rm in members {
+                matched_windows.push(PreviewWindowSpec {
+                    hwnd: rm.entry.hwnd,
+                    title_utf16: rm.entry.display_title_utf16().to_vec(),
+                    is_foreground: rm.entry.hwnd == fg && !rm.entry.is_minimized,
+                });
+                let better = match best {
+                    None => true,
+                    Some(cur) => {
+                        let rm_fg = rm.entry.hwnd == fg && !rm.entry.is_minimized;
+                        let cur_fg = cur.entry.hwnd == fg && !cur.entry.is_minimized;
+                        if rm_fg != cur_fg {
+                            rm_fg
+                        } else if rm.entry.is_minimized != cur.entry.is_minimized {
+                            !rm.entry.is_minimized
+                        } else {
+                            false
+                        }
                     }
+                };
+                if better {
+                    best = Some(rm);
                 }
             }
-            // Previous unpinned window closed (or was already exiting): keep in `Exiting` until pruned.
+            matched_windows.sort_by_key(|w| w.hwnd.0 as usize);
+            let rep = best.expect("unpinned group is non-empty");
+            make_unpinned_dock_item(
+                rep.entry,
+                gkey.to_owned(),
+                rep.exe_path.clone(),
+                rep.exe_name_lower.clone(),
+                rep.aumid.clone(),
+                matched_windows,
+                fg,
+            )
+        };
+
+        let mut new_unpinned: Vec<DockAppItem> = Vec::new();
+        let mut placed_group_keys: HashSet<String> = HashSet::new();
+
+        for prev in &self.apps[prev_pinned_count..] {
+            if let Some(members) = unpinned_groups.get(&prev.stable_key) {
+                if !placed_group_keys.contains(&prev.stable_key) && active_count < MAX_DOCK_APPS {
+                    let mut item = build_unpinned_group_item(&prev.stable_key, members);
+                    apply_prev_or_enter(&mut item);
+                    placed_group_keys.insert(prev.stable_key.clone());
+                    new_unpinned.push(item);
+                    active_count += 1;
+                    continue;
+                }
+            }
+            // Previous unpinned group closed (or was already exiting): keep in `Exiting` until pruned.
             if animate_changes && prev.slot_weight >= EXIT_PRUNE_WEIGHT {
                 let mut exiting = prev.clone();
                 exiting.lifecycle = DockItemLifecycle::Exiting;
                 exiting.hwnd = None;
+                exiting.windows.clear();
                 exiting.is_foreground = false;
+                exiting.is_pressed = false;
                 exiting.hover_target = 0.0;
                 exiting.scale_target = 1.0;
                 exiting.lift_target = 0.0;
@@ -3962,22 +4631,18 @@ impl FloatingDock {
             }
         }
 
-        for rm in unpinned_meta {
+        for gkey in unpinned_group_order {
             if active_count >= MAX_DOCK_APPS {
                 break;
             }
-            if !placed_unpinned_hwnds.contains(&(rm.entry.hwnd.0 as isize)) {
-                let mut item = make_unpinned_dock_item(
-                    rm.entry,
-                    rm.exe_path.clone(),
-                    rm.exe_name_lower.clone(),
-                    rm.aumid.clone(),
-                    fg,
-                );
-                apply_prev_or_enter(&mut item);
-                placed_unpinned_hwnds.insert(rm.entry.hwnd.0 as isize);
-                new_unpinned.push(item);
-                active_count += 1;
+            if !placed_group_keys.contains(&gkey) {
+                if let Some(members) = unpinned_groups.get(&gkey) {
+                    let mut item = build_unpinned_group_item(&gkey, members);
+                    apply_prev_or_enter(&mut item);
+                    placed_group_keys.insert(gkey);
+                    new_unpinned.push(item);
+                    active_count += 1;
+                }
             }
         }
 
@@ -3985,11 +4650,22 @@ impl FloatingDock {
         new_apps.extend(new_pinned);
         new_apps.extend(new_unpinned);
 
+        // Remember the most recently foregrounded window per group for smart click restoration.
+        for item in &new_apps {
+            if let Some(fg_win) = item.windows.iter().find(|w| w.is_foreground) {
+                self.last_active_group_hwnd
+                    .insert(item.stable_key.clone(), fg_win.hwnd);
+            }
+        }
+        self.last_active_group_hwnd
+            .retain(|k, _| new_apps.iter().any(|a| a.stable_key == *k && !a.windows.is_empty()));
+
         let changed = self.pinned_count != pinned_count
             || self.apps.len() != new_apps.len()
             || self.apps.iter().zip(new_apps.iter()).any(|(a, b)| {
                 a.stable_key != b.stable_key
                     || a.hwnd != b.hwnd
+                    || a.windows.len() != b.windows.len()
                     || a.is_foreground != b.is_foreground
                     || a.is_minimized != b.is_minimized
                     || a.lifecycle != b.lifecycle
@@ -4009,6 +4685,22 @@ impl FloatingDock {
                 self.tooltip_target = 0.0;
             }
         }
+        if changed && self.preview_popup.is_visible() {
+            if let Some(active_key) = self
+                .preview_popup
+                .current_app_key()
+                .map(std::borrow::ToOwned::to_owned)
+            {
+                match self.apps.iter().position(|a| {
+                    a.stable_key == active_key
+                        && a.lifecycle != DockItemLifecycle::Exiting
+                        && !a.windows.is_empty()
+                }) {
+                    Some(idx) => self.open_preview_for_app(idx),
+                    None => self.close_preview_popup(),
+                }
+            }
+        }
         let icons_loaded = self.renderer.warm_icons(&self.apps);
         changed || icons_loaded
     }
@@ -4019,6 +4711,7 @@ impl FloatingDock {
         self.intellihide_obstructed = is_obstructed;
 
         if is_fullscreen {
+            self.close_preview_popup();
             self.edge_revealed = false;
             self.edge_dwell_start = None;
             self.edge_leave_start = None;
@@ -4039,7 +4732,10 @@ impl FloatingDock {
         } else if !self.intellihide_obstructed {
             true
         } else {
-            self.edge_revealed || self.drawer_expanded || self.context_menu_open
+            self.edge_revealed
+                || self.drawer_expanded
+                || self.context_menu_open
+                || self.preview_popup.is_visible()
         };
 
         let target = if should_show { 1.0 } else { 0.0 };
@@ -4161,7 +4857,7 @@ impl FloatingDock {
             let pill_top_screen = win_origin_y + (PILL_REST_TOP as i32);
             let inside_dock_band = on_primary_x && pt.y >= pill_top_screen - 12;
 
-            if inside_dock_band || self.drawer_expanded {
+            if inside_dock_band || self.drawer_expanded || self.preview_popup.is_visible() {
                 self.edge_leave_start = None;
             } else {
                 let now = Instant::now();
@@ -4780,6 +5476,22 @@ impl FloatingDock {
         );
     }
 
+    fn release_all_pressed_flags(&mut self) {
+        self.start_is_pressed = false;
+        for app in &mut self.apps {
+            app.is_pressed = false;
+        }
+    }
+
+    fn cancel_pressed_icon(&mut self) {
+        if self.pressed_target.take().is_some() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
+        self.release_all_pressed_flags();
+    }
+
     fn render_current(&self, wait_for_vblank: bool) -> Result<(), String> {
         self.renderer.render_frame(
             self.theme,
@@ -4788,6 +5500,7 @@ impl FloatingDock {
             self.drawer_expanded,
             self.is_overflow_open,
             self.start_scale,
+            self.start_click_scale,
             self.start_hover_progress,
             &self.layout,
             &self.apps,
@@ -4813,6 +5526,8 @@ impl Drop for FloatingDock {
         DOCK_HOVERING_INTERACTIVE.store(false, Ordering::Relaxed);
         clear_pending_events();
 
+        self.preview_popup.hide();
+
         let hwnd = self.hwnd();
         if !hwnd.is_invalid() {
             unsafe {
@@ -4824,6 +5539,8 @@ impl Drop for FloatingDock {
                 let _ = KillTimer(Some(hwnd), TIMER_ID_TASKBAR_PINS_SYNC);
                 let _ = KillTimer(Some(hwnd), TIMER_ID_CC_REPOSITION);
                 let _ = KillTimer(Some(hwnd), TIMER_ID_CONFIG_POLL);
+                let _ = KillTimer(Some(hwnd), TIMER_ID_PREVIEW_HOVER);
+                let _ = KillTimer(Some(hwnd), TIMER_ID_PREVIEW_WATCH);
             }
         }
 
@@ -4945,6 +5662,7 @@ fn make_pinned_dock_item(
     aumid: Option<String>,
     stable_key: String,
     matched_entry: Option<&WindowEntry>,
+    matched_windows: Vec<PreviewWindowSpec>,
     fg_hwnd: HWND,
 ) -> DockAppItem {
     let aumid_key = aumid
@@ -4972,6 +5690,7 @@ fn make_pinned_dock_item(
             aumid_key,
         },
         hwnd,
+        windows: matched_windows,
         stable_key,
         title_utf16,
         initial_utf16: first_initial_utf16(&pin.name),
@@ -4990,14 +5709,40 @@ fn make_pinned_dock_item(
         scale_target: 1.0,
         lift_y: 0.0,
         lift_target: 0.0,
+        click_scale: 1.0,
+        click_velocity: 0.0,
+        is_pressed: false,
     }
+}
+
+/// Normalized grouping key for unpinned running windows so multiple windows/processes
+/// of the same application (e.g. normal + elevated `powershell.exe` or multi-window UWP)
+/// merge into a single Dock icon.
+fn unpinned_group_key(
+    aumid_key: Option<&str>,
+    exe_name_lower: Option<&str>,
+    hwnd: HWND,
+) -> String {
+    if let Some(aumid) = aumid_key {
+        if !aumid.is_empty() {
+            return format!("app:aumid:{aumid}");
+        }
+    }
+    if let Some(exe) = exe_name_lower {
+        if !exe.is_empty() && exe != "applicationframehost.exe" {
+            return format!("app:exe:{exe}");
+        }
+    }
+    format!("hwnd:{}", hwnd.0 as isize)
 }
 
 fn make_unpinned_dock_item(
     entry: &WindowEntry,
+    stable_key: String,
     exe_path: Option<String>,
     exe_name_lower: Option<String>,
     aumid: Option<String>,
+    matched_windows: Vec<PreviewWindowSpec>,
     fg_hwnd: HWND,
 ) -> DockAppItem {
     let aumid_key = aumid
@@ -5022,7 +5767,8 @@ fn make_unpinned_dock_item(
             aumid_key,
         },
         hwnd: Some(entry.hwnd),
-        stable_key: format!("hwnd:{}", entry.hwnd.0 as isize),
+        windows: matched_windows,
+        stable_key,
         title_utf16: entry.display_title_utf16().to_vec(),
         initial_utf16: first_initial_utf16(label),
         is_minimized: entry.is_minimized,
@@ -5044,6 +5790,9 @@ fn make_unpinned_dock_item(
         scale_target: 1.0,
         lift_y: 0.0,
         lift_target: 0.0,
+        click_scale: 1.0,
+        click_velocity: 0.0,
+        is_pressed: false,
     }
 }
 
@@ -5162,6 +5911,13 @@ fn evaluate_foreground_obstruction(mon_rect: RECT) -> (bool, bool) {
 
     let covers_bottom_dock_band = rect.bottom >= mon_rect.bottom - INTELLIHIDE_OVERLAP_MARGIN_PX;
     (false, covers_bottom_dock_band)
+}
+
+#[inline]
+fn is_any_mouse_button_down() -> bool {
+    let left = (unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } as u16 & 0x8000) != 0;
+    let right = (unsafe { GetAsyncKeyState(i32::from(VK_RBUTTON.0)) } as u16 & 0x8000) != 0;
+    left || right
 }
 
 fn is_ignored_shell_or_desktop_class(class_name: &str) -> bool {
@@ -5961,6 +6717,15 @@ unsafe extern "system" fn dock_wnd_proc(
             push_dock_event(DockEvent::LeftDown { x_px, y_px });
             LRESULT(0)
         }
+        WM_LBUTTONUP => {
+            let (x_px, y_px) = unpack_signed_lparam_xy(lparam);
+            push_dock_event(DockEvent::LeftUp { x_px, y_px });
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            push_dock_event(DockEvent::CaptureChanged);
+            LRESULT(0)
+        }
         WM_MBUTTONDOWN => {
             let (x_px, y_px) = unpack_signed_lparam_xy(lparam);
             push_dock_event(DockEvent::MiddleDown { x_px, y_px });
@@ -5982,6 +6747,8 @@ unsafe extern "system" fn dock_wnd_proc(
                 TIMER_ID_TASKBAR_PINS_SYNC => push_dock_event(DockEvent::TaskbarPinsSyncTick),
                 TIMER_ID_CC_REPOSITION => push_dock_event(DockEvent::ControlCenterRepositionTick),
                 TIMER_ID_CONFIG_POLL => push_dock_event(DockEvent::ConfigPollTick),
+                TIMER_ID_PREVIEW_HOVER => push_dock_event(DockEvent::PreviewHoverTick),
+                TIMER_ID_PREVIEW_WATCH => push_dock_event(DockEvent::PreviewWatchTick),
                 _ => {}
             }
             LRESULT(0)

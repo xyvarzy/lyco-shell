@@ -46,16 +46,16 @@ const DOCK_THEMES: ReadonlyArray<{
 interface ShellPageProps {
   config: ConfigPayload;
   moduleStatus: ModuleStatusPayload;
-  launchingShell: boolean;
-  onLaunchShell: () => void;
+  shellTransition: "starting" | "stopping" | null;
+  onToggleShell: (next: boolean) => void;
   onUpdate: (patch: SaveConfigInput) => void;
 }
 
 export function ShellPage({
   config,
   moduleStatus,
-  launchingShell,
-  onLaunchShell,
+  shellTransition,
+  onToggleShell,
   onUpdate,
 }: ShellPageProps) {
   const enableShellLabelId = useId();
@@ -65,6 +65,12 @@ export function ShellPage({
   const shellInstalled = moduleStatus.shellInstalled;
   const shellRunning = moduleStatus.shellRunning;
   const controlsLocked = !shellInstalled;
+  const shellChecked =
+    shellTransition === "starting"
+      ? true
+      : shellTransition === "stopping"
+        ? false
+        : shellRunning;
 
   const activeThemeMeta =
     DOCK_THEMES.find((t) => t.value === config.dockTheme) ?? DOCK_THEMES[0];
@@ -135,11 +141,13 @@ export function ShellPage({
               <p className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
                 {!shellInstalled
                   ? "Install lyco-shell.exe first to launch the desktop shell runtime."
-                  : shellRunning
-                    ? "lyco-shell is currently running. To fully exit, use System Tray → Quit (required by uiAccess process isolation)."
-                    : launchingShell
-                      ? "Launching lyco-shell.exe via Explorer…"
-                      : "Start lyco-shell.exe in the background to enable Dock, Overview, and Stage Manager."}
+                  : shellTransition === "stopping"
+                    ? "Signaling lyco-shell to exit gracefully and restore the native Windows Taskbar…"
+                    : shellTransition === "starting"
+                      ? "Saving shell_enabled and launching lyco-shell.exe…"
+                      : shellRunning
+                        ? "lyco-shell is running. Toggle off to trigger a cooperative graceful exit and restore the native Windows Taskbar."
+                        : "lyco-shell is stopped. Toggle on to launch Dock, Overview, and Stage Manager."}
               </p>
               {moduleStatus.shellPath && (
                 <p
@@ -156,13 +164,9 @@ export function ShellPage({
             <ToggleSwitch
               id="enable-shell-switch"
               labelledBy={enableShellLabelId}
-              checked={shellRunning}
-              disabled={!shellInstalled || shellRunning || launchingShell}
-              onChange={(next) => {
-                if (next && !shellRunning) {
-                  onLaunchShell();
-                }
-              }}
+              checked={shellChecked}
+              disabled={!shellInstalled || shellTransition !== null}
+              onChange={onToggleShell}
             />
           </div>
         </div>
@@ -177,7 +181,12 @@ export function ShellPage({
           controlsLocked ? "opacity-60" : "",
         ].join(" ")}
       >
-        <SectionTitle title="Dock" />
+        <SectionTitle
+          title="Dock"
+          badge={
+            shellInstalled && !shellRunning ? "Applies on launch" : undefined
+          }
+        />
         <SettingCard>
           <div className="flex items-start justify-between gap-4 px-4 py-3.5">
             <div>

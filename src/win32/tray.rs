@@ -11,8 +11,9 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetCursorPos, HICON, HMENU, IDI_APPLICATION, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, PostMessageW, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
+    GetCursorPos, GetSystemMetrics, HICON, HMENU, IDI_APPLICATION, IMAGE_ICON, LR_SHARED,
+    LoadIconW, LoadImageW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PostMessageW,
+    RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SetForegroundWindow,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
     WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW,
     WS_OVERLAPPED,
@@ -20,6 +21,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 const TRAY_CLASS_NAME: PCWSTR = w!("LycoShellSystemTrayWindow");
+const APP_ICON_RESOURCE_ID: usize = 1;
+const TRAY_ICON_RESOURCE_ID: usize = 2;
 const TRAY_ICON_ID: u32 = 1;
 const WM_TRAY_ICON: u32 = WM_APP + 101;
 const TRAY_TOOLTIP: &str = "lyco-shell";
@@ -195,10 +198,10 @@ impl SystemTray {
             WM_TASKBAR_CREATED.store(msg_tc, Ordering::Release);
         }
 
-        // Prefer embedded application icon (resource ID 1) if present; fall back to `IDI_APPLICATION`.
-        let hicon = unsafe { LoadIconW(Some(hinstance), PCWSTR(1 as *const u16)) }
-            .or_else(|_| unsafe { LoadIconW(None, IDI_APPLICATION) })
-            .unwrap_or_default();
+        // Load the embedded multi-resolution application icon (resource ID 1) sized to the
+        // system small-icon DPI metrics (`SM_CXSMICON` x `SM_CYSMICON`), falling back cleanly
+        // to `LoadIconW` and then `IDI_APPLICATION` if unavailable.
+        let hicon = load_tray_icon(hinstance);
 
         TRAY_HWND.store(hwnd.0 as isize, Ordering::Release);
         TRAY_HICON.store(hicon.0 as isize, Ordering::Release);
@@ -294,6 +297,32 @@ impl Drop for SystemTray {
             }
         }
     }
+}
+
+fn load_tray_icon(hinstance: HINSTANCE) -> HICON {
+    let cx = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+    let cy = unsafe { GetSystemMetrics(SM_CYSMICON) }.max(16);
+
+    for resource_id in [TRAY_ICON_RESOURCE_ID, APP_ICON_RESOURCE_ID] {
+        if let Ok(handle) = unsafe {
+            LoadImageW(
+                Some(hinstance),
+                PCWSTR(resource_id as *const u16),
+                IMAGE_ICON,
+                cx,
+                cy,
+                LR_SHARED,
+            )
+        } {
+            if !handle.is_invalid() {
+                return HICON(handle.0);
+            }
+        }
+    }
+
+    unsafe { LoadIconW(Some(hinstance), PCWSTR(APP_ICON_RESOURCE_ID as *const u16)) }
+        .or_else(|_| unsafe { LoadIconW(None, IDI_APPLICATION) })
+        .unwrap_or_default()
 }
 
 fn register_notify_icon(hwnd: HWND, hicon: HICON) -> bool {

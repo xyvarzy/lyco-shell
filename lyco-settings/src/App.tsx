@@ -55,6 +55,7 @@ export default function App() {
   const [config, setConfig] = useState<ConfigPayload>({
     configPath: "config.toml",
     fileExists: false,
+    shellEnabled: true,
     dockEnabled: true,
     dockTheme: "dark",
     pinnedAppsCount: 1,
@@ -68,9 +69,10 @@ export default function App() {
     notchRunning: false,
     notchPath: null,
   });
-  const [launchingModule, setLaunchingModule] = useState<
-    "shell" | "notch" | null
+  const [shellTransition, setShellTransition] = useState<
+    "starting" | "stopping" | null
   >(null);
+  const [launchingNotch, setLaunchingNotch] = useState(false);
   const [syncState, setSyncState] = useState<
     "loading" | "synced" | "saving" | "error"
   >("loading");
@@ -157,6 +159,7 @@ export default function App() {
     async (patch: SaveConfigInput) => {
       setConfig((prev) => ({
         ...prev,
+        shellEnabled: patch.shellEnabled ?? prev.shellEnabled,
         dockEnabled: patch.dockEnabled ?? prev.dockEnabled,
         dockTheme: patch.dockTheme ?? prev.dockTheme,
         hiddenTaskbarPinsCount: patch.clearHiddenTaskbarPins
@@ -170,25 +173,80 @@ export default function App() {
         const saved = await persistConfig(patch);
         setConfig(saved);
         setSyncState("synced");
+        return true;
       } catch (err) {
         setSyncState("error");
         setErrorMessage(err instanceof Error ? err.message : String(err));
         void loadConfig();
+        return false;
       }
     },
     [loadConfig],
   );
 
-  const handleLaunchModule = useCallback(async (target: "shell" | "notch") => {
-    setLaunchingModule(target);
+  const handleToggleShell = useCallback(
+    async (enable: boolean) => {
+      if (!moduleStatus.shellInstalled || shellTransition !== null) return;
+      setErrorMessage(null);
+
+      if (!enable) {
+        // Cooperative shutdown: write `shell_enabled = false`, wait for 500ms live-reload exit,
+        // then refresh module status so UI reflects "Stopped".
+        setShellTransition("stopping");
+        try {
+          const ok = await applyUpdate({ shellEnabled: false });
+          if (ok) {
+            await new Promise((resolve) => window.setTimeout(resolve, 800));
+            const status = await fetchModuleStatus();
+            setModuleStatus(status);
+            if (status.shellRunning) {
+              await new Promise((resolve) => window.setTimeout(resolve, 500));
+              await refreshModules();
+            }
+          }
+        } finally {
+          setShellTransition(null);
+        }
+        return;
+      }
+
+      // Cooperative launch: write `shell_enabled = true` FIRST, then spawn `lyco-shell.exe`
+      // if not already running, and refresh module status.
+      setShellTransition("starting");
+      try {
+        const ok = await applyUpdate({ shellEnabled: true });
+        if (!ok) return;
+
+        const latest = await fetchModuleStatus();
+        if (!latest.shellRunning) {
+          const launched = await launchModule("shell");
+          setModuleStatus(launched);
+          if (!launched.shellRunning) {
+            await new Promise((resolve) => window.setTimeout(resolve, 450));
+            await refreshModules();
+          }
+        } else {
+          setModuleStatus(latest);
+        }
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : String(err));
+      } finally {
+        setShellTransition(null);
+      }
+    },
+    [applyUpdate, moduleStatus.shellInstalled, refreshModules, shellTransition],
+  );
+
+  const handleLaunchNotch = useCallback(async () => {
+    setLaunchingNotch(true);
     setErrorMessage(null);
     try {
-      const updated = await launchModule(target);
+      const updated = await launchModule("notch");
       setModuleStatus(updated);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
-      setLaunchingModule(null);
+      setLaunchingNotch(false);
     }
   }, []);
 
@@ -456,8 +514,8 @@ export default function App() {
             <ShellPage
               config={config}
               moduleStatus={moduleStatus}
-              launchingShell={launchingModule === "shell"}
-              onLaunchShell={() => void handleLaunchModule("shell")}
+              shellTransition={shellTransition}
+              onToggleShell={(next) => void handleToggleShell(next)}
               onUpdate={(patch) => void applyUpdate(patch)}
             />
           )}
@@ -465,8 +523,8 @@ export default function App() {
           {activeSegment === "notch" && (
             <NotchPage
               moduleStatus={moduleStatus}
-              launchingNotch={launchingModule === "notch"}
-              onLaunchNotch={() => void handleLaunchModule("notch")}
+              launchingNotch={launchingNotch}
+              onLaunchNotch={() => void handleLaunchNotch()}
             />
           )}
         </main>
