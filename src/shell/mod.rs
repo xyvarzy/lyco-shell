@@ -29,7 +29,8 @@ use crate::win32::enum_windows::{
     StagedWindow, activate_window, capture_foreground_outgoing_window,
     clamp_window_onto_visible_screen_if_offscreen, default_selected_index,
     enumerate_switcher_windows, get_window_target_rect, is_fullscreen_game_or_elevated,
-    set_dwm_transitions_disabled, stage_window_offscreen, unstage_all_windows, unstage_window,
+    set_dwm_transitions_disabled, should_keep_hands_off, stage_window_offscreen,
+    unstage_all_windows, unstage_window,
 };
 use crate::win32::hotkey::{HotkeyAction, HotkeyGuard, OverviewNavHotkeysGuard};
 use crate::win32::keyboard_hook::{self, KeyboardHookGuard, SwitcherEvent};
@@ -1881,7 +1882,6 @@ struct OverviewCardStart {
     start_rect_px: RECT,
     relayout_from_px: RECT,
     was_visible_before_filter: bool,
-    is_minimized: bool,
     is_offscreen_or_minimized: bool,
     search_title_lower: String,
     search_class_lower: String,
@@ -2813,10 +2813,10 @@ impl ShellApp {
         }
 
         // 2. Stage Manager Mode ON: route directly into `lyco-shell`'s Stage-Manager Dual-Swap path
-        //    (skip for protected fullscreen games / elevated windows — focus directly instead).
+        //    (skip ONLY for fullscreen games / protected processes; normal Admin apps participate).
         if self.stage_manager_enabled
             && self.controller.state() == OverlayState::Hidden
-            && !is_fullscreen_game_or_elevated(target_hwnd)
+            && !should_keep_hands_off(target_hwnd)
         {
             self.sync_work_area_while_hidden()?;
             let (base_sizes, card_ids, out_id) = self.capture_and_populate_strip();
@@ -3423,12 +3423,13 @@ impl ShellApp {
             .get(incoming_index)
             .map(|c| (c.entry.hwnd, c.entry.is_minimized))
             .ok_or_else(|| "invalid incoming_index for Dual-Swap".to_owned())?;
-        // Hands-off protection: when switching to a fullscreen game or elevated window,
+        // Hands-off protection: when switching to a fullscreen game or protected game process,
         // skip Stage Manager Dual-Swap and switch focus directly without touching styles/bounds.
-        if is_fullscreen_game_or_elevated(incoming_hwnd) {
+        // Normal non-fullscreen Admin apps (PowerShell Admin, Task Manager) participate normally.
+        if should_keep_hands_off(incoming_hwnd) {
             tracing::debug!(
                 ?incoming_hwnd,
-                "Skipping Stage-Manager Dual-Swap for protected fullscreen game / elevated target"
+                "Skipping Stage-Manager Dual-Swap for fullscreen game / protected process"
             );
             return Ok(false);
         }
@@ -3442,8 +3443,8 @@ impl ShellApp {
 
         let dest_hwnd = self.window.hwnd();
 
-        // Collect ALL visible, non-minimized, non-staged, non-protected desktop windows besides
-        // `incoming_hwnd` in front-to-back Z-order from `EnumWindows`.
+        // Collect ALL visible, non-minimized, non-staged desktop windows besides `incoming_hwnd`
+        // (excluding fullscreen games / protected processes) in front-to-back Z-order.
         let mut outgoing_hwnds: Vec<HWND> = enumerate_switcher_windows(dest_hwnd)
             .into_iter()
             .filter(|entry| {
@@ -3451,7 +3452,7 @@ impl ShellApp {
                     && !entry.is_minimized
                     && !unsafe { IsIconic(entry.hwnd) }.as_bool()
                     && self.staged_windows.get_rect(entry.hwnd).is_none()
-                    && !is_fullscreen_game_or_elevated(entry.hwnd)
+                    && !should_keep_hands_off(entry.hwnd)
             })
             .map(|entry| entry.hwnd)
             .collect();
@@ -3461,7 +3462,7 @@ impl ShellApp {
                 if fg_hwnd != incoming_hwnd
                     && !unsafe { IsIconic(fg_hwnd) }.as_bool()
                     && self.staged_windows.get_rect(fg_hwnd).is_none()
-                    && !is_fullscreen_game_or_elevated(fg_hwnd)
+                    && !should_keep_hands_off(fg_hwnd)
                 {
                     outgoing_hwnds.push(fg_hwnd);
                 }
@@ -3936,7 +3937,6 @@ impl ShellApp {
                 start_rect_px,
                 relayout_from_px: slot_thumb_px,
                 was_visible_before_filter: true,
-                is_minimized,
                 is_offscreen_or_minimized,
                 search_title_lower: card.entry.title.to_lowercase(),
                 search_class_lower: query_window_class_name_lower(card.entry.hwnd),
@@ -4254,7 +4254,7 @@ impl ShellApp {
             let is_protected = self
                 .cards
                 .get(idx)
-                .is_some_and(|c| is_fullscreen_game_or_elevated(c.entry.hwnd));
+                .is_some_and(|c| should_keep_hands_off(c.entry.hwnd));
             let should_stage_old = self.stage_manager_enabled
                 && idx != incoming_index
                 && !start_meta.is_offscreen_or_minimized

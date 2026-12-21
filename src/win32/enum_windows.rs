@@ -11,7 +11,9 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -24,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetWindowPlacement, SetWindowPos, ShowWindow, SystemParametersInfoW,
     WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_EX_TOOLWINDOW, WS_THICKFRAME,
 };
-use windows::core::BOOL;
+use windows::core::{BOOL, PWSTR};
 
 /// Metadata for a single eligible top-level window shown in the switcher overlay.
 #[derive(Debug, Clone)]
@@ -253,11 +255,11 @@ pub fn clamp_window_onto_visible_screen_if_offscreen(hwnd: HWND) {
     if window_pid != 0 && window_pid == std::process::id() {
         return;
     }
-    // Hands-off protection: never move or clamp fullscreen games or elevated processes.
-    if is_fullscreen_game_or_elevated(hwnd) {
+    // Hands-off protection: never move or clamp fullscreen games or protected game processes.
+    if should_keep_hands_off(hwnd) {
         tracing::debug!(
             ?hwnd,
-            "Skipping off-screen clamp for protected fullscreen game / elevated window"
+            "Skipping off-screen clamp for fullscreen game / protected process"
         );
         return;
     }
@@ -500,25 +502,95 @@ fn is_process_elevated_or_inaccessible(hwnd: HWND) -> bool {
     token_is_elevated != 0
 }
 
-/// Anti-cheat-safe read-only/hands-off classifier:
-/// Returns `true` if `hwnd` is a fullscreen borderless/D3D game window OR belongs to an
-/// elevated / access-denied process. `lyco-shell` must never inject `SendInput`, modify styles,
-/// hide, move, or resize such windows.
-pub fn is_fullscreen_game_or_elevated(hwnd: HWND) -> bool {
+/// Returns `true` if `hwnd` is a borderless/exclusive fullscreen game window (excluding
+/// desktop/Explorer/WorkerW) OR `SHQueryUserNotificationState` reports `QUNS_RUNNING_D3D_FULL_SCREEN`
+/// while `hwnd` is the active foreground window.
+pub fn is_fullscreen_game(hwnd: HWND) -> bool {
     if hwnd.is_invalid() {
         return false;
     }
     if is_fullscreen_game_window(hwnd) {
         return true;
     }
-    if is_process_elevated_or_inaccessible(hwnd) {
-        return true;
-    }
     (unsafe { GetForegroundWindow() }) == hwnd && is_d3d_fullscreen_active()
 }
 
-/// Returns `true` when the current foreground window is a fullscreen game or elevated process
-/// (or exclusive D3D fullscreen is active). Used to suppress synthetic `SendInput` calls.
+/// Returns `true` when `hwnd`'s owning process is elevated (Administrator) or inaccessible
+/// (`ERROR_ACCESS_DENIED` under `PROCESS_QUERY_LIMITED_INFORMATION` / `TOKEN_QUERY`).
+pub fn is_elevated_window(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    is_process_elevated_or_inaccessible(hwnd)
+}
+
+/// Returns `true` when `hwnd` belongs to a protected game executable (e.g. `GenshinImpact.exe`)
+/// even if the user temporarily switches the game into Windowed mode.
+pub fn is_protected_process(hwnd: HWND) -> bool {
+    const PROTECTED_EXES: &[&str] = &["genshinimpact.exe"];
+
+    if hwnd.is_invalid() {
+        return false;
+    }
+    let mut pid: u32 = 0;
+    // SAFETY: Read-only query for owning process ID.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+
+    // SAFETY: Minimal read-only access right (`PROCESS_QUERY_LIMITED_INFORMATION`).
+    let Ok(proc_handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+    else {
+        return false;
+    };
+    let _proc_guard = OwnedHandle(proc_handle);
+
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    // SAFETY: `buf` is valid writable UTF-16 storage of length `len`.
+    if unsafe {
+        QueryFullProcessImageNameW(proc_handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+    }
+    .is_err()
+    {
+        return false;
+    }
+
+    let used = (len as usize).min(buf.len());
+    if used == 0 {
+        return false;
+    }
+    let full_path = String::from_utf16_lossy(&buf[..used]);
+    let exe_name = full_path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(&full_path);
+
+    PROTECTED_EXES
+        .iter()
+        .any(|protected| exe_name.eq_ignore_ascii_case(protected))
+}
+
+/// Hands-off guard for Stage Manager window staging/repositioning:
+/// Returns `true` ONLY for fullscreen games (`is_fullscreen_game`) or protected game executables
+/// (`is_protected_process`, e.g. `GenshinImpact.exe`). Normal non-fullscreen Administrator apps
+/// (PowerShell Admin, Task Manager, etc.) return `false` so Stage Manager works normally under `uiAccess`.
+pub fn should_keep_hands_off(hwnd: HWND) -> bool {
+    is_fullscreen_game(hwnd) || is_protected_process(hwnd)
+}
+
+/// Anti-cheat-safe classifier for style/opacity-sensitive operations (Pop-In, `DWMWA_TRANSITIONS_FORCEDISABLED`,
+/// and non-mask `SendInput`): returns `true` for fullscreen games, protected game processes,
+/// AND elevated windows.
+pub fn is_fullscreen_game_or_elevated(hwnd: HWND) -> bool {
+    should_keep_hands_off(hwnd) || is_elevated_window(hwnd)
+}
+
+/// Returns `true` when the current foreground window is a fullscreen game, protected process,
+/// or elevated process (or exclusive D3D fullscreen is active). Used to suppress synthetic `SendInput` calls.
 pub fn is_foreground_fullscreen_game_or_elevated() -> bool {
     if is_d3d_fullscreen_active() {
         return true;
@@ -580,11 +652,12 @@ pub fn stage_window_offscreen(
     if window_pid != 0 && window_pid == std::process::id() {
         return;
     }
-    // Hands-off protection: never move, hide, or stage fullscreen games or elevated processes.
-    if is_fullscreen_game_or_elevated(hwnd) {
+    // Hands-off protection: never move, hide, or stage fullscreen games or protected game processes
+    // (normal non-fullscreen Admin apps such as PowerShell Admin / Task Manager are allowed).
+    if should_keep_hands_off(hwnd) {
         tracing::debug!(
             ?hwnd,
-            "Skipping off-screen staging for protected fullscreen game / elevated window"
+            "Skipping off-screen staging for fullscreen game / protected process"
         );
         return;
     }
@@ -600,15 +673,7 @@ pub fn stage_window_offscreen(
     let thumbnail_target_rect = get_window_target_rect(hwnd, monitor_rect);
 
     let safe_offscreen_x = compute_safe_offscreen_x();
-    staged.insert(
-        key,
-        StagedWindow {
-            window_rect,
-            thumbnail_target_rect,
-            was_maximized,
-        },
-    );
-    let _ = unsafe {
+    if let Err(err) = unsafe {
         SetWindowPos(
             hwnd,
             None,
@@ -618,7 +683,23 @@ pub fn stage_window_offscreen(
             0,
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
         )
-    };
+    } {
+        tracing::debug!(
+            ?hwnd,
+            error = %err,
+            "SetWindowPos failed while staging window off-screen (e.g. elevated without uiAccess)"
+        );
+        return;
+    }
+
+    staged.insert(
+        key,
+        StagedWindow {
+            window_rect,
+            thumbnail_target_rect,
+            was_maximized,
+        },
+    );
 }
 
 /// Restores `hwnd` to its saved original `(left, top)` screen position (and maximized state
@@ -687,7 +768,7 @@ fn restore_staged_window_geometry(hwnd: HWND, saved: StagedWindow) {
 
     // SAFETY: Restores the window to its original screen coordinates synchronously without
     // resizing or activating, then re-applies `SW_SHOWMAXIMIZED` if it was maximized.
-    let _ = unsafe {
+    if let Err(err) = unsafe {
         SetWindowPos(
             hwnd,
             None,
@@ -697,10 +778,24 @@ fn restore_staged_window_geometry(hwnd: HWND, saved: StagedWindow) {
             0,
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
         )
-    };
+    } {
+        tracing::debug!(
+            ?hwnd,
+            error = %err,
+            "SetWindowPos failed while restoring staged window"
+        );
+    }
     if saved.was_maximized && !unsafe { IsZoomed(hwnd) }.as_bool() {
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+        let shown = unsafe { ShowWindow(hwnd, SW_SHOWMAXIMIZED) };
+        if !shown.as_bool() {
+            let err = unsafe { GetLastError() };
+            if err.0 != 0 {
+                tracing::debug!(
+                    ?hwnd,
+                    last_error = ?err,
+                    "ShowWindow(SW_SHOWMAXIMIZED) reported an error while restoring staged window"
+                );
+            }
         }
     }
 }
