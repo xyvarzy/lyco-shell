@@ -4,6 +4,7 @@ use std::ffi::c_void;
 use std::mem::{ManuallyDrop, size_of};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -18,22 +19,11 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
     D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ROUNDED_RECT,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device,
-    ID2D1DeviceContext, ID2D1Factory1, ID2D1Image, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ROUNDED_RECT,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Image,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
-use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL,
-    D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
-};
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
-    ID3D11DeviceContext,
-};
-use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
-};
+use windows::Win32::Graphics::DirectComposition::{IDCompositionTarget, IDCompositionVisual};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
@@ -53,9 +43,11 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice,
-    IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGISurface,
+    IDXGISwapChain1,
 };
+
+use super::gpu_context::SharedGpuContext;
 use windows::Win32::Graphics::Gdi::{
     DeleteObject, GetMonitorInfoW, HBITMAP, HGDIOBJ, HPALETTE, MONITOR_DEFAULTTOPRIMARY,
     MONITORINFO, MonitorFromPoint, ScreenToClient, ValidateRect,
@@ -1075,31 +1067,23 @@ struct DockRenderer {
     dwrite_factory: IDWriteFactory,
     target_bitmap: Option<ID2D1Bitmap1>,
     d2d_context: ID2D1DeviceContext,
-    _d2d_device: ID2D1Device,
-    _d2d_factory: ID2D1Factory1,
     _dcomp_visual: IDCompositionVisual,
     _dcomp_target: IDCompositionTarget,
-    dcomp_device: IDCompositionDevice,
     swap_chain: IDXGISwapChain1,
-    _d3d_context: ID3D11DeviceContext,
-    _d3d_device: ID3D11Device,
     width_px: u32,
     height_px: u32,
+    gpu: Rc<SharedGpuContext>,
 }
 
 impl DockRenderer {
-    fn new(hwnd: HWND, width_px: u32, height_px: u32) -> Result<Self, String> {
+    fn new(
+        hwnd: HWND,
+        width_px: u32,
+        height_px: u32,
+        gpu: Rc<SharedGpuContext>,
+    ) -> Result<Self, String> {
         let width_px = width_px.max(1);
         let height_px = height_px.max(1);
-
-        let (d3d_device, d3d_context) = create_d3d11_device()?;
-        let dxgi_device: IDXGIDevice = d3d_device
-            .cast()
-            .map_err(|err| format!("Dock ID3D11Device -> IDXGIDevice cast failed: {err}"))?;
-        let dxgi_adapter: IDXGIAdapter = unsafe { dxgi_device.GetAdapter() }
-            .map_err(|err| format!("Dock GetAdapter failed: {err}"))?;
-        let dxgi_factory: IDXGIFactory2 = unsafe { dxgi_adapter.GetParent() }
-            .map_err(|err| format!("Dock GetParent::<IDXGIFactory2> failed: {err}"))?;
 
         let swap_desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: width_px,
@@ -1119,30 +1103,24 @@ impl DockRenderer {
         };
 
         let swap_chain: IDXGISwapChain1 = unsafe {
-            dxgi_factory.CreateSwapChainForComposition(&d3d_device, &swap_desc, None)
+            gpu.dxgi_factory
+                .CreateSwapChainForComposition(&gpu.d3d_device, &swap_desc, None)
         }
         .map_err(|err| format!("Dock CreateSwapChainForComposition failed: {err}"))?;
 
-        let dcomp_device: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi_device) }
-            .map_err(|err| format!("Dock DCompositionCreateDevice failed: {err}"))?;
         let dcomp_target: IDCompositionTarget =
-            unsafe { dcomp_device.CreateTargetForHwnd(hwnd, true) }
+            unsafe { gpu.dcomp_device.CreateTargetForHwnd(hwnd, true) }
                 .map_err(|err| format!("Dock CreateTargetForHwnd failed: {err}"))?;
-        let dcomp_visual: IDCompositionVisual = unsafe { dcomp_device.CreateVisual() }
+        let dcomp_visual: IDCompositionVisual = unsafe { gpu.dcomp_device.CreateVisual() }
             .map_err(|err| format!("Dock CreateVisual failed: {err}"))?;
         unsafe { dcomp_visual.SetContent(&swap_chain) }
             .map_err(|err| format!("Dock SetContent failed: {err}"))?;
         unsafe { dcomp_target.SetRoot(&dcomp_visual) }
             .map_err(|err| format!("Dock SetRoot failed: {err}"))?;
-        unsafe { dcomp_device.Commit() }.map_err(|err| format!("Dock Commit failed: {err}"))?;
+        unsafe { gpu.dcomp_device.Commit() }.map_err(|err| format!("Dock Commit failed: {err}"))?;
 
-        let d2d_factory: ID2D1Factory1 =
-            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
-                .map_err(|err| format!("Dock D2D1CreateFactory failed: {err}"))?;
-        let d2d_device: ID2D1Device = unsafe { d2d_factory.CreateDevice(&dxgi_device) }
-            .map_err(|err| format!("Dock ID2D1Factory1::CreateDevice failed: {err}"))?;
         let d2d_context: ID2D1DeviceContext =
-            unsafe { d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) }
+            unsafe { gpu.d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) }
                 .map_err(|err| format!("Dock CreateDeviceContext failed: {err}"))?;
 
         // Use 96 DPI (1:1 physical pixels) inside the fixed 84px window so 52px pill,
@@ -1239,16 +1217,12 @@ impl DockRenderer {
             dwrite_factory,
             target_bitmap: Some(target_bitmap),
             d2d_context,
-            _d2d_device: d2d_device,
-            _d2d_factory: d2d_factory,
             _dcomp_visual: dcomp_visual,
             _dcomp_target: dcomp_target,
-            dcomp_device,
             swap_chain,
-            _d3d_context: d3d_context,
-            _d3d_device: d3d_device,
             width_px,
             height_px,
+            gpu,
         })
     }
 
@@ -1278,7 +1252,7 @@ impl DockRenderer {
         self.target_bitmap = Some(target);
         self.width_px = width_px;
         self.height_px = height_px;
-        unsafe { self.dcomp_device.Commit() }
+        unsafe { self.gpu.dcomp_device.Commit() }
             .map_err(|err| format!("Dock Commit after resize failed: {err}"))?;
         Ok(())
     }
@@ -2212,7 +2186,7 @@ impl DockRenderer {
         if present_hr.is_err() {
             tracing::debug!(?present_hr, "Dock IDXGISwapChain1::Present returned non-ok");
         }
-        unsafe { self.dcomp_device.Commit() }
+        unsafe { self.gpu.dcomp_device.Commit() }
             .map_err(|err| format!("Dock IDCompositionDevice::Commit failed: {err}"))?;
         if wait_for_vblank {
             let _ = unsafe { DwmFlush() };
@@ -2348,7 +2322,7 @@ pub struct FloatingDock {
 }
 
 impl FloatingDock {
-    pub fn create(overlay_hwnd: HWND) -> Result<Self, String> {
+    pub fn create(overlay_hwnd: HWND, gpu: Rc<SharedGpuContext>) -> Result<Self, String> {
         enable_dark_mode_menus();
         let mon_rect = query_primary_monitor_rect()?;
         let win_w = (mon_rect.right - mon_rect.left).max(1);
@@ -2408,7 +2382,7 @@ impl FloatingDock {
         }
         .map_err(|err| format!("CreateWindowExW(Dock) failed: {err}"))?;
 
-        let renderer = match DockRenderer::new(hwnd, win_w as u32, win_h as u32) {
+        let renderer = match DockRenderer::new(hwnd, win_w as u32, win_h as u32, Rc::clone(&gpu)) {
             Ok(r) => r,
             Err(err) => {
                 let _ = unsafe { DestroyWindow(hwnd) };
@@ -2465,7 +2439,7 @@ impl FloatingDock {
 
         let initial_dock_enabled = config.dock_enabled;
         let initial_theme = config.dock_theme;
-        let preview_popup = match DockPreviewPopup::create(initial_theme) {
+        let preview_popup = match DockPreviewPopup::create(initial_theme, Rc::clone(&gpu)) {
             Ok(p) => p,
             Err(err) => {
                 let _ = unsafe { DestroyWindow(hwnd) };
@@ -6476,50 +6450,7 @@ fn hicon_to_d2d_bitmap(
     }
 }
 
-// --- Direct3D11 / Direct2D / DirectWrite Setup Helpers ---
-
-fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
-    let feature_levels = [
-        D3D_FEATURE_LEVEL_11_1,
-        D3D_FEATURE_LEVEL_11_0,
-        D3D_FEATURE_LEVEL_10_1,
-        D3D_FEATURE_LEVEL_10_0,
-    ];
-    match try_create_d3d11_device(D3D_DRIVER_TYPE_HARDWARE, &feature_levels) {
-        Ok(pair) => Ok(pair),
-        Err(hw_err) => {
-            tracing::warn!(error = %hw_err, "Dock D3D11 hardware device failed; trying WARP");
-            try_create_d3d11_device(D3D_DRIVER_TYPE_WARP, &feature_levels)
-        }
-    }
-}
-
-fn try_create_d3d11_device(
-    driver_type: D3D_DRIVER_TYPE,
-    feature_levels: &[D3D_FEATURE_LEVEL],
-) -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
-    let mut device: Option<ID3D11Device> = None;
-    let mut context: Option<ID3D11DeviceContext> = None;
-    let mut actual_level = D3D_FEATURE_LEVEL_11_0;
-    unsafe {
-        D3D11CreateDevice(
-            None::<&IDXGIAdapter>,
-            driver_type,
-            HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            Some(feature_levels),
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            Some(&mut actual_level),
-            Some(&mut context),
-        )
-    }
-    .map_err(|err| format!("{err}"))?;
-    let device = device.ok_or_else(|| "Dock D3D11CreateDevice returned null device".to_owned())?;
-    let context =
-        context.ok_or_else(|| "Dock D3D11CreateDevice returned null context".to_owned())?;
-    Ok((device, context))
-}
+// --- Direct2D / DirectWrite Setup Helpers ---
 
 fn create_target_bitmap(
     d2d_context: &ID2D1DeviceContext,

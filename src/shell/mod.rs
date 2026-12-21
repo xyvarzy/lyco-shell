@@ -6,6 +6,7 @@ use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::ptr::null_mut;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, Once, OnceLock};
 use std::thread;
@@ -31,6 +32,7 @@ use crate::anim::{
 };
 use crate::win32::desktops::{self, VirtualDesktopState};
 use crate::win32::dock::{self, DockAction, FloatingDock};
+use crate::win32::gpu_context::SharedGpuContext;
 use crate::win32::tray::{self, SystemTray, TrayAction, TrayEvent};
 use crate::win32::enum_windows::{
     StagedWindow, activate_window, capture_foreground_outgoing_window,
@@ -2797,6 +2799,7 @@ impl ShellApp {
         let _ = recover_persisted_staged_windows();
 
         let com = ComGuard::init_apartment_threaded()?;
+        let gpu = SharedGpuContext::new()?;
         let placement = OverlayPlacement::for_primary_work_area()?;
         let window = OverlayWindow::create(placement)?;
         let actual_placement = window.placement();
@@ -2806,11 +2809,12 @@ impl ShellApp {
             actual_placement.width_px,
             actual_placement.height_px,
             actual_placement.dpi,
+            Rc::clone(&gpu),
         )?;
 
         let _ = renderer.render_frame(0.0, &[], &[], None, None, false)?;
 
-        let dock = FloatingDock::create(window.hwnd())?;
+        let dock = FloatingDock::create(window.hwnd(), Rc::clone(&gpu))?;
         let tray = SystemTray::create()?;
 
         let hotkeys = HotkeyGuard::register_all()?;

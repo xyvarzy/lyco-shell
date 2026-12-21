@@ -3,10 +3,10 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::{ManuallyDrop, size_of};
 use std::path::Path;
+use std::rc::Rc;
 
 use windows::Win32::Foundation::{
-    CloseHandle, DXGI_STATUS_OCCLUDED, GENERIC_READ, HANDLE, HMODULE, HWND, LPARAM, LRESULT, RECT,
-    WPARAM,
+    CloseHandle, DXGI_STATUS_OCCLUDED, GENERIC_READ, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
@@ -15,21 +15,10 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
     D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-    D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1Device,
-    ID2D1DeviceContext, ID2D1Factory1, ID2D1Image, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ROUNDED_RECT, ID2D1Bitmap1,
+    ID2D1BitmapBrush1, ID2D1DeviceContext, ID2D1Image, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
-use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL,
-    D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
-};
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
-    ID3D11DeviceContext,
-};
-use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
-};
+use windows::Win32::Graphics::DirectComposition::{IDCompositionTarget, IDCompositionVisual};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -44,9 +33,11 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice,
-    IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGISurface,
+    IDXGISwapChain1,
 };
+
+use super::gpu_context::SharedGpuContext;
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapScaler, IWICBitmapSource,
     IWICFormatConverter, IWICImagingFactory, IWICPalette, WICBitmapDitherTypeNone,
@@ -467,35 +458,26 @@ pub struct GpuRenderer {
     _dwrite_factory: IDWriteFactory,
     target_bitmap: Option<ID2D1Bitmap1>,
     d2d_context: ID2D1DeviceContext,
-    _d2d_device: ID2D1Device,
-    _d2d_factory: ID2D1Factory1,
     _dcomp_visual: IDCompositionVisual,
     dcomp_target: IDCompositionTarget,
-    dcomp_device: IDCompositionDevice,
     swap_chain: IDXGISwapChain1,
-    _d3d_context: ID3D11DeviceContext,
-    _d3d_device: ID3D11Device,
     width_px: u32,
     height_px: u32,
     dpi: u32,
+    gpu: Rc<SharedGpuContext>,
 }
 
 impl GpuRenderer {
-    pub fn new(hwnd: HWND, width_px: u32, height_px: u32, dpi: u32) -> Result<Self, String> {
+    pub fn new(
+        hwnd: HWND,
+        width_px: u32,
+        height_px: u32,
+        dpi: u32,
+        gpu: Rc<SharedGpuContext>,
+    ) -> Result<Self, String> {
         let width_px = width_px.max(1);
         let height_px = height_px.max(1);
         let dpi = dpi.max(48);
-
-        let (d3d_device, d3d_context) = create_d3d11_device()?;
-        let dxgi_device: IDXGIDevice = d3d_device
-            .cast()
-            .map_err(|err| format!("ID3D11Device -> IDXGIDevice cast failed: {err}"))?;
-
-        // SAFETY: Queries the parent DXGI adapter and factory that created `d3d_device`.
-        let dxgi_adapter: IDXGIAdapter = unsafe { dxgi_device.GetAdapter() }
-            .map_err(|err| format!("IDXGIDevice::GetAdapter failed: {err}"))?;
-        let dxgi_factory: IDXGIFactory2 = unsafe { dxgi_adapter.GetParent() }
-            .map_err(|err| format!("IDXGIAdapter::GetParent::<IDXGIFactory2> failed: {err}"))?;
 
         let swap_desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: width_px,
@@ -516,33 +498,27 @@ impl GpuRenderer {
 
         // SAFETY: Creates a DirectComposition flip-model swapchain with premultiplied alpha.
         let swap_chain: IDXGISwapChain1 = unsafe {
-            dxgi_factory.CreateSwapChainForComposition(&d3d_device, &swap_desc, None)
+            gpu.dxgi_factory
+                .CreateSwapChainForComposition(&gpu.d3d_device, &swap_desc, None)
         }
         .map_err(|err| format!("CreateSwapChainForComposition failed: {err}"))?;
 
         // SAFETY: Binds the composition swapchain to `hwnd` via DirectComposition visual tree.
-        let dcomp_device: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi_device) }
-            .map_err(|err| format!("DCompositionCreateDevice failed: {err}"))?;
         let dcomp_target: IDCompositionTarget =
-            unsafe { dcomp_device.CreateTargetForHwnd(hwnd, true) }
+            unsafe { gpu.dcomp_device.CreateTargetForHwnd(hwnd, true) }
                 .map_err(|err| format!("CreateTargetForHwnd failed: {err}"))?;
-        let dcomp_visual: IDCompositionVisual = unsafe { dcomp_device.CreateVisual() }
+        let dcomp_visual: IDCompositionVisual = unsafe { gpu.dcomp_device.CreateVisual() }
             .map_err(|err| format!("IDCompositionDevice::CreateVisual failed: {err}"))?;
         unsafe { dcomp_visual.SetContent(&swap_chain) }
             .map_err(|err| format!("IDCompositionVisual::SetContent failed: {err}"))?;
         unsafe { dcomp_target.SetRoot(&dcomp_visual) }
             .map_err(|err| format!("IDCompositionTarget::SetRoot failed: {err}"))?;
-        unsafe { dcomp_device.Commit() }
+        unsafe { gpu.dcomp_device.Commit() }
             .map_err(|err| format!("IDCompositionDevice::Commit failed: {err}"))?;
 
-        // SAFETY: Initializes single-threaded Direct2D factory, device, and device context.
-        let d2d_factory: ID2D1Factory1 =
-            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
-                .map_err(|err| format!("D2D1CreateFactory failed: {err}"))?;
-        let d2d_device: ID2D1Device = unsafe { d2d_factory.CreateDevice(&dxgi_device) }
-            .map_err(|err| format!("ID2D1Factory1::CreateDevice failed: {err}"))?;
+        // SAFETY: Creates per-window Direct2D device context from the shared Direct2D device.
         let d2d_context: ID2D1DeviceContext =
-            unsafe { d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) }
+            unsafe { gpu.d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) }
                 .map_err(|err| format!("ID2D1Device::CreateDeviceContext failed: {err}"))?;
 
         unsafe {
@@ -695,17 +671,13 @@ impl GpuRenderer {
             _dwrite_factory: dwrite_factory,
             target_bitmap: Some(target_bitmap),
             d2d_context,
-            _d2d_device: d2d_device,
-            _d2d_factory: d2d_factory,
             _dcomp_visual: dcomp_visual,
             dcomp_target,
-            dcomp_device,
             swap_chain,
-            _d3d_context: d3d_context,
-            _d3d_device: d3d_device,
             width_px,
             height_px,
             dpi,
+            gpu,
         };
         renderer.refresh_wallpaper_cache();
         Ok(renderer)
@@ -2625,7 +2597,7 @@ impl GpuRenderer {
 
     pub fn commit_composition(&self) -> Result<(), String> {
         // SAFETY: Flushes pending DirectComposition visual tree changes to DWM.
-        unsafe { self.dcomp_device.Commit() }
+        unsafe { self.gpu.dcomp_device.Commit() }
             .map_err(|err| format!("IDCompositionDevice::Commit failed: {err}"))
     }
 
@@ -2649,7 +2621,7 @@ impl Drop for GpuRenderer {
         unsafe {
             self.d2d_context.SetTarget(None::<&ID2D1Image>);
             let _ = self.dcomp_target.SetRoot(None::<&IDCompositionVisual>);
-            let _ = self.dcomp_device.Commit();
+            let _ = self.gpu.dcomp_device.Commit();
         }
     }
 }
@@ -3140,60 +3112,6 @@ fn hicon_to_d2d_bitmap(
             .CreateBitmapFromWicBitmap(&converter, None)
             .map_err(|err| format!("CreateBitmapFromWicBitmap (icon) failed: {err}"))
     }
-}
-
-fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
-    let feature_levels = [
-        D3D_FEATURE_LEVEL_11_1,
-        D3D_FEATURE_LEVEL_11_0,
-        D3D_FEATURE_LEVEL_10_1,
-        D3D_FEATURE_LEVEL_10_0,
-    ];
-
-    match try_create_d3d11_device(D3D_DRIVER_TYPE_HARDWARE, &feature_levels) {
-        Ok(pair) => Ok(pair),
-        Err(hw_err) => {
-            tracing::warn!(
-                error = %hw_err,
-                "Hardware D3D11 device creation failed; falling back to WARP software rasterizer"
-            );
-            try_create_d3d11_device(D3D_DRIVER_TYPE_WARP, &feature_levels).map_err(|warp_err| {
-                format!(
-                    "D3D11CreateDevice failed for both HARDWARE ({hw_err}) and WARP ({warp_err})"
-                )
-            })
-        }
-    }
-}
-
-fn try_create_d3d11_device(
-    driver_type: D3D_DRIVER_TYPE,
-    feature_levels: &[D3D_FEATURE_LEVEL],
-) -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
-    let mut device: Option<ID3D11Device> = None;
-    let mut context: Option<ID3D11DeviceContext> = None;
-    let mut actual_level = D3D_FEATURE_LEVEL_11_0;
-
-    // SAFETY: Out-pointers are valid stack variables; `BGRA_SUPPORT` is required for Direct2D.
-    unsafe {
-        D3D11CreateDevice(
-            None::<&IDXGIAdapter>,
-            driver_type,
-            HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            Some(feature_levels),
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            Some(&mut actual_level),
-            Some(&mut context),
-        )
-    }
-    .map_err(|err| format!("{err}"))?;
-
-    let device = device.ok_or_else(|| "D3D11CreateDevice returned null device".to_owned())?;
-    let context = context.ok_or_else(|| "D3D11CreateDevice returned null context".to_owned())?;
-    tracing::debug!(?driver_type, ?actual_level, "Created D3D11 device");
-    Ok((device, context))
 }
 
 fn create_target_bitmap(

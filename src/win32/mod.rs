@@ -2,6 +2,7 @@ pub mod desktops;
 pub mod dock;
 pub mod dock_preview;
 pub mod enum_windows;
+pub mod gpu_context;
 pub mod hotkey;
 pub mod keyboard_hook;
 pub mod renderer;

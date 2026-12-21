@@ -2,32 +2,20 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::mem::{ManuallyDrop, size_of};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::rc::Rc;
 use std::sync::Once;
 
-use windows::Win32::Foundation::{
-    HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
-};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
     D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_ROUNDED_RECT,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device,
-    ID2D1DeviceContext, ID2D1Factory1, ID2D1Image, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Image, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
-use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL,
-    D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
-};
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
-    ID3D11DeviceContext,
-};
-use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
-};
+use windows::Win32::Graphics::DirectComposition::{IDCompositionTarget, IDCompositionVisual};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -41,9 +29,11 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice,
-    IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGISurface,
+    IDXGISwapChain1,
 };
+
+use super::gpu_context::SharedGpuContext;
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -206,7 +196,7 @@ pub struct DockPreviewPopup {
 }
 
 impl DockPreviewPopup {
-    pub fn create(initial_theme: DockTheme) -> Result<Self, String> {
+    pub fn create(initial_theme: DockTheme, gpu: Rc<SharedGpuContext>) -> Result<Self, String> {
         let hmodule = unsafe { GetModuleHandleW(None) }
             .map_err(|err| format!("GetModuleHandleW(DockPreview) failed: {err}"))?;
         let hinstance = HINSTANCE::from(hmodule);
@@ -254,7 +244,7 @@ impl DockPreviewPopup {
         }
         .map_err(|err| format!("CreateWindowExW(DockPreview) failed: {err}"))?;
 
-        let renderer = match PreviewRenderer::new(hwnd, initial_w as u32, initial_h as u32) {
+        let renderer = match PreviewRenderer::new(hwnd, initial_w as u32, initial_h as u32, gpu) {
             Ok(r) => r,
             Err(err) => {
                 let _ = unsafe { DestroyWindow(hwnd) };
@@ -707,31 +697,23 @@ struct PreviewRenderer {
     _dwrite_factory: IDWriteFactory,
     target_bitmap: Option<ID2D1Bitmap1>,
     d2d_context: ID2D1DeviceContext,
-    _d2d_device: ID2D1Device,
-    _d2d_factory: ID2D1Factory1,
     _dcomp_visual: IDCompositionVisual,
     _dcomp_target: IDCompositionTarget,
-    dcomp_device: IDCompositionDevice,
     swap_chain: IDXGISwapChain1,
-    _d3d_context: ID3D11DeviceContext,
-    _d3d_device: ID3D11Device,
     width_px: u32,
     height_px: u32,
+    gpu: Rc<SharedGpuContext>,
 }
 
 impl PreviewRenderer {
-    fn new(hwnd: HWND, width_px: u32, height_px: u32) -> Result<Self, String> {
+    fn new(
+        hwnd: HWND,
+        width_px: u32,
+        height_px: u32,
+        gpu: Rc<SharedGpuContext>,
+    ) -> Result<Self, String> {
         let width_px = width_px.max(1);
         let height_px = height_px.max(1);
-
-        let (d3d_device, d3d_context) = create_d3d11_device()?;
-        let dxgi_device: IDXGIDevice = d3d_device
-            .cast()
-            .map_err(|err| format!("DockPreview ID3D11Device -> IDXGIDevice failed: {err}"))?;
-        let dxgi_adapter: IDXGIAdapter = unsafe { dxgi_device.GetAdapter() }
-            .map_err(|err| format!("DockPreview GetAdapter failed: {err}"))?;
-        let dxgi_factory: IDXGIFactory2 = unsafe { dxgi_adapter.GetParent() }
-            .map_err(|err| format!("DockPreview GetParent::<IDXGIFactory2> failed: {err}"))?;
 
         let swap_desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: width_px,
@@ -751,31 +733,25 @@ impl PreviewRenderer {
         };
 
         let swap_chain: IDXGISwapChain1 = unsafe {
-            dxgi_factory.CreateSwapChainForComposition(&d3d_device, &swap_desc, None)
+            gpu.dxgi_factory
+                .CreateSwapChainForComposition(&gpu.d3d_device, &swap_desc, None)
         }
         .map_err(|err| format!("DockPreview CreateSwapChainForComposition failed: {err}"))?;
 
-        let dcomp_device: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi_device) }
-            .map_err(|err| format!("DockPreview DCompositionCreateDevice failed: {err}"))?;
         let dcomp_target: IDCompositionTarget =
-            unsafe { dcomp_device.CreateTargetForHwnd(hwnd, true) }
+            unsafe { gpu.dcomp_device.CreateTargetForHwnd(hwnd, true) }
                 .map_err(|err| format!("DockPreview CreateTargetForHwnd failed: {err}"))?;
-        let dcomp_visual: IDCompositionVisual = unsafe { dcomp_device.CreateVisual() }
+        let dcomp_visual: IDCompositionVisual = unsafe { gpu.dcomp_device.CreateVisual() }
             .map_err(|err| format!("DockPreview CreateVisual failed: {err}"))?;
         unsafe { dcomp_visual.SetContent(&swap_chain) }
             .map_err(|err| format!("DockPreview SetContent failed: {err}"))?;
         unsafe { dcomp_target.SetRoot(&dcomp_visual) }
             .map_err(|err| format!("DockPreview SetRoot failed: {err}"))?;
-        unsafe { dcomp_device.Commit() }
+        unsafe { gpu.dcomp_device.Commit() }
             .map_err(|err| format!("DockPreview Commit failed: {err}"))?;
 
-        let d2d_factory: ID2D1Factory1 =
-            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
-                .map_err(|err| format!("DockPreview D2D1CreateFactory failed: {err}"))?;
-        let d2d_device: ID2D1Device = unsafe { d2d_factory.CreateDevice(&dxgi_device) }
-            .map_err(|err| format!("DockPreview CreateDevice failed: {err}"))?;
         let d2d_context: ID2D1DeviceContext =
-            unsafe { d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) }
+            unsafe { gpu.d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) }
                 .map_err(|err| format!("DockPreview CreateDeviceContext failed: {err}"))?;
 
         unsafe {
@@ -850,16 +826,12 @@ impl PreviewRenderer {
             _dwrite_factory: dwrite_factory,
             target_bitmap: Some(target_bitmap),
             d2d_context,
-            _d2d_device: d2d_device,
-            _d2d_factory: d2d_factory,
             _dcomp_visual: dcomp_visual,
             _dcomp_target: dcomp_target,
-            dcomp_device,
             swap_chain,
-            _d3d_context: d3d_context,
-            _d3d_device: d3d_device,
             width_px,
             height_px,
+            gpu,
         })
     }
 
@@ -889,7 +861,7 @@ impl PreviewRenderer {
         self.target_bitmap = Some(target);
         self.width_px = width_px;
         self.height_px = height_px;
-        unsafe { self.dcomp_device.Commit() }
+        unsafe { self.gpu.dcomp_device.Commit() }
             .map_err(|err| format!("DockPreview Commit after resize failed: {err}"))?;
         Ok(())
     }
@@ -1194,54 +1166,14 @@ impl PreviewRenderer {
                 .Present(0, DXGI_PRESENT(0))
                 .ok()
                 .map_err(|err| format!("DockPreview Present failed: {err}"))?;
-            self.dcomp_device
+            self.gpu
+                .dcomp_device
                 .Commit()
                 .map_err(|err| format!("DockPreview Commit failed: {err}"))?;
         }
 
         Ok(())
     }
-}
-
-fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
-    let feature_levels = [
-        D3D_FEATURE_LEVEL_11_1,
-        D3D_FEATURE_LEVEL_11_0,
-        D3D_FEATURE_LEVEL_10_1,
-        D3D_FEATURE_LEVEL_10_0,
-    ];
-    match try_create_d3d11_device(D3D_DRIVER_TYPE_HARDWARE, &feature_levels) {
-        Ok(pair) => Ok(pair),
-        Err(_) => try_create_d3d11_device(D3D_DRIVER_TYPE_WARP, &feature_levels),
-    }
-}
-
-fn try_create_d3d11_device(
-    driver_type: D3D_DRIVER_TYPE,
-    feature_levels: &[D3D_FEATURE_LEVEL],
-) -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
-    let mut device: Option<ID3D11Device> = None;
-    let mut context: Option<ID3D11DeviceContext> = None;
-    let mut actual_level = D3D_FEATURE_LEVEL_11_0;
-    unsafe {
-        D3D11CreateDevice(
-            None::<&IDXGIAdapter>,
-            driver_type,
-            HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            Some(feature_levels),
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            Some(&mut actual_level),
-            Some(&mut context),
-        )
-    }
-    .map_err(|err| format!("DockPreview D3D11CreateDevice failed: {err}"))?;
-    let device =
-        device.ok_or_else(|| "DockPreview D3D11CreateDevice returned null device".to_owned())?;
-    let context =
-        context.ok_or_else(|| "DockPreview D3D11CreateDevice returned null context".to_owned())?;
-    Ok((device, context))
 }
 
 fn create_target_bitmap(
