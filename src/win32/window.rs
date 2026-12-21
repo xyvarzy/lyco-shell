@@ -1,15 +1,13 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::ffi::c_void;
 use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Once;
-use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-    MonitorFromPoint, PAINTSTRUCT,
+    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
@@ -20,9 +18,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow, HWND_TOPMOST, IDC_ARROW,
     LoadCursorW, MA_NOACTIVATE, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow, WM_CLOSE,
-    WM_DESTROY, WM_ENDSESSION, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_QUERYENDSESSION, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -36,20 +34,6 @@ const OVERLAY_CLASS_NAME: PCWSTR = w!("LycoShellOverlayWindow");
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 
 static REGISTER_CLASS_ONCE: Once = Once::new();
-static ACTIVE_OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
-
-/// Emergency failsafe that hides the fullscreen overlay window (`SW_HIDE`) during panic or
-/// shutdown so it can never linger over the desktop or block clicks to the Bottom Dock.
-pub fn emergency_hide_overlay_window() {
-    let raw = ACTIVE_OVERLAY_HWND.load(Ordering::Acquire);
-    if raw != 0 {
-        let hwnd = HWND(raw as *mut c_void);
-        // SAFETY: `ShowWindow(SW_HIDE)` on a live top-level HWND is safe and idempotent.
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_HIDE);
-        }
-    }
-}
 
 /// Pointer and scroll events captured by `overlay_wnd_proc` in physical client pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,8 +229,6 @@ impl OverlayWindow {
             initial_placement
         };
 
-        ACTIVE_OVERLAY_HWND.store(hwnd.0 as isize, Ordering::Release);
-
         tracing::info!(
             x = placement.x,
             y = placement.y,
@@ -330,13 +312,9 @@ impl OverlayWindow {
 
 impl Drop for OverlayWindow {
     fn drop(&mut self) {
-        ACTIVE_OVERLAY_HWND.store(0, Ordering::Release);
         reset_mouse_tracking_state();
         if !self.hwnd.0.is_null() {
             // SAFETY: `OverlayWindow` uniquely owns `self.hwnd`.
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
-            }
             if let Err(err) = unsafe { DestroyWindow(self.hwnd) } {
                 tracing::warn!(error = %err, "DestroyWindow returned an error during cleanup");
             } else {
@@ -394,13 +372,11 @@ unsafe extern "system" fn overlay_wnd_proc(
 ) -> LRESULT {
     let result = catch_unwind(AssertUnwindSafe(|| match msg {
         WM_PAINT => {
-            // Use `BeginPaint` + `EndPaint` so both the update region and `WFINTERNALPAINT`
-            // are cleared, preventing repeated `WM_PAINT` wakeups from starving `WM_TIMER`.
-            let mut ps = PAINTSTRUCT::default();
+            // Validate dirty region immediately so a `WS_EX_NOREDIRECTIONBITMAP` window
+            // never triggers repeated `WM_PAINT` wakeups when idle.
             // SAFETY: `hwnd` is the window receiving `WM_PAINT`.
             unsafe {
-                let _ = BeginPaint(hwnd, &mut ps);
-                let _ = EndPaint(hwnd, &ps);
+                let _ = ValidateRect(Some(hwnd), None);
             }
             LRESULT(0)
         }
@@ -432,25 +408,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             LRESULT(0)
         }
         WM_APP_ALTTAB_STEP | WM_APP_ALTTAB_COMMIT | WM_APP_ALTTAB_CANCEL => LRESULT(0),
-        WM_QUERYENDSESSION => {
-            // Allow Windows restart/shutdown to proceed without blocking.
-            LRESULT(1)
-        }
-        WM_ENDSESSION => {
-            if wparam.0 != 0 {
-                crate::shell::emergency_restore_staged_windows();
-                crate::win32::dock::force_restore_windows_taskbar();
-                crate::win32::tray_icon::emergency_remove_tray_icon();
-                // SAFETY: Posts `WM_QUIT` to the current UI thread message queue.
-                unsafe { PostQuitMessage(0) };
-            }
-            LRESULT(0)
-        }
         WM_CLOSE => {
-            // Restore native Windows Taskbar, staged windows, and clean up tray icon before exiting.
-            crate::shell::emergency_restore_staged_windows();
-            crate::win32::dock::force_restore_windows_taskbar();
-            crate::win32::tray_icon::emergency_remove_tray_icon();
             // Request clean loop shutdown; `OverlayWindow::drop` owns `DestroyWindow`.
             // SAFETY: Posts `WM_QUIT` to the current UI thread message queue.
             unsafe { PostQuitMessage(0) };

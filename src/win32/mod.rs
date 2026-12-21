@@ -6,7 +6,6 @@ pub mod keyboard_hook;
 pub mod renderer;
 pub mod system_status;
 pub mod thumbnail;
-pub mod tray_icon;
 pub mod window;
 
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
@@ -21,7 +20,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use self::dock::DockEvent;
 use self::hotkey::HotkeyAction;
 use self::keyboard_hook::SwitcherEvent;
-use self::tray_icon::TrayEvent;
 use self::window::MouseEvent;
 
 /// Activates `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` for crisp multi-monitor rendering.
@@ -83,8 +81,6 @@ pub enum PumpEvent {
     Mouse(MouseEvent),
     /// A pointer, timer, repaint, or desktop-change event arrived on the Floating Bottom Dock.
     Dock(DockEvent),
-    /// A context-menu or TaskbarCreated event arrived on the native System Tray icon.
-    Tray(TrayEvent),
     /// `WM_QUIT` or fatal `GetMessageW` error signaled exit.
     Quit,
 }
@@ -97,9 +93,6 @@ pub fn wait_and_dispatch_one() -> PumpEvent {
     }
     if let Some(dock_ev) = dock::pop_pending_event() {
         return PumpEvent::Dock(dock_ev);
-    }
-    if let Some(tray_ev) = tray_icon::pop_pending_event() {
-        return PumpEvent::Tray(tray_ev);
     }
 
     let mut msg = MSG::default();
@@ -123,9 +116,6 @@ pub fn poll_and_dispatch_one() -> Option<PumpEvent> {
     }
     if let Some(dock_ev) = dock::pop_pending_event() {
         return Some(PumpEvent::Dock(dock_ev));
-    }
-    if let Some(tray_ev) = tray_icon::pop_pending_event() {
-        return Some(PumpEvent::Tray(tray_ev));
     }
 
     let mut msg = MSG::default();
@@ -164,9 +154,6 @@ fn handle_fetched_message(msg: &MSG) -> PumpEvent {
     }
     if let Some(dock_ev) = dock::pop_pending_event() {
         return PumpEvent::Dock(dock_ev);
-    }
-    if let Some(tray_ev) = tray_icon::pop_pending_event() {
-        return PumpEvent::Tray(tray_ev);
     }
 
     PumpEvent::Dispatched

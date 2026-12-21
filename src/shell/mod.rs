@@ -47,7 +47,6 @@ use crate::win32::system_status;
 use crate::win32::thumbnail::{
     DwmThumbnail, fit_aspect_ratio_rect, fit_aspect_ratio_size_dip,
 };
-use crate::win32::tray_icon::{self, SystemTrayIcon, TrayAction, TrayEvent};
 use crate::win32::window::{
     MouseEvent, OverlayPlacement, OverlayWindow, is_foreground_window,
     screen_rect_to_overlay_client,
@@ -1308,17 +1307,6 @@ impl OverlayController {
         self.slide_spring.set_target(0.0);
     }
 
-    /// Forces an active `OverlayState::PoppingIn` transition to complete immediately when the
-    /// wall-clock deadline has elapsed, resetting state cleanly to `OverlayState::Hidden`.
-    fn force_complete_pop_in(&mut self) -> Option<usize> {
-        if self.state != OverlayState::PoppingIn {
-            return None;
-        }
-        let incoming_index = self.transition_target_index;
-        self.reset_to_hidden_clean();
-        incoming_index
-    }
-
     /// Arms a direct Stage-Manager Dual-Swap from `Hidden` (e.g. clicking an inactive app icon
     /// on the Floating Bottom Dock while Stage Manager mode is enabled).
     fn begin_direct_dual_swap(&mut self, incoming_index: usize) {
@@ -1798,19 +1786,11 @@ struct ActivePopIn {
     incoming_hwnd: HWND,
     incoming_card_index: usize,
     target_rect_px: RECT,
-    started_at: Instant,
     strip_layouts: Vec<CardLayoutDip>,
     strip_slide_x_dip: f32,
     strip_start_alpha: f32,
     strip_selected_index: Option<usize>,
     strip_focus_index: Option<usize>,
-}
-
-impl Drop for ActivePopIn {
-    fn drop(&mut self) {
-        // Defensive fail-safe: ensure DWM transitions are never left disabled on `incoming_hwnd`.
-        set_dwm_transitions_disabled(self.incoming_hwnd, false);
-    }
 }
 
 /// Active dark wake mask (`OverlayState::MinimizedWakeMask`) covering `target_rect` while a
@@ -2220,24 +2200,17 @@ impl Drop for ConsoleCtrlHandlerGuard {
     }
 }
 
-/// Idempotently restores all off-screen staged windows.
-/// Safe to call from panic hooks, `ConsoleCtrlHandler`, `WM_ENDSESSION`, or `WM_CLOSE`.
-pub fn emergency_restore_staged_windows() {
-    if let Ok(mut map) = staged_windows_mutex().lock() {
-        let _ = unstage_all_windows(&mut map);
-    }
-}
-
 unsafe extern "system" fn console_ctrl_handler_proc(ctrl_type: u32) -> BOOL {
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         match ctrl_type {
             CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT
             | CTRL_SHUTDOWN_EVENT => {
-                // Immediately restore all staged windows, native Windows Taskbar, and remove tray icon
-                // in case the OS terminates the process right after `CTRL_CLOSE_EVENT`.
-                emergency_restore_staged_windows();
-                dock::force_restore_windows_taskbar();
-                tray_icon::emergency_remove_tray_icon();
+                // Immediately restore all staged windows and native Windows Taskbar in case the OS
+                // terminates the process right after `CTRL_CLOSE_EVENT`.
+                if let Ok(mut map) = staged_windows_mutex().lock() {
+                    let _ = unstage_all_windows(&mut map);
+                }
+                dock::emergency_restore_windows_taskbar();
 
                 // Wake the main UI message loop with `WM_QUIT` for graceful RAII teardown.
                 let tid = MAIN_UI_THREAD_ID.load(Ordering::SeqCst);
@@ -2303,7 +2276,6 @@ pub struct ShellApp {
     renderer: GpuRenderer,
     window: OverlayWindow,
     dock: FloatingDock,
-    tray_icon: SystemTrayIcon,
     _com: ComGuard,
 }
 
@@ -2324,7 +2296,6 @@ impl ShellApp {
         let _ = renderer.render_frame(0.0, &[], &[], None, None, false)?;
 
         let dock = FloatingDock::create(window.hwnd())?;
-        let tray_icon = SystemTrayIcon::create()?;
 
         let hotkeys = HotkeyGuard::register_all()?;
         let keyboard_hook = KeyboardHookGuard::install(window.hwnd())?;
@@ -2371,7 +2342,6 @@ impl ShellApp {
             renderer,
             window,
             dock,
-            tray_icon,
             _com: com,
         })
     }
@@ -2395,15 +2365,8 @@ impl ShellApp {
                 continue;
             }
 
-            // Active animation path: drain pending Win32 messages via `PeekMessageW(..., PM_REMOVE)`,
-            // capped per frame so high-frequency input or paint bursts can NEVER starve VSync ticks.
-            const MAX_PUMP_EVENTS_PER_FRAME: usize = 32;
-            let mut pumped = 0usize;
-            while pumped < MAX_PUMP_EVENTS_PER_FRAME {
-                let Some(event) = win32::poll_and_dispatch_one() else {
-                    break;
-                };
-                pumped += 1;
+            // Active animation path: drain all pending Win32 messages via `PeekMessageW(..., PM_REMOVE)`.
+            while let Some(event) = win32::poll_and_dispatch_one() {
                 if !self.process_pump_event(event, &mut last_frame_time)? {
                     running = false;
                     break;
@@ -2412,22 +2375,6 @@ impl ShellApp {
 
             if !running {
                 break;
-            }
-
-            // Wall-clock fail-safe for Normal Mode Pop-In: even if a VSync frame stalled or
-            // `dt` collapsed to 0, guarantee completion once `POP_IN_DURATION_SECS` has elapsed
-            // so the fullscreen overlay & low-opacity thumbnail can never stay stuck.
-            if self.controller.state() == OverlayState::PoppingIn {
-                let deadline_reached = self
-                    .pop_in
-                    .as_ref()
-                    .is_none_or(|p| p.started_at.elapsed().as_secs_f32() >= POP_IN_DURATION_SECS);
-                if deadline_reached {
-                    let _ = self.controller.force_complete_pop_in();
-                    self.finish_vsync_segment("completed_pop_in_deadline", &mut last_frame_time);
-                    self.finish_pop_in_and_hide(&mut last_frame_time)?;
-                    continue;
-                }
             }
 
             // Coalesce high-frequency (e.g. 1000Hz) mouse moves and moving-card hover checks
@@ -2587,7 +2534,6 @@ impl ShellApp {
         }
 
         let _ = self.staged_windows.unstage_all();
-        self.window.hide();
         self.clear_overview_runtime_state();
         self.dual_swap = None;
         self.pop_in = None;
@@ -2740,39 +2686,6 @@ impl ShellApp {
                     DockAction::None => {}
                 }
             }
-            PumpEvent::Tray(tray_event) => match tray_event {
-                TrayEvent::RecreateIcon => {
-                    self.tray_icon.add_icon();
-                }
-                TrayEvent::ShowContextMenu => {
-                    match self.tray_icon.show_context_menu(
-                        self.dock.config_path(),
-                        self.dock.is_dock_enabled(),
-                        self.dock.theme_preference(),
-                    ) {
-                        TrayAction::ToggleDockEnabled => {
-                            let next = !self.dock.is_dock_enabled();
-                            self.dock.set_dock_enabled(next);
-                            if self.controller.state() == OverlayState::Hidden {
-                                let _ = self.sync_work_area_while_hidden();
-                            }
-                        }
-                        TrayAction::SetTheme(pref) => {
-                            self.dock.set_theme_preference(pref);
-                        }
-                        TrayAction::RestoreWindowsTaskbar => {
-                            self.dock.sync_taskbar_watchdog_timer();
-                            if self.controller.state() == OverlayState::Hidden {
-                                let _ = self.sync_work_area_while_hidden();
-                            }
-                        }
-                        TrayAction::QuitShell => {
-                            return Ok(false);
-                        }
-                        TrayAction::None => {}
-                    }
-                }
-            },
             PumpEvent::Dispatched => {}
         }
         self.dock
@@ -3260,7 +3173,6 @@ impl ShellApp {
             incoming_hwnd,
             incoming_card_index: incoming_index,
             target_rect_px,
-            started_at: Instant::now(),
             strip_layouts,
             strip_slide_x_dip,
             strip_start_alpha,
@@ -3704,18 +3616,6 @@ impl ShellApp {
         }
         keyboard_hook::notify_overlay_closing();
         self.last_pointer_dip = None;
-
-        if self.controller.state() == OverlayState::PoppingIn {
-            let _ = self.controller.force_complete_pop_in();
-            self.finish_vsync_segment("canceled_pop_in", last_frame_time);
-            self.window.hide();
-            self.pop_in = None;
-            self.clear_cards_and_thumbnails();
-            self.captured_outgoing = None;
-            let _ = self.renderer.render_frame(0.0, &[], &[], None, None, false);
-            tracing::debug!("Canceled in-flight Normal Mode Pop-In via Escape; SW_HIDE");
-            return;
-        }
 
         if let CancelOutcome::StartClosing { was_idle } = self.controller.cancel() {
             tracing::debug!("Canceled floating dock switcher via Escape");
@@ -4778,14 +4678,8 @@ impl ShellApp {
 
 impl Drop for ShellApp {
     fn drop(&mut self) {
-        self.window.hide();
-        self.dual_swap = None;
-        self.pop_in = None;
-        self.wake_mask = None;
-        self.clear_cards_and_thumbnails();
         let _ = self.staged_windows.unstage_all();
         dock::emergency_restore_windows_taskbar();
-        tray_icon::emergency_remove_tray_icon();
     }
 }
 

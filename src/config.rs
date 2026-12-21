@@ -11,71 +11,11 @@ use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 use windows::core::{Interface, PCWSTR};
 
 const CONFIG_FILE_NAME: &str = "config.toml";
-const LOG_FILE_NAME: &str = "lyco-shell.log";
 const APPDATA_SUBDIR: &str = "lyco-shell";
-
-fn default_dock_enabled() -> bool {
-    true
-}
-
-fn default_theme() -> String {
-    ThemePreference::System.as_config_str().to_owned()
-}
-
-/// Persisted Dock visual theme preference (`"system"`, `"dark"`, `"light"`, `"acrylic"`,
-/// or `"translucent"` in `config.toml`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ThemePreference {
-    #[default]
-    System,
-    Dark,
-    Light,
-    Acrylic,
-    Translucent,
-}
-
-impl ThemePreference {
-    pub fn from_config_str(value: &str) -> Self {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "dark" => Self::Dark,
-            "light" => Self::Light,
-            "acrylic" => Self::Acrylic,
-            "translucent" => Self::Translucent,
-            _ => Self::System,
-        }
-    }
-
-    pub const fn as_config_str(self) -> &'static str {
-        match self {
-            Self::System => "system",
-            Self::Dark => "dark",
-            Self::Light => "light",
-            Self::Acrylic => "acrylic",
-            Self::Translucent => "translucent",
-        }
-    }
-}
-
-/// Returns the canonical log file path: `%APPDATA%\lyco-shell\lyco-shell.log`
-/// (falling back to `lyco-shell.log` in the current directory if `APPDATA` is unset).
-pub fn log_file_path() -> PathBuf {
-    if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
-        PathBuf::from(appdata).join(APPDATA_SUBDIR).join(LOG_FILE_NAME)
-    } else {
-        PathBuf::from(LOG_FILE_NAME)
-    }
-}
 
 /// Persistent configuration for `lyco-shell` stored in `config.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppConfig {
-    /// Whether `lyco-shell`'s Floating Bottom Dock is active (`true`) or native Windows
-    /// Taskbar mode is active (`false`).
-    #[serde(default = "default_dock_enabled")]
-    pub dock_enabled: bool,
-    /// Color theme for the Floating Bottom Dock: `"system"` (auto), `"dark"`, or `"light"`.
-    #[serde(default = "default_theme")]
-    pub theme: String,
     #[serde(default)]
     pub pinned_apps: Vec<PinnedApp>,
     /// Lowercase keys (`aumid` / `exe` / `path`) of Windows Taskbar `.lnk` pins explicitly
@@ -147,8 +87,6 @@ impl PinnedApp {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            dock_enabled: default_dock_enabled(),
-            theme: default_theme(),
             pinned_apps: vec![PinnedApp {
                 name: "File Explorer".to_owned(),
                 path: r"C:\Windows\explorer.exe".to_owned(),

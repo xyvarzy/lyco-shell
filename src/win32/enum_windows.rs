@@ -120,7 +120,6 @@ fn is_excluded_shell_or_system_class(class_name: &str, title: &str) -> bool {
         "Windows.UI.Core.CoreWindow",
         "LycoShellOverlayWindow",
         crate::win32::dock::DOCK_CLASS_NAME_STR,
-        crate::win32::dock::DOCK_BACKDROP_CLASS_NAME_STR,
     ];
 
     if EXCLUDED_CLASSES
@@ -963,7 +962,6 @@ mod tests {
             "Windows.UI.Core.CoreWindow",
             "LycoShellOverlayWindow",
             crate::win32::dock::DOCK_CLASS_NAME_STR,
-            crate::win32::dock::DOCK_BACKDROP_CLASS_NAME_STR,
         ] {
             let mut c = valid_candidate();
             c.class_name = sys_class;
