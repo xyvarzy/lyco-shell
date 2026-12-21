@@ -1,0 +1,134 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root,
+  html.dark {
+    color-scheme: dark;
+    font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+
+    --bg-canvas: #111113;
+    --bg-sidebar: #0d0d0f;
+    --bg-card: #18181b;
+    --bg-card-subtle: #131316;
+    --bg-control: #202024;
+    --bg-control-hover: #27272c;
+    --bg-control-disabled: rgba(255, 255, 255, 0.02);
+    --bg-segment-track: #111113;
+    --bg-segment-active: #26262b;
+    --bg-nav-active: rgba(255, 255, 255, 0.08);
+    --bg-nav-hover: rgba(255, 255, 255, 0.04);
+    --bg-subnav-active: rgba(255, 255, 255, 0.05);
+    --bg-subnav-hover: rgba(255, 255, 255, 0.03);
+    --bg-badge: rgba(255, 255, 255, 0.04);
+    --bg-kbd: #111113;
+    --bg-banner-warn: rgba(245, 158, 11, 0.08);
+
+    --border-card: rgba(255, 255, 255, 0.08);
+    --border-subtle: rgba(255, 255, 255, 0.06);
+    --border-strong: rgba(255, 255, 255, 0.14);
+    --border-banner-warn: rgba(245, 158, 11, 0.28);
+
+    --text-primary: #f4f4f5;
+    --text-secondary: #a1a1aa;
+    --text-muted: #71717a;
+    --text-banner-warn: #fde68a;
+
+    --accent-indicator: #f4f4f5;
+    --switch-on-bg: #f4f4f5;
+    --switch-on-border: #e4e4e7;
+    --switch-on-thumb: #111113;
+    --switch-off-bg: #242429;
+    --switch-off-thumb: #d4d4d8;
+
+    --scrollbar-thumb: rgba(255, 255, 255, 0.14);
+    --scrollbar-thumb-hover: rgba(255, 255, 255, 0.24);
+  }
+
+  html.light {
+    color-scheme: light;
+    font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+
+    --bg-canvas: #f5f5f7;
+    --bg-sidebar: #ebebef;
+    --bg-card: #ffffff;
+    --bg-card-subtle: #f4f4f6;
+    --bg-control: #f4f4f5;
+    --bg-control-hover: #e4e4e7;
+    --bg-control-disabled: rgba(0, 0, 0, 0.025);
+    --bg-segment-track: #ececef;
+    --bg-segment-active: #ffffff;
+    --bg-nav-active: rgba(0, 0, 0, 0.07);
+    --bg-nav-hover: rgba(0, 0, 0, 0.04);
+    --bg-subnav-active: rgba(0, 0, 0, 0.055);
+    --bg-subnav-hover: rgba(0, 0, 0, 0.03);
+    --bg-badge: rgba(0, 0, 0, 0.045);
+    --bg-kbd: #f4f4f5;
+    --bg-banner-warn: rgba(217, 119, 6, 0.08);
+
+    --border-card: rgba(0, 0, 0, 0.08);
+    --border-subtle: rgba(0, 0, 0, 0.07);
+    --border-strong: rgba(0, 0, 0, 0.16);
+    --border-banner-warn: rgba(217, 119, 6, 0.28);
+
+    --text-primary: #18181b;
+    --text-secondary: #52525b;
+    --text-muted: #71717a;
+    --text-banner-warn: #92400e;
+
+    --accent-indicator: #18181b;
+    --switch-on-bg: #18181b;
+    --switch-on-border: #18181b;
+    --switch-on-thumb: #ffffff;
+    --switch-off-bg: #d4d4d8;
+    --switch-off-thumb: #ffffff;
+
+    --scrollbar-thumb: rgba(0, 0, 0, 0.16);
+    --scrollbar-thumb-hover: rgba(0, 0, 0, 0.28);
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    user-select: none;
+    -webkit-user-select: none;
+    overflow: hidden;
+  }
+}
+
+/* Native-style slim scrollbar adapting to Dark / Light theme */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
