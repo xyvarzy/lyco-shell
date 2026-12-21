@@ -1,19 +1,25 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::fs;
 use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, Once, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindowPlacement, IsIconic, IsWindow,
-    SW_MINIMIZE, SetForegroundWindow, ShowWindow, WINDOWPLACEMENT, WM_QUIT, WPF_RESTORETOMAXIMIZED,
+    EnumWindows, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetShellWindow,
+    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, IsZoomed, SW_MINIMIZE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow,
+    WINDOWPLACEMENT, WM_QUIT, WPF_RESTORETOMAXIMIZED, WS_EX_TOOLWINDOW,
 };
 use windows::core::BOOL;
 
@@ -1914,16 +1920,438 @@ struct ActiveOverviewTransition {
 
 /// Shared Stage-Manager off-screen window registry accessible from:
 /// - the main UI thread (`ShellApp`),
-/// - `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` auto-unstage callback, and
-/// - `SetConsoleCtrlHandler` (`Ctrl+C` / `CTRL_CLOSE_EVENT`) emergency restore handler.
+/// - `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` auto-unstage callback,
+/// - `SetConsoleCtrlHandler` (`Ctrl+C` / `CTRL_CLOSE_EVENT`) emergency restore handler,
+/// - `WM_CLOSE` / `WM_DESTROY` / `WM_QUERYENDSESSION`, and
+/// - the process-wide panic hook.
 static STAGED_WINDOWS: OnceLock<Mutex<HashMap<isize, StagedWindow>>> = OnceLock::new();
 static MAIN_UI_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static INSTALL_PANIC_HOOK_ONCE: Once = Once::new();
 
 fn staged_windows_mutex() -> &'static Mutex<HashMap<isize, StagedWindow>> {
     STAGED_WINDOWS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// RAII handle owning the lifecycle of `STAGED_WINDOWS`; guarantees `unstage_all_windows`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PersistedStagedEntry {
+    hwnd: isize,
+    pid: u32,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    was_maximized: bool,
+}
+
+fn staged_state_json_path() -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("APPDATA").filter(|v| !v.is_empty()))?;
+    Some(PathBuf::from(base).join("lyco-shell").join("staged_state.json"))
+}
+
+fn serialize_staged_entries_json(entries: &[PersistedStagedEntry]) -> String {
+    let mut out = String::from("[\n");
+    for (idx, e) in entries.iter().enumerate() {
+        let comma = if idx + 1 < entries.len() { "," } else { "" };
+        out.push_str(&format!(
+            "  {{\"hwnd\":{},\"pid\":{},\"left\":{},\"top\":{},\"right\":{},\"bottom\":{},\"was_maximized\":{}}}{}\n",
+            e.hwnd, e.pid, e.left, e.top, e.right, e.bottom, e.was_maximized, comma
+        ));
+    }
+    out.push(']');
+    out
+}
+
+fn parse_staged_entries_json(raw: &str) -> Vec<PersistedStagedEntry> {
+    let mut entries = Vec::new();
+    let mut rest = raw;
+    while let Some(start) = rest.find('{') {
+        let after_start = &rest[start + 1..];
+        let Some(end) = after_start.find('}') else {
+            break;
+        };
+        let body = &after_start[..end];
+        rest = &after_start[end + 1..];
+
+        let mut hwnd = None;
+        let mut pid = None;
+        let mut left = None;
+        let mut top = None;
+        let mut right = None;
+        let mut bottom = None;
+        let mut was_maximized = false;
+
+        for pair in body.split(',') {
+            let Some((k_raw, v_raw)) = pair.split_once(':') else {
+                continue;
+            };
+            let key = k_raw.trim().trim_matches('"');
+            let val = v_raw.trim().trim_matches('"');
+            match key {
+                "hwnd" => hwnd = val.parse::<isize>().ok(),
+                "pid" => pid = val.parse::<u32>().ok(),
+                "left" => left = val.parse::<i32>().ok(),
+                "top" => top = val.parse::<i32>().ok(),
+                "right" => right = val.parse::<i32>().ok(),
+                "bottom" => bottom = val.parse::<i32>().ok(),
+                "was_maximized" => was_maximized = val == "true",
+                _ => {}
+            }
+        }
+
+        if let (Some(hwnd), Some(pid), Some(left), Some(top), Some(right), Some(bottom)) =
+            (hwnd, pid, left, top, right, bottom)
+        {
+            entries.push(PersistedStagedEntry {
+                hwnd,
+                pid,
+                left,
+                top,
+                right,
+                bottom,
+                was_maximized,
+            });
+        }
+    }
+    entries
+}
+
+fn clear_persisted_staged_state() {
+    if let Some(path) = staged_state_json_path() {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn persist_staged_state(map: &HashMap<isize, StagedWindow>) {
+    let Some(path) = staged_state_json_path() else {
+        return;
+    };
+    if map.is_empty() {
+        let _ = fs::remove_file(&path);
+        return;
+    }
+
+    let mut entries = Vec::with_capacity(map.len());
+    for (&hwnd_raw, saved) in map {
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+        let mut pid: u32 = 0;
+        // SAFETY: Read-only query for owning process ID.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid == 0 {
+            continue;
+        }
+        entries.push(PersistedStagedEntry {
+            hwnd: hwnd_raw,
+            pid,
+            left: saved.window_rect.left,
+            top: saved.window_rect.top,
+            right: saved.window_rect.right,
+            bottom: saved.window_rect.bottom,
+            was_maximized: saved.was_maximized,
+        });
+    }
+
+    if entries.is_empty() {
+        let _ = fs::remove_file(&path);
+        return;
+    }
+
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let json = serialize_staged_entries_json(&entries);
+    let tmp_path = path.with_extension("json.tmp");
+    if fs::write(&tmp_path, &json).is_ok() {
+        if fs::rename(&tmp_path, &path).is_err() {
+            let _ = fs::write(&path, &json);
+            let _ = fs::remove_file(&tmp_path);
+        }
+    } else {
+        let _ = fs::write(&path, &json);
+    }
+}
+
+/// Recovers any windows left recorded in `%LOCALAPPDATA%\lyco-shell\staged_state.json`
+/// (e.g. after a previous crash or force-kill), verifying both `IsWindow(hwnd)` and matching
+/// `GetWindowThreadProcessId == pid` to prevent HWND reuse hazards, then clears the file.
+pub fn recover_persisted_staged_windows() -> usize {
+    let Some(path) = staged_state_json_path() else {
+        return 0;
+    };
+    let Ok(contents) = fs::read_to_string(&path) else {
+        return 0;
+    };
+    let entries = parse_staged_entries_json(&contents);
+    clear_persisted_staged_state();
+
+    if entries.is_empty() {
+        return 0;
+    }
+
+    let self_pid = std::process::id();
+    let mut recovered = 0usize;
+
+    for entry in entries {
+        if entry.hwnd == 0 || entry.pid == 0 || entry.pid == self_pid {
+            continue;
+        }
+        let hwnd = HWND(entry.hwnd as *mut c_void);
+        if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+            continue;
+        }
+        let mut actual_pid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut actual_pid));
+        }
+        if actual_pid != entry.pid {
+            tracing::debug!(
+                ?hwnd,
+                expected_pid = entry.pid,
+                actual_pid,
+                "Skipped stale staged_state.json entry (HWND reused by different PID)"
+            );
+            continue;
+        }
+        if should_keep_hands_off(hwnd) {
+            continue;
+        }
+
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+        if !unsafe { IsIconic(hwnd) }.as_bool() {
+            if let Err(err) = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    entry.left,
+                    entry.top,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            } {
+                tracing::debug!(
+                    ?hwnd,
+                    error = %err,
+                    "SetWindowPos failed while recovering persisted staged window"
+                );
+            }
+            if entry.was_maximized && !unsafe { IsZoomed(hwnd) }.as_bool() {
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+                }
+            }
+        }
+        recovered += 1;
+    }
+
+    if recovered > 0 {
+        tracing::info!(
+            recovered,
+            "Recovered staged windows from previous staged_state.json"
+        );
+    }
+    recovered
+}
+
+/// Centralized graceful cleanup restoring every window currently tracked in Stage Manager
+/// as well as any leftover entries in `staged_state.json`. Safe to call from `WM_CLOSE`,
+/// `WM_DESTROY`, `WM_QUERYENDSESSION`, `Ctrl+C`, panic hook, and normal shutdown.
+pub fn restore_all_staged_windows() -> usize {
+    let mut restored = 0usize;
+    if let Ok(mut map) = staged_windows_mutex().lock() {
+        restored += unstage_all_windows(&mut map);
+    }
+    restored += recover_persisted_staged_windows();
+    clear_persisted_staged_state();
+    restored
+}
+
+/// Installs a one-time process panic hook that restores all staged windows and the native
+/// Windows Taskbar as a last-resort safety net before delegating to the previous panic hook.
+fn install_cleanup_panic_hook() {
+    INSTALL_PANIC_HOOK_ONCE.call_once(|| {
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |panic_info| {
+            let _ = restore_all_staged_windows();
+            dock::emergency_restore_windows_taskbar();
+            prev_hook(panic_info);
+        }));
+    });
+}
+
+fn rects_intersect(a: RECT, b: RECT) -> bool {
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
+
+unsafe extern "system" fn enum_monitor_work_rects_proc(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _rc: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if lparam.0 == 0 {
+            return BOOL(0);
+        }
+        let rects = unsafe { &mut *(lparam.0 as *mut Vec<RECT>) };
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
+            rects.push(mi.rcWork);
+        }
+        BOOL(1)
+    }));
+    outcome.unwrap_or(BOOL(0))
+}
+
+struct OffscreenRescueContext {
+    self_pid: u32,
+    monitor_work_rects: Vec<RECT>,
+    primary_work: RECT,
+    rescued_count: usize,
+}
+
+unsafe extern "system" fn rescue_offscreen_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if lparam.0 == 0 || hwnd.is_invalid() {
+            return BOOL(1);
+        }
+        let ctx = unsafe { &mut *(lparam.0 as *mut OffscreenRescueContext) };
+
+        // Strictly ONLY visible, non-minimized windows — NEVER call SW_SHOW on hidden windows.
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
+            return BOOL(1);
+        }
+
+        let mut pid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid == 0 || pid == ctx.self_pid {
+            return BOOL(1);
+        }
+
+        let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+            return BOOL(1);
+        }
+
+        // Exclude system shell/desktop classes and protected fullscreen games (`GenshinImpact.exe`).
+        let class_lower = query_window_class_name_lower(hwnd);
+        if matches!(
+            class_lower.as_str(),
+            "progman"
+                | "workerw"
+                | "shell_traywnd"
+                | "shell_secondarytraywnd"
+                | "windows.ui.core.corewindow"
+        ) {
+            return BOOL(1);
+        }
+        if should_keep_hands_off(hwnd) {
+            return BOOL(1);
+        }
+
+        let mut rc = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rc) }.is_err() {
+            return BOOL(1);
+        }
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        if w <= 0 || h <= 0 {
+            return BOOL(1);
+        }
+
+        // Only rescue windows completely outside ALL active monitors' work areas.
+        let intersects_any = ctx
+            .monitor_work_rects
+            .iter()
+            .any(|&work| rects_intersect(rc, work));
+        if intersects_any {
+            return BOOL(1);
+        }
+
+        let work = ctx.primary_work;
+        let work_w = (work.right - work.left).max(1);
+        let work_h = (work.bottom - work.top).max(1);
+        let new_left = work.left + ((work_w - w) / 2).max(0);
+        let new_top = work.top + ((work_h - h) / 2).max(0);
+
+        if let Err(err) = unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                new_left,
+                new_top,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        } {
+            tracing::debug!(
+                ?hwnd,
+                error = %err,
+                "SetWindowPos failed while rescuing off-screen window"
+            );
+        } else {
+            ctx.rescued_count += 1;
+            tracing::info!(
+                ?hwnd,
+                old_left = rc.left,
+                old_top = rc.top,
+                new_left,
+                new_top,
+                "Rescued off-screen visible window back to primary monitor"
+            );
+        }
+
+        BOOL(1)
+    }));
+    outcome.unwrap_or(BOOL(1))
+}
+
+fn rescue_visible_offscreen_user_windows(primary_work: RECT) -> usize {
+    let mut monitor_work_rects = Vec::new();
+    // SAFETY: Enumerates active display monitors into stack-owned `monitor_work_rects`.
+    let _ = unsafe {
+        EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_monitor_work_rects_proc),
+            LPARAM((&mut monitor_work_rects as *mut Vec<RECT>) as isize),
+        )
+    };
+    if monitor_work_rects.is_empty() {
+        monitor_work_rects.push(primary_work);
+    }
+
+    let mut ctx = OffscreenRescueContext {
+        self_pid: std::process::id(),
+        monitor_work_rects,
+        primary_work,
+        rescued_count: 0,
+    };
+
+    // SAFETY: Synchronous `EnumWindows` over live stack-allocated `ctx`.
+    let _ = unsafe {
+        EnumWindows(
+            Some(rescue_offscreen_windows_proc),
+            LPARAM((&mut ctx as *mut OffscreenRescueContext) as isize),
+        )
+    };
+    ctx.rescued_count
+}
+
+/// RAII handle owning the lifecycle of `STAGED_WINDOWS`; guarantees `restore_all_staged_windows`
 /// runs on drop as a final safety net so no window is ever left off-screen.
 struct StagedWindowsGuard;
 
@@ -1936,23 +2364,30 @@ impl StagedWindowsGuard {
     fn stage(&self, hwnd: HWND, monitor_rect: RECT) {
         if let Ok(mut map) = staged_windows_mutex().lock() {
             stage_window_offscreen(hwnd, monitor_rect, &mut map);
+            persist_staged_state(&map);
         }
     }
 
     fn unstage(&self, hwnd: HWND) -> bool {
         if let Ok(mut map) = staged_windows_mutex().lock() {
-            unstage_window(hwnd, &mut map)
+            let changed = unstage_window(hwnd, &mut map);
+            if changed {
+                persist_staged_state(&map);
+            }
+            changed
         } else {
             false
         }
     }
 
     fn unstage_all(&self) -> usize {
-        if let Ok(mut map) = staged_windows_mutex().lock() {
+        let restored = if let Ok(mut map) = staged_windows_mutex().lock() {
             unstage_all_windows(&mut map)
         } else {
             0
-        }
+        };
+        clear_persisted_staged_state();
+        restored
     }
 
     fn get_rect(&self, hwnd: HWND) -> Option<RECT> {
@@ -1975,7 +2410,7 @@ impl StagedWindowsGuard {
 
 impl Drop for StagedWindowsGuard {
     fn drop(&mut self) {
-        let _ = self.unstage_all();
+        let _ = restore_all_staged_windows();
     }
 }
 
@@ -2170,6 +2605,7 @@ unsafe extern "system" fn foreground_win_event_proc(
         if event == EVENT_SYSTEM_MINIMIZEEND {
             if let Ok(mut map) = staged_windows_mutex().try_lock() {
                 if unstage_window(hwnd, &mut map) {
+                    persist_staged_state(&map);
                     tracing::info!(
                         ?hwnd,
                         "Auto-unstaged window restored externally via EVENT_SYSTEM_MINIMIZEEND"
@@ -2207,6 +2643,7 @@ unsafe extern "system" fn foreground_win_event_proc(
                         "Suppressed auto-unstage on minimize Z-order fallback; focused desktop"
                     );
                 } else if unstage_window(hwnd, &mut map) {
+                    persist_staged_state(&map);
                     tracing::info!(
                         ?hwnd,
                         "Auto-unstaged window activated externally via EVENT_SYSTEM_FOREGROUND"
@@ -2280,9 +2717,7 @@ unsafe extern "system" fn console_ctrl_handler_proc(ctrl_type: u32) -> BOOL {
             | CTRL_SHUTDOWN_EVENT => {
                 // Immediately restore all staged windows and native Windows Taskbar in case the OS
                 // terminates the process right after `CTRL_CLOSE_EVENT`.
-                if let Ok(mut map) = staged_windows_mutex().lock() {
-                    let _ = unstage_all_windows(&mut map);
-                }
+                let _ = restore_all_staged_windows();
                 dock::emergency_restore_windows_taskbar();
 
                 // Wake the main UI message loop with `WM_QUIT` for graceful RAII teardown.
@@ -2355,6 +2790,9 @@ pub struct ShellApp {
 
 impl ShellApp {
     pub fn init() -> Result<Self, String> {
+        install_cleanup_panic_hook();
+        let _ = recover_persisted_staged_windows();
+
         let com = ComGuard::init_apartment_threaded()?;
         let placement = OverlayPlacement::for_primary_work_area()?;
         let window = OverlayWindow::create(placement)?;
@@ -2626,7 +3064,8 @@ impl ShellApp {
             }
         }
 
-        let _ = self.staged_windows.unstage_all();
+        let _ = restore_all_staged_windows();
+        dock::emergency_restore_windows_taskbar();
         self.clear_overview_runtime_state();
         self.dual_swap = None;
         self.pop_in = None;
@@ -2690,8 +3129,7 @@ impl ShellApp {
                 let _ = self.dock.cycle_theme();
             }
             PumpEvent::Hotkey(HotkeyAction::ToggleWindowsTaskbar) => {
-                let _ = dock::toggle_windows_taskbar();
-                self.dock.sync_taskbar_watchdog_timer();
+                let _ = self.dock.toggle_dock_enabled();
                 if self.controller.state() == OverlayState::Hidden {
                     let _ = self.sync_work_area_while_hidden();
                 }
@@ -2764,9 +3202,11 @@ impl ShellApp {
                     DockAction::ToggleStageManager => {
                         self.toggle_stage_manager();
                     }
+                    DockAction::UnstuckWindows => {
+                        self.unstuck_all_windows();
+                    }
                     DockAction::ToggleHideWindowsTaskbar => {
-                        let _ = dock::toggle_windows_taskbar();
-                        self.dock.sync_taskbar_watchdog_timer();
+                        let _ = self.dock.toggle_dock_enabled();
                         if self.controller.state() == OverlayState::Hidden {
                             let _ = self.sync_work_area_while_hidden();
                         }
@@ -2865,6 +3305,31 @@ impl ShellApp {
                 "Toggled Alt+Tab Stage Manager mode ON"
             );
         }
+    }
+
+    /// "Unstuck Windows" recovery action triggered from the Dock right-click menu:
+    /// 1. Restores all windows tracked in Stage Manager memory and `staged_state.json`.
+    /// 2. Scans ONLY visible (`IsWindowVisible`), non-minimized (`!IsIconic`) top-level user
+    ///    windows (excluding `lyco-shell`, desktop/shell classes, and fullscreen games /
+    ///    `GenshinImpact.exe`) whose rect lies completely outside all active monitors' work areas,
+    ///    moving them safely back to the center of the primary monitor work area.
+    /// 3. Never blindly calls `SW_SHOW` on unknown hidden windows.
+    /// 4. Resets Stage Manager runtime state cleanly for consistency.
+    fn unstuck_all_windows(&mut self) {
+        let restored_staged = restore_all_staged_windows();
+        let primary_work = self.window.placement().monitor_work_rect;
+        let rescued_offscreen = rescue_visible_offscreen_user_windows(primary_work);
+        dock::sync_windows_taskbar(self.dock.is_dock_enabled());
+        self.dock.sync_taskbar_watchdog_timer();
+
+        self.z_order_dirty_from_commit = true;
+        dock::notify_desktop_changed();
+
+        tracing::info!(
+            restored_staged,
+            rescued_offscreen,
+            "Completed Unstuck Windows recovery"
+        );
     }
 
     fn on_mouse_event(
@@ -5517,5 +5982,32 @@ mod tests {
 
         assert!(saw_animating, "Overview -> Alt+Tab must animate close smoothly");
         assert!(handed_off, "Overview -> Alt+Tab must emit SettledOverviewToAltTab");
+    }
+
+    #[test]
+    fn staged_state_json_roundtrips_entries_cleanly() {
+        let entries = vec![
+            PersistedStagedEntry {
+                hwnd: 0x123456,
+                pid: 4242,
+                left: 120,
+                top: 80,
+                right: 1280,
+                bottom: 820,
+                was_maximized: false,
+            },
+            PersistedStagedEntry {
+                hwnd: 0x789ABC,
+                pid: 9001,
+                left: -8,
+                top: -8,
+                right: 1928,
+                bottom: 1040,
+                was_maximized: true,
+            },
+        ];
+        let json = serialize_staged_entries_json(&entries);
+        let parsed = parse_staged_entries_json(&json);
+        assert_eq!(parsed, entries);
     }
 }

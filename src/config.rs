@@ -13,9 +13,55 @@ use windows::core::{Interface, PCWSTR};
 const CONFIG_FILE_NAME: &str = "config.toml";
 const APPDATA_SUBDIR: &str = "lyco-shell";
 
+/// Visual theme for the Floating Bottom Dock pill, persisted in `config.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DockTheme {
+    /// Semi-opaque dark monochrome (`#141416`, ~82% alpha) with light accents (default).
+    #[default]
+    Dark,
+    /// Semi-opaque light monochrome (`#F2F2F5`, ~85% alpha) with dark high-contrast accents.
+    Light,
+    /// Liquid Glass / frosted glass with translucent tint and crisp top specular rim highlight.
+    Acrylic,
+    /// Fully transparent background (0% alpha; renders only app icons, dividers, and active dots).
+    Translucent,
+}
+
+impl DockTheme {
+    pub const fn cycle(self) -> Self {
+        match self {
+            Self::Dark => Self::Light,
+            Self::Light => Self::Acrylic,
+            Self::Acrylic => Self::Translucent,
+            Self::Translucent => Self::Dark,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+            Self::Acrylic => "Acrylic",
+            Self::Translucent => "Translucent",
+        }
+    }
+}
+
+const fn default_dock_enabled() -> bool {
+    true
+}
+
 /// Persistent configuration for `lyco-shell` stored in `config.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppConfig {
+    /// Whether `lyco-shell`'s Floating Bottom Dock is enabled (`true` hides native Windows Taskbar;
+    /// `false` hides `lyco-shell` Dock and restores native Windows Taskbar).
+    #[serde(default = "default_dock_enabled")]
+    pub dock_enabled: bool,
+    /// Visual theme of the Floating Bottom Dock (`"dark" | "light" | "acrylic" | "translucent"`).
+    #[serde(default)]
+    pub dock_theme: DockTheme,
     #[serde(default)]
     pub pinned_apps: Vec<PinnedApp>,
     /// Lowercase keys (`aumid` / `exe` / `path`) of Windows Taskbar `.lnk` pins explicitly
@@ -87,6 +133,8 @@ impl PinnedApp {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            dock_enabled: true,
+            dock_theme: DockTheme::Dark,
             pinned_apps: vec![PinnedApp {
                 name: "File Explorer".to_owned(),
                 path: r"C:\Windows\explorer.exe".to_owned(),
@@ -470,6 +518,29 @@ mod tests {
         let serialized = toml::to_string_pretty(&cfg).expect("serialize default config");
         let parsed: AppConfig = toml::from_str(&serialized).expect("deserialize default config");
         assert_eq!(parsed, cfg);
+        assert_eq!(parsed.dock_theme, DockTheme::Dark);
+
+        // Legacy config without `dock_theme` / `dock_enabled` defaults cleanly.
+        let legacy: AppConfig =
+            toml::from_str("pinned_apps = []\n").expect("deserialize legacy config");
+        assert!(legacy.dock_enabled);
+        assert_eq!(legacy.dock_theme, DockTheme::Dark);
+
+        let disabled: AppConfig =
+            toml::from_str("dock_enabled = false\n").expect("deserialize dock_enabled=false");
+        assert!(!disabled.dock_enabled);
+
+        // All 4 theme variants deserialize from lowercase TOML strings.
+        for (raw, expected) in [
+            ("dark", DockTheme::Dark),
+            ("light", DockTheme::Light),
+            ("acrylic", DockTheme::Acrylic),
+            ("translucent", DockTheme::Translucent),
+        ] {
+            let parsed_theme: AppConfig =
+                toml::from_str(&format!("dock_theme = \"{raw}\"\n")).expect("parse dock_theme");
+            assert_eq!(parsed_theme.dock_theme, expected);
+        }
     }
 
     #[test]

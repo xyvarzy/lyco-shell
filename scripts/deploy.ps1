@@ -8,9 +8,34 @@ $ReleaseExe = Join-Path $ProjectRoot 'target\release\lyco-shell.exe'
 $DeployDir = 'C:\Program Files\lyco-shell'
 $DeployExe = Join-Path $DeployDir 'lyco-shell.exe'
 
-Write-Host 'Stopping any running lyco-shell process...'
-Stop-Process -Name 'lyco-shell' -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 200
+Write-Host 'Stopping any running lyco-shell process gracefully...'
+$existingProcs = @(Get-Process -Name 'lyco-shell' -ErrorAction SilentlyContinue)
+if ($existingProcs.Count -gt 0) {
+    foreach ($proc in $existingProcs) {
+        try {
+            $null = $proc.CloseMainWindow()
+        }
+        catch {
+            # Ignore if process already exited or has no main window.
+        }
+    }
+
+    $deadline = (Get-Date).AddSeconds(2)
+    while ((Get-Date) -lt $deadline) {
+        $stillRunning = @(Get-Process -Name 'lyco-shell' -ErrorAction SilentlyContinue)
+        if ($stillRunning.Count -eq 0) {
+            break
+        }
+        Start-Sleep -Milliseconds 100
+    }
+
+    $remaining = @(Get-Process -Name 'lyco-shell' -ErrorAction SilentlyContinue)
+    if ($remaining.Count -gt 0) {
+        Write-Host 'lyco-shell did not exit within 2s; forcing stop...'
+        Stop-Process -Name 'lyco-shell' -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 200
+    }
+}
 
 Write-Host "Building release binary in '$ProjectRoot'..."
 Push-Location $ProjectRoot

@@ -5,7 +5,7 @@ use std::mem::{ManuallyDrop, size_of};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::Once;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
@@ -86,16 +86,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWL_STYLE, GetClassLongPtrW, GetClassNameW, GetCursorPos, GetForegroundWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HICON, HMENU, HTCLIENT,
     HTTRANSPARENT, HWND_TOPMOST, ICON_BIG, ICON_SMALL2, IDC_ARROW, IDC_HAND, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, PostMessageW,
-    RegisterClassExW, SC_MINIMIZE, SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOW, SW_SHOWNORMAL,
+    IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MA_NOACTIVATE, MF_CHECKED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SC_MINIMIZE, SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOW, SW_SHOWNORMAL,
     SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SendMessageTimeoutW,
     SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TrackPopupMenuEx, WM_CLOSE,
     WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETICON, WM_LBUTTONDOWN,
     WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_NULL, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSCOMMAND, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
+    WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSCOMMAND, WM_TIMER,
+    WNDCLASSEXW, WS_CAPTION,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
 };
@@ -193,31 +194,7 @@ const CC_REPOSITION_INTERVAL_MS: u32 = 10;
 /// Standard Win32 `WM_MOUSELEAVE` message constant (`0x02A3`).
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 
-/// Visual theme for the Floating Bottom Dock pill (cycled via `Ctrl+Shift+Alt+D`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DockTheme {
-    /// Solid matte `#111114` with subtle `#27272A` 1px border (default).
-    #[default]
-    Solid,
-    /// Translucent `#111114` (~65% alpha) with crisp monochrome hairline border.
-    Transparent,
-}
-
-impl DockTheme {
-    pub const fn cycle(self) -> Self {
-        match self {
-            Self::Solid => Self::Transparent,
-            Self::Transparent => Self::Solid,
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Solid => "Solid",
-            Self::Transparent => "Transparent",
-        }
-    }
-}
+pub use crate::config::DockTheme;
 
 /// Raw Win32 / WinEvent notifications queued for [`FloatingDock::handle_event`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,6 +211,7 @@ pub enum DockEvent {
     TrayStatusTick,
     TaskbarPinsSyncTick,
     ControlCenterRepositionTick,
+    TaskbarCreated,
     DesktopChanged,
     DisplayChanged,
 }
@@ -254,6 +232,8 @@ pub enum DockAction {
     OpenNotificationCenter,
     /// User toggled Stage Manager from the Dock right-click menu.
     ToggleStageManager,
+    /// User clicked "Unstuck Windows" to recover staged / off-screen user windows.
+    UnstuckWindows,
     /// User toggled Hide Windows Taskbar (`Shell_TrayWnd`) from the Dock right-click menu.
     ToggleHideWindowsTaskbar,
     /// User chose "Quit lyco-shell" from the Dock right-click menu.
@@ -262,6 +242,7 @@ pub enum DockAction {
 
 static REGISTER_DOCK_CLASS_ONCE: Once = Once::new();
 static ENABLE_DARK_MENUS_ONCE: Once = Once::new();
+static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 /// Enables automatic Windows 10/11 Light/Dark theme support for native Win32 popup menus
 /// (`TrackPopupMenuEx`) via `uxtheme.dll` ordinals 135 (`SetPreferredAppMode(AllowDark)`)
@@ -434,6 +415,47 @@ pub fn enforce_windows_taskbar_hidden() {
             _ => break,
         }
     }
+}
+
+/// Centralized synchronization between `lyco-shell`'s Floating Bottom Dock and the native
+/// Windows Taskbar (`Shell_TrayWnd` + all `Shell_SecondaryTrayWnd` for multi-monitor):
+/// - `dock_enabled == true`: hides native Windows Taskbar (`SW_HIDE`).
+/// - `dock_enabled == false`: restores native Windows Taskbar (`SW_SHOW`).
+pub fn sync_windows_taskbar(dock_enabled: bool) {
+    set_windows_taskbar_visible(!dock_enabled);
+    tracing::info!(
+        dock_enabled,
+        taskbar_hidden = dock_enabled,
+        "Synchronized native Windows Taskbar with Dock enabled state"
+    );
+}
+
+/// Queries the top Y screen coordinate of the native Windows Taskbar (`Shell_TrayWnd`)
+/// on the primary monitor, falling back to `rcWork.bottom` (or `mon_rect.bottom - 48`).
+fn query_native_taskbar_anchor_top(mon_rect: RECT) -> i32 {
+    if let Ok(tb_hwnd) = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) } {
+        if !tb_hwnd.is_invalid() {
+            let mut tb_rc = RECT::default();
+            if unsafe { GetWindowRect(tb_hwnd, &mut tb_rc) }.is_ok()
+                && tb_rc.top > mon_rect.top
+                && tb_rc.bottom >= mon_rect.bottom - 4
+                && tb_rc.top < mon_rect.bottom
+            {
+                return tb_rc.top;
+            }
+        }
+    }
+
+    let hmon = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() && mi.rcWork.bottom < mon_rect.bottom {
+        return mi.rcWork.bottom;
+    }
+
+    mon_rect.bottom - 48
 }
 
 /// Toggles native Windows Taskbar visibility (`Ctrl+Shift+Alt+T`).
@@ -1296,75 +1318,203 @@ impl DockRenderer {
             if vis > 0.005 && layout.pill_rect.right > layout.pill_rect.left {
                 let pill_rc = layout.pill_rect;
 
-                // Soft 2-layer monochrome drop shadow matching GNOME Overview App Dock.
-                self.shadow_brush.SetOpacity(0.14 * vis);
-                let shadow_outer = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: pill_rc.left - 3.0,
-                        top: pill_rc.top + 4.0,
-                        right: pill_rc.right + 3.0,
-                        bottom: pill_rc.bottom + 7.0,
-                    },
-                    radiusX: PILL_CORNER_RADIUS + 3.0,
-                    radiusY: PILL_CORNER_RADIUS + 3.0,
-                };
-                self.d2d_context
-                    .FillRoundedRectangle(&shadow_outer, &self.shadow_brush);
-
-                self.shadow_brush.SetOpacity(0.22 * vis);
-                let shadow_inner = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: pill_rc.left - 1.0,
-                        top: pill_rc.top + 2.0,
-                        right: pill_rc.right + 1.0,
-                        bottom: pill_rc.bottom + 4.0,
-                    },
-                    radiusX: PILL_CORNER_RADIUS + 1.0,
-                    radiusY: PILL_CORNER_RADIUS + 1.0,
-                };
-                self.d2d_context
-                    .FillRoundedRectangle(&shadow_inner, &self.shadow_brush);
-
-                // Floating Pill body + 0.5px inset hairline border (matching Overview Dock).
-                let pill_rr = D2D1_ROUNDED_RECT {
-                    rect: pill_rc,
-                    radiusX: PILL_CORNER_RADIUS,
-                    radiusY: PILL_CORNER_RADIUS,
-                };
-                let border_rr = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: pill_rc.left + 0.5,
-                        top: pill_rc.top + 0.5,
-                        right: pill_rc.right - 0.5,
-                        bottom: pill_rc.bottom - 0.5,
-                    },
-                    radiusX: PILL_CORNER_RADIUS - 0.5,
-                    radiusY: PILL_CORNER_RADIUS - 0.5,
-                };
+                // Configure foreground/dot/divider/tooltip brush palette for the active theme.
                 match theme {
-                    DockTheme::Solid => {
-                        self.pill_solid_brush.SetOpacity(vis);
-                        self.border_solid_brush.SetOpacity(vis);
-                        self.d2d_context
-                            .FillRoundedRectangle(&pill_rr, &self.pill_solid_brush);
-                        self.d2d_context.DrawRoundedRectangle(
-                            &border_rr,
-                            &self.border_solid_brush,
-                            1.0,
-                            None::<&ID2D1StrokeStyle>,
-                        );
+                    DockTheme::Light => {
+                        self.divider_brush.SetColor(&rgba_u8(0x14, 0x16, 0x1E, 0.14));
+                        self.hover_brush.SetColor(&rgba_u8(0x14, 0x16, 0x1E, 0.08));
+                        self.fallback_tile_brush
+                            .SetColor(&rgba_u8(0x14, 0x16, 0x1E, 0.10));
+                        self.text_bright_brush
+                            .SetColor(&rgba_u8(0x10, 0x12, 0x18, 0.96));
+                        self.text_primary_brush
+                            .SetColor(&rgba_u8(0x22, 0x25, 0x30, 0.90));
+                        self.text_muted_brush
+                            .SetColor(&rgba_u8(0x56, 0x5B, 0x68, 0.84));
+                        self.active_dot_brush
+                            .SetColor(&rgba_u8(0x16, 0x18, 0x20, 0.92));
+                        self.inactive_dot_brush
+                            .SetColor(&rgba_u8(0x16, 0x18, 0x20, 0.48));
+                        self.tooltip_bg_brush
+                            .SetColor(&rgba_u8(0xF5, 0xF5, 0xF8, 0.95));
+                        self.tooltip_border_brush
+                            .SetColor(&rgba_u8(0x18, 0x18, 0x1E, 0.16));
                     }
-                    DockTheme::Transparent => {
-                        self.pill_transparent_brush.SetOpacity(vis);
-                        self.border_transparent_brush.SetOpacity(vis);
-                        self.d2d_context
-                            .FillRoundedRectangle(&pill_rr, &self.pill_transparent_brush);
-                        self.d2d_context.DrawRoundedRectangle(
-                            &border_rr,
-                            &self.border_transparent_brush,
-                            1.0,
-                            None::<&ID2D1StrokeStyle>,
-                        );
+                    DockTheme::Dark | DockTheme::Acrylic | DockTheme::Translucent => {
+                        self.divider_brush.SetColor(&rgba_u8(0xFF, 0xFF, 0xFF, 0.14));
+                        self.hover_brush.SetColor(&rgba_u8(0xFF, 0xFF, 0xFF, 0.10));
+                        self.fallback_tile_brush
+                            .SetColor(&rgba_u8(0xFF, 0xFF, 0xFF, 0.14));
+                        self.text_bright_brush
+                            .SetColor(&rgba_u8(0xF5, 0xF7, 0xFC, 0.98));
+                        self.text_primary_brush
+                            .SetColor(&rgba_u8(0xD8, 0xDC, 0xE6, 0.94));
+                        self.text_muted_brush
+                            .SetColor(&rgba_u8(0x88, 0x8E, 0x9E, 0.86));
+                        self.active_dot_brush
+                            .SetColor(&rgba_u8(0xF0, 0xF5, 0xFF, 0.98));
+                        self.inactive_dot_brush
+                            .SetColor(&rgba_u8(0xF0, 0xF5, 0xFF, 0.68));
+                        self.tooltip_bg_brush
+                            .SetColor(&rgba_u8(0x14, 0x14, 0x1A, 0.94));
+                        self.tooltip_border_brush
+                            .SetColor(&rgba_u8(0xFF, 0xFF, 0xFF, 0.16));
+                    }
+                }
+
+                // Draw pill shadow + capsule body (skipped completely in `DockTheme::Translucent`).
+                if theme != DockTheme::Translucent {
+                    // Soft 2-layer drop shadow behind the floating pill.
+                    self.shadow_brush.SetOpacity(0.14 * vis);
+                    let shadow_outer = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: pill_rc.left - 3.0,
+                            top: pill_rc.top + 4.0,
+                            right: pill_rc.right + 3.0,
+                            bottom: pill_rc.bottom + 7.0,
+                        },
+                        radiusX: PILL_CORNER_RADIUS + 3.0,
+                        radiusY: PILL_CORNER_RADIUS + 3.0,
+                    };
+                    self.d2d_context
+                        .FillRoundedRectangle(&shadow_outer, &self.shadow_brush);
+
+                    self.shadow_brush.SetOpacity(0.22 * vis);
+                    let shadow_inner = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: pill_rc.left - 1.0,
+                            top: pill_rc.top + 2.0,
+                            right: pill_rc.right + 1.0,
+                            bottom: pill_rc.bottom + 4.0,
+                        },
+                        radiusX: PILL_CORNER_RADIUS + 1.0,
+                        radiusY: PILL_CORNER_RADIUS + 1.0,
+                    };
+                    self.d2d_context
+                        .FillRoundedRectangle(&shadow_inner, &self.shadow_brush);
+
+                    let pill_rr = D2D1_ROUNDED_RECT {
+                        rect: pill_rc,
+                        radiusX: PILL_CORNER_RADIUS,
+                        radiusY: PILL_CORNER_RADIUS,
+                    };
+                    let border_rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: pill_rc.left + 0.5,
+                            top: pill_rc.top + 0.5,
+                            right: pill_rc.right - 0.5,
+                            bottom: pill_rc.bottom - 0.5,
+                        },
+                        radiusX: PILL_CORNER_RADIUS - 0.5,
+                        radiusY: PILL_CORNER_RADIUS - 0.5,
+                    };
+
+                    match theme {
+                        DockTheme::Dark => {
+                            self.pill_solid_brush
+                                .SetColor(&rgba_u8(0x14, 0x14, 0x16, 0.82));
+                            self.border_solid_brush
+                                .SetColor(&rgba_u8(0xFF, 0xFF, 0xFF, 0.12));
+                            self.pill_solid_brush.SetOpacity(vis);
+                            self.border_solid_brush.SetOpacity(vis);
+                            self.d2d_context
+                                .FillRoundedRectangle(&pill_rr, &self.pill_solid_brush);
+                            self.d2d_context.DrawRoundedRectangle(
+                                &border_rr,
+                                &self.border_solid_brush,
+                                1.0,
+                                None::<&ID2D1StrokeStyle>,
+                            );
+                        }
+                        DockTheme::Light => {
+                            self.pill_solid_brush
+                                .SetColor(&rgba_u8(0xF2, 0xF2, 0xF5, 0.85));
+                            self.border_solid_brush
+                                .SetColor(&rgba_u8(0x18, 0x18, 0x1E, 0.14));
+                            self.pill_solid_brush.SetOpacity(vis);
+                            self.border_solid_brush.SetOpacity(vis);
+                            self.d2d_context
+                                .FillRoundedRectangle(&pill_rr, &self.pill_solid_brush);
+                            self.d2d_context.DrawRoundedRectangle(
+                                &border_rr,
+                                &self.border_solid_brush,
+                                1.0,
+                                None::<&ID2D1StrokeStyle>,
+                            );
+                        }
+                        DockTheme::Acrylic => {
+                            // Liquid Glass / Frosted Glass (pure Direct2D inside `WS_EX_NOREDIRECTIONBITMAP`
+                            // so rounded corners stay crisp with zero rectangular blur bleed or 144fps stutter):
+                            // 1. Neutral translucent frosted tint readable over both light & dark wallpapers.
+                            self.pill_transparent_brush
+                                .SetColor(&rgba_u8(0x1C, 0x1E, 0x26, 0.56));
+                            self.pill_transparent_brush.SetOpacity(vis);
+                            self.d2d_context
+                                .FillRoundedRectangle(&pill_rr, &self.pill_transparent_brush);
+
+                            // 2. Upper-half frosted luminous sheen clipped strictly inside the top half.
+                            let mid_y = pill_rc.top + (pill_rc.bottom - pill_rc.top) * 0.48;
+                            let top_half_clip = D2D_RECT_F {
+                                left: pill_rc.left,
+                                top: pill_rc.top,
+                                right: pill_rc.right,
+                                bottom: mid_y,
+                            };
+                            self.d2d_context.PushAxisAlignedClip(
+                                &top_half_clip,
+                                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                            );
+                            self.pill_transparent_brush
+                                .SetColor(&rgba_u8(0xFF, 0xFF, 0xFF, 0.09));
+                            self.pill_transparent_brush.SetOpacity(vis);
+                            self.d2d_context
+                                .FillRoundedRectangle(&pill_rr, &self.pill_transparent_brush);
+                            self.d2d_context.PopAxisAlignedClip();
+
+                            // 3. Outer subtle dark contrast hairline + frosted glass perimeter border.
+                            self.border_solid_brush
+                                .SetColor(&rgba_u8(0x00, 0x00, 0x00, 0.18));
+                            self.border_solid_brush.SetOpacity(vis);
+                            self.d2d_context.DrawRoundedRectangle(
+                                &pill_rr,
+                                &self.border_solid_brush,
+                                1.0,
+                                None::<&ID2D1StrokeStyle>,
+                            );
+
+                            self.border_transparent_brush
+                                .SetColor(&rgba_u8(0xFF, 0xFF, 0xFF, 0.24));
+                            self.border_transparent_brush.SetOpacity(vis);
+                            self.d2d_context.DrawRoundedRectangle(
+                                &border_rr,
+                                &self.border_transparent_brush,
+                                1.0,
+                                None::<&ID2D1StrokeStyle>,
+                            );
+
+                            // 4. Crisp Liquid Glass top specular rim highlight along the upper edge.
+                            let top_rim_clip = D2D_RECT_F {
+                                left: pill_rc.left,
+                                top: pill_rc.top,
+                                right: pill_rc.right,
+                                bottom: pill_rc.top + 10.0,
+                            };
+                            self.d2d_context.PushAxisAlignedClip(
+                                &top_rim_clip,
+                                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                            );
+                            self.border_transparent_brush
+                                .SetColor(&rgba_u8(0xFF, 0xFF, 0xFF, 0.44));
+                            self.border_transparent_brush.SetOpacity(vis);
+                            self.d2d_context.DrawRoundedRectangle(
+                                &border_rr,
+                                &self.border_transparent_brush,
+                                1.0,
+                                None::<&ID2D1StrokeStyle>,
+                            );
+                            self.d2d_context.PopAxisAlignedClip();
+                        }
+                        DockTheme::Translucent => {}
                     }
                 }
 
@@ -1871,8 +2021,14 @@ impl DockRenderer {
                                 radiusY: 9.0,
                             };
                             let bg_brush = match theme {
-                                DockTheme::Solid => &self.tooltip_bg_brush,
-                                DockTheme::Transparent => &self.pill_transparent_brush,
+                                DockTheme::Dark
+                                | DockTheme::Light
+                                | DockTheme::Translucent => &self.tooltip_bg_brush,
+                                DockTheme::Acrylic => {
+                                    self.tooltip_bg_brush
+                                        .SetColor(&rgba_u8(0x1C, 0x1E, 0x26, 0.78));
+                                    &self.tooltip_bg_brush
+                                }
                             };
                             bg_brush.SetOpacity(vis);
                             self.tooltip_border_brush.SetOpacity(vis);
@@ -2003,6 +2159,7 @@ pub struct FloatingDock {
     hovered_tray_item: Option<TrayTooltipTarget>,
     hovered_tray_since: Option<Instant>,
     tray_tooltip_visible: bool,
+    dock_enabled: bool,
     theme: DockTheme,
     visibility_spring: Spring,
     drawer_spring: Spring,
@@ -2115,6 +2272,15 @@ impl FloatingDock {
         let clock_time_utf16: Vec<u16> = clock_time.encode_utf16().collect();
         let clock_date_utf16: Vec<u16> = clock_date.encode_utf16().collect();
 
+        // Register Explorer's `TaskbarCreated` broadcast message so restarting `explorer.exe`
+        // automatically re-applies `sync_windows_taskbar(self.dock_enabled)`.
+        let msg_tc = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+        if msg_tc != 0 {
+            WM_TASKBAR_CREATED.store(msg_tc, Ordering::Release);
+        }
+
+        let initial_dock_enabled = config.dock_enabled;
+        let initial_theme = config.dock_theme;
         let mut dock = Self {
             renderer,
             config,
@@ -2143,7 +2309,8 @@ impl FloatingDock {
             hovered_tray_item: None,
             hovered_tray_since: None,
             tray_tooltip_visible: false,
-            theme: DockTheme::Solid,
+            dock_enabled: initial_dock_enabled,
+            theme: initial_theme,
             visibility_spring: Spring::new(visibility_spring_config(), 1.0),
             drawer_spring: Spring::new(drawer_bouncy_spring_config(), 0.0),
             drawer_expanded: false,
@@ -2168,12 +2335,17 @@ impl FloatingDock {
             hwnd_guard: DockHwndGuard(hwnd),
         };
 
+        // Synchronize native Windows Taskbar on startup (`dock_enabled == true` -> hide Taskbar;
+        // `dock_enabled == false` -> show Taskbar and keep Dock hidden).
+        sync_windows_taskbar(dock.dock_enabled);
+        dock.sync_taskbar_watchdog_timer();
+
         dock.refresh_running_apps(overlay_hwnd, false);
         dock.evaluate_intellihide_immediate();
         // Snap initial visibility cleanly on startup so Dock starts in the right resting state.
         dock.visibility_spring.snap_to_target();
         dock.recompute_layout_and_hit_rect();
-        if dock.visibility_spring.position() <= 0.001 {
+        if !dock.dock_enabled || dock.visibility_spring.position() <= 0.001 {
             dock.hide_window_completely();
         } else {
             let _ = dock.render_current(false);
@@ -2196,6 +2368,58 @@ impl FloatingDock {
         self.hwnd_guard.0
     }
 
+    pub const fn is_dock_enabled(&self) -> bool {
+        self.dock_enabled
+    }
+
+    /// Enables or disables `lyco-shell`'s Bottom Dock live, persists `dock_enabled` to
+    /// `config.toml`, synchronizes the native Windows Taskbar, and immediately adjusts any
+    /// currently visible Control Center or Hidden Icons popup to the active anchor.
+    pub fn set_dock_enabled(&mut self, enabled: bool) {
+        self.dock_enabled = enabled;
+        self.config.dock_enabled = enabled;
+        if let Err(err) = self.config.save(&mut self.config_path) {
+            tracing::warn!(error = %err, "Failed to persist dock_enabled to config.toml");
+        }
+
+        sync_windows_taskbar(enabled);
+        self.sync_taskbar_watchdog_timer();
+
+        if !enabled {
+            self.edge_revealed = false;
+            self.edge_dwell_start = None;
+            self.edge_leave_start = None;
+            self.drawer_expanded = false;
+            self.set_hover_target(DockHoverTarget::None);
+            self.visibility_spring.set_target(0.0);
+            self.visibility_spring.snap_to_target();
+            self.hide_window_completely();
+        } else {
+            self.evaluate_intellihide_immediate();
+            self.visibility_spring.snap_to_target();
+            self.recompute_layout_and_hit_rect();
+            if self.visibility_spring.position() > 0.001 {
+                self.show_window_no_activate();
+                let _ = self.render_current(false);
+            }
+        }
+
+        // Live-adjust any currently open Control Center / Hidden Icons popup to the new anchor.
+        if let Some(cc_hwnd) = find_visible_control_center_hwnd() {
+            self.reposition_control_center_to_anchor(cc_hwnd);
+        }
+        if let Some(overflow_hwnd) = find_visible_hidden_icons_overflow_hwnd() {
+            self.reposition_hidden_icons_to_anchor(overflow_hwnd);
+        }
+    }
+
+    /// Live-toggles `dock_enabled` (synchronizing Dock <-> native Windows Taskbar).
+    pub fn toggle_dock_enabled(&mut self) -> bool {
+        let next = !self.dock_enabled;
+        self.set_dock_enabled(next);
+        next
+    }
+
     /// Syncs Stage Manager active state so the Dock right-click menu checkmark stays accurate.
     pub fn set_stage_manager_active(&mut self, active: bool) {
         self.stage_manager_active = active;
@@ -2216,12 +2440,22 @@ impl FloatingDock {
             || self.apps.iter().any(DockAppItem::is_animating)
     }
 
-    /// Cycles between `DockTheme::Solid` and `DockTheme::Transparent` (`Ctrl+Shift+Alt+D`).
-    pub fn cycle_theme(&mut self) -> DockTheme {
-        self.theme = self.theme.cycle();
+    /// Applies `theme` immediately (live redraw) and persists `dock_theme` to `config.toml`.
+    pub fn set_theme(&mut self, theme: DockTheme) {
+        self.theme = theme;
+        self.config.dock_theme = theme;
+        if let Err(err) = self.config.save(&mut self.config_path) {
+            tracing::warn!(error = %err, "Failed to persist dock_theme to config.toml");
+        }
         let _ = self.render_current(false);
-        tracing::info!(theme = self.theme.label(), "Cycled Bottom Dock theme");
-        self.theme
+        tracing::info!(theme = self.theme.label(), "Updated Bottom Dock theme");
+    }
+
+    /// Cycles across `Dark -> Light -> Acrylic -> Translucent` (`Ctrl+Shift+Alt+D`) and persists.
+    pub fn cycle_theme(&mut self) -> DockTheme {
+        let next = self.theme.cycle();
+        self.set_theme(next);
+        next
     }
 
     /// Hides the Bottom Dock cleanly while GNOME Overview is active (avoiding overlap with
@@ -2678,6 +2912,11 @@ impl FloatingDock {
                 self.reposition_control_center_tick();
                 DockAction::None
             }
+            DockEvent::TaskbarCreated => {
+                sync_windows_taskbar(self.dock_enabled);
+                self.sync_taskbar_watchdog_timer();
+                DockAction::None
+            }
             DockEvent::AppsSyncTick => {
                 if !defer_heavy_poll && !self.overview_active {
                     let apps_changed = self.refresh_running_apps(overlay_hwnd, true);
@@ -3019,9 +3258,13 @@ impl FloatingDock {
         const CMD_TASKBAR_SETTINGS: usize = 2;
         const CMD_STAGE_MANAGER: usize = 3;
         const CMD_HIDE_TASKBAR: usize = 4;
-        const CMD_CYCLE_THEME: usize = 5;
         const CMD_OPEN_CONFIG: usize = 6;
         const CMD_QUIT_SHELL: usize = 7;
+        const CMD_UNSTUCK_WINDOWS: usize = 8;
+        const CMD_THEME_DARK: usize = 20;
+        const CMD_THEME_LIGHT: usize = 21;
+        const CMD_THEME_ACRYLIC: usize = 22;
+        const CMD_THEME_TRANSLUCENT: usize = 23;
 
         let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
             return DockAction::None;
@@ -3035,11 +3278,14 @@ impl FloatingDock {
                 MF_UNCHECKED
             };
         let taskbar_flags = MF_STRING
-            | if WINDOWS_TASKBAR_HIDDEN.load(Ordering::Acquire) {
+            | if self.dock_enabled {
                 MF_CHECKED
             } else {
                 MF_UNCHECKED
             };
+        let theme_flag = |t: DockTheme| {
+            MF_STRING | if self.theme == t { MF_CHECKED } else { MF_UNCHECKED }
+        };
 
         unsafe {
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_TASK_MANAGER, w!("Task Manager"));
@@ -3057,7 +3303,48 @@ impl FloatingDock {
                 CMD_HIDE_TASKBAR,
                 w!("Hide Windows Taskbar"),
             );
-            let _ = AppendMenuW(hmenu, MF_STRING, CMD_CYCLE_THEME, w!("Cycle Dock Theme"));
+
+            // Cascading "Dock Theme" submenu (`Dark` / `Light` / `Acrylic` / `Translucent`).
+            // Once attached via `MF_POPUP`, `DestroyMenu(hmenu)` owns and destroys `theme_menu`.
+            if let Ok(theme_menu) = CreatePopupMenu() {
+                let _ = AppendMenuW(
+                    theme_menu,
+                    theme_flag(DockTheme::Dark),
+                    CMD_THEME_DARK,
+                    w!("Dark"),
+                );
+                let _ = AppendMenuW(
+                    theme_menu,
+                    theme_flag(DockTheme::Light),
+                    CMD_THEME_LIGHT,
+                    w!("Light"),
+                );
+                let _ = AppendMenuW(
+                    theme_menu,
+                    theme_flag(DockTheme::Acrylic),
+                    CMD_THEME_ACRYLIC,
+                    w!("Acrylic (Liquid Glass)"),
+                );
+                let _ = AppendMenuW(
+                    theme_menu,
+                    theme_flag(DockTheme::Translucent),
+                    CMD_THEME_TRANSLUCENT,
+                    w!("Translucent"),
+                );
+                let _ = AppendMenuW(
+                    hmenu,
+                    MF_POPUP,
+                    theme_menu.0 as usize,
+                    w!("Dock Theme"),
+                );
+            }
+
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                CMD_UNSTUCK_WINDOWS,
+                w!("Unstuck Windows"),
+            );
             let _ = AppendMenuW(
                 hmenu,
                 MF_STRING,
@@ -3094,9 +3381,22 @@ impl FloatingDock {
                 DockAction::None
             }
             CMD_STAGE_MANAGER => DockAction::ToggleStageManager,
+            CMD_UNSTUCK_WINDOWS => DockAction::UnstuckWindows,
             CMD_HIDE_TASKBAR => DockAction::ToggleHideWindowsTaskbar,
-            CMD_CYCLE_THEME => {
-                let _ = self.cycle_theme();
+            CMD_THEME_DARK => {
+                self.set_theme(DockTheme::Dark);
+                DockAction::None
+            }
+            CMD_THEME_LIGHT => {
+                self.set_theme(DockTheme::Light);
+                DockAction::None
+            }
+            CMD_THEME_ACRYLIC => {
+                self.set_theme(DockTheme::Acrylic);
+                DockAction::None
+            }
+            CMD_THEME_TRANSLUCENT => {
+                self.set_theme(DockTheme::Translucent);
                 DockAction::None
             }
             CMD_OPEN_CONFIG => {
@@ -3620,7 +3920,7 @@ impl FloatingDock {
     }
 
     fn update_visibility_target(&mut self) {
-        let should_show = if self.overview_active || self.fullscreen_active {
+        let should_show = if !self.dock_enabled || self.overview_active || self.fullscreen_active {
             false
         } else if !self.intellihide_obstructed {
             true
@@ -3648,7 +3948,7 @@ impl FloatingDock {
         if self.context_menu_open {
             return;
         }
-        if self.overview_active {
+        if !self.dock_enabled || self.overview_active {
             self.edge_dwell_start = None;
             self.edge_leave_start = None;
             self.pending_overflow_reposition_until = None;
@@ -3657,44 +3957,13 @@ impl FloatingDock {
             return;
         }
 
-        // 1. Reposition newly opened Windows Hidden Icons overflow popup directly above `^`.
+        // 1. Reposition newly opened Windows Hidden Icons overflow popup using the active anchor.
         if let Some(deadline) = self.pending_overflow_reposition_until {
             if Instant::now() > deadline {
                 self.pending_overflow_reposition_until = None;
             } else if let Some(overflow_hwnd) = find_visible_hidden_icons_overflow_hwnd() {
-                let mut popup_rc = RECT::default();
-                if unsafe { GetWindowRect(overflow_hwnd, &mut popup_rc) }.is_ok() {
-                    let popup_w = popup_rc.right - popup_rc.left;
-                    let popup_h = popup_rc.bottom - popup_rc.top;
-                    if popup_w > 0 && popup_h > 0 {
-                        let win_origin_x = self.mon_rect.left;
-                        let win_origin_y = self.mon_rect.bottom - DOCK_WINDOW_HEIGHT_PX;
-                        let btn_rc = self.layout.hidden_icons_rect;
-                        let btn_center_screen_x =
-                            win_origin_x + ((btn_rc.left + btn_rc.right) * 0.5).round() as i32;
-                        let dock_pill_screen_top =
-                            win_origin_y + self.layout.pill_rect.top.round() as i32;
-
-                        let min_x = self.mon_rect.left + 8;
-                        let max_x = (self.mon_rect.right - popup_w - 8).max(min_x);
-                        let target_x = (btn_center_screen_x - (popup_w / 2)).clamp(min_x, max_x);
-                        let target_y =
-                            (dock_pill_screen_top - popup_h - 8).max(self.mon_rect.top + 8);
-
-                        let _ = unsafe {
-                            SetWindowPos(
-                                overflow_hwnd,
-                                None,
-                                target_x,
-                                target_y,
-                                0,
-                                0,
-                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                            )
-                        };
-                        self.pending_overflow_reposition_until = None;
-                    }
-                }
+                self.reposition_hidden_icons_to_anchor(overflow_hwnd);
+                self.pending_overflow_reposition_until = None;
             }
         }
 
@@ -3874,23 +4143,61 @@ impl FloatingDock {
         }
     }
 
-    /// Locks the Windows 11 Quick Settings / Control Center panel centered directly above
-    /// the Floating Bottom Dock for the full ~1.2 s entrance window so Windows cannot snap
-    /// it back to the bottom-right corner after its opening animation finishes.
-    fn reposition_control_center_tick(&mut self) {
-        let Some(deadline) = self.reposition_control_center_until else {
-            self.stop_cc_reposition_timer();
+    /// Repositions the Windows Hidden Icons overflow popup:
+    /// - `dock_enabled == true`: centered directly above the Dock's `^` button (`pill_top - popup_h - 8`).
+    /// - `dock_enabled == false`: aligned above the native Windows Taskbar tray (`Shell_TrayWnd.top` / `rcWork.bottom`).
+    fn reposition_hidden_icons_to_anchor(&self, overflow_hwnd: HWND) {
+        let mut popup_rc = RECT::default();
+        if unsafe { GetWindowRect(overflow_hwnd, &mut popup_rc) }.is_err() {
             return;
-        };
-        if Instant::now() > deadline {
-            self.reposition_control_center_until = None;
-            self.stop_cc_reposition_timer();
+        }
+        let popup_w = popup_rc.right - popup_rc.left;
+        let popup_h = popup_rc.bottom - popup_rc.top;
+        if popup_w <= 0 || popup_h <= 0 {
             return;
         }
 
-        let Some(cc_hwnd) = find_visible_control_center_hwnd() else {
-            return;
+        let min_x = self.mon_rect.left + 8;
+        let max_x = (self.mon_rect.right - popup_w - 8).max(min_x);
+
+        let (target_x, target_y) = if self.dock_enabled {
+            let win_origin_x = self.mon_rect.left;
+            let win_origin_y = self.mon_rect.bottom - DOCK_WINDOW_HEIGHT_PX;
+            let btn_rc = self.layout.hidden_icons_rect;
+            let btn_center_screen_x =
+                win_origin_x + ((btn_rc.left + btn_rc.right) * 0.5).round() as i32;
+            let dock_pill_screen_top = win_origin_y + self.layout.pill_rect.top.round() as i32;
+            (
+                (btn_center_screen_x - (popup_w / 2)).clamp(min_x, max_x),
+                (dock_pill_screen_top - popup_h - 8).max(self.mon_rect.top + 8),
+            )
+        } else {
+            let taskbar_top = query_native_taskbar_anchor_top(self.mon_rect);
+            (
+                (self.mon_rect.right - popup_w - 80).clamp(min_x, max_x),
+                (taskbar_top - popup_h - 8).max(self.mon_rect.top + 8),
+            )
         };
+
+        if (popup_rc.left - target_x).abs() > 2 || (popup_rc.top - target_y).abs() > 2 {
+            let _ = unsafe {
+                SetWindowPos(
+                    overflow_hwnd,
+                    None,
+                    target_x,
+                    target_y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            };
+        }
+    }
+
+    /// Repositions the Windows 11 Quick Settings / Control Center panel:
+    /// - `dock_enabled == true`: centered directly above the Floating Bottom Dock (`pill_top - cc_h - 10`).
+    /// - `dock_enabled == false`: aligned to bottom-right above the native Windows Taskbar (`Shell_TrayWnd.top` / `rcWork.bottom`).
+    fn reposition_control_center_to_anchor(&self, cc_hwnd: HWND) {
         let mut rc = RECT::default();
         if unsafe { GetWindowRect(cc_hwnd, &mut rc) }.is_err() {
             return;
@@ -3901,16 +4208,26 @@ impl FloatingDock {
             return;
         }
 
-        let win_origin_x = self.mon_rect.left;
-        let win_origin_y = self.mon_rect.bottom - DOCK_WINDOW_HEIGHT_PX;
-        let pill_center_x = win_origin_x
-            + ((self.layout.pill_rect.left + self.layout.pill_rect.right) * 0.5).round() as i32;
-        let dock_pill_screen_top = win_origin_y + self.layout.pill_rect.top.round() as i32;
-
         let min_x = self.mon_rect.left + 8;
         let max_x = (self.mon_rect.right - cc_w - 8).max(min_x);
-        let target_x = (pill_center_x - (cc_w / 2)).clamp(min_x, max_x);
-        let target_y = (dock_pill_screen_top - cc_h - 10).max(self.mon_rect.top + 8);
+
+        let (target_x, target_y) = if self.dock_enabled {
+            let win_origin_x = self.mon_rect.left;
+            let win_origin_y = self.mon_rect.bottom - DOCK_WINDOW_HEIGHT_PX;
+            let pill_center_x = win_origin_x
+                + ((self.layout.pill_rect.left + self.layout.pill_rect.right) * 0.5).round() as i32;
+            let dock_pill_screen_top = win_origin_y + self.layout.pill_rect.top.round() as i32;
+            (
+                (pill_center_x - (cc_w / 2)).clamp(min_x, max_x),
+                (dock_pill_screen_top - cc_h - 10).max(self.mon_rect.top + 8),
+            )
+        } else {
+            let taskbar_top = query_native_taskbar_anchor_top(self.mon_rect);
+            (
+                (self.mon_rect.right - cc_w - 12).clamp(min_x, max_x),
+                (taskbar_top - cc_h - 12).max(self.mon_rect.top + 8),
+            )
+        };
 
         // Only move if actual position differs by > 2 px to prevent flicker/redraw loops.
         if (rc.left - target_x).abs() > 2 || (rc.top - target_y).abs() > 2 {
@@ -3925,6 +4242,24 @@ impl FloatingDock {
                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                 )
             };
+        }
+    }
+
+    /// Locks the Windows 11 Quick Settings / Control Center panel to the active anchor
+    /// (Dock or native Taskbar) for the full ~1.2 s entrance window.
+    fn reposition_control_center_tick(&mut self) {
+        let Some(deadline) = self.reposition_control_center_until else {
+            self.stop_cc_reposition_timer();
+            return;
+        };
+        if Instant::now() > deadline {
+            self.reposition_control_center_until = None;
+            self.stop_cc_reposition_timer();
+            return;
+        }
+
+        if let Some(cc_hwnd) = find_visible_control_center_hwnd() {
+            self.reposition_control_center_to_anchor(cc_hwnd);
         }
     }
 
@@ -5539,9 +5874,31 @@ unsafe extern "system" fn dock_wnd_proc(
             push_dock_event(DockEvent::DisplayChanged);
             LRESULT(0)
         }
-        WM_CLOSE => LRESULT(0),
-        WM_DESTROY => LRESULT(0),
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        WM_QUERYENDSESSION => {
+            let _ = crate::shell::restore_all_staged_windows();
+            emergency_restore_windows_taskbar();
+            unsafe { PostQuitMessage(0) };
+            LRESULT(1)
+        }
+        WM_CLOSE => {
+            let _ = crate::shell::restore_all_staged_windows();
+            emergency_restore_windows_taskbar();
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let _ = crate::shell::restore_all_staged_windows();
+            emergency_restore_windows_taskbar();
+            LRESULT(0)
+        }
+        other => {
+            let taskbar_created = WM_TASKBAR_CREATED.load(Ordering::Acquire);
+            if taskbar_created != 0 && other == taskbar_created {
+                push_dock_event(DockEvent::TaskbarCreated);
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
     }));
 
     match outcome {
@@ -5581,9 +5938,11 @@ mod tests {
     }
 
     #[test]
-    fn dock_theme_cycles_solid_and_transparent() {
-        assert_eq!(DockTheme::default(), DockTheme::Solid);
-        assert_eq!(DockTheme::Solid.cycle(), DockTheme::Transparent);
-        assert_eq!(DockTheme::Transparent.cycle(), DockTheme::Solid);
+    fn dock_theme_cycles_all_four_variants() {
+        assert_eq!(DockTheme::default(), DockTheme::Dark);
+        assert_eq!(DockTheme::Dark.cycle(), DockTheme::Light);
+        assert_eq!(DockTheme::Light.cycle(), DockTheme::Acrylic);
+        assert_eq!(DockTheme::Acrylic.cycle(), DockTheme::Translucent);
+        assert_eq!(DockTheme::Translucent.cycle(), DockTheme::Dark);
     }
 }
