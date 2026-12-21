@@ -84,8 +84,13 @@ const STRIP_SLIDE_SPRING_STIFFNESS: f32 = 220.0;
 const CARD_EMPHASIS_SPRING_STIFFNESS: f32 = 260.0;
 const SCROLL_SPRING_STIFFNESS: f32 = 320.0;
 const OVERVIEW_OPEN_SPRING_STIFFNESS: f32 = 200.0;
+const OVERVIEW_CLOSE_TO_STRIP_SPRING_STIFFNESS: f32 = 360.0;
 const OVERVIEW_RELAYOUT_SPRING_STIFFNESS: f32 = 220.0;
 const OVERVIEW_SELECT_SPRING_STIFFNESS: f32 = 190.0;
+
+/// Threshold at which `ClosingOverview` hands off seamlessly to the Alt+Tab left strip
+/// without waiting for the long sub-pixel tail (visually locked to full desktop).
+const OVERVIEW_HANDOFF_CLOSE_EPS: f32 = 0.012;
 
 /// Subtle hover/selection scale lift (`1.00x -> 1.035x`) on Overview grid cards.
 const OVERVIEW_HOVER_SCALE_GAIN: f32 = 0.035;
@@ -154,6 +159,11 @@ fn smooth_scroll_spring_config() -> SpringConfig {
 #[inline]
 fn overview_open_spring_config() -> SpringConfig {
     SpringConfig::critically_damped(OVERVIEW_OPEN_SPRING_STIFFNESS, 1.0)
+}
+
+#[inline]
+fn overview_close_to_strip_spring_config() -> SpringConfig {
+    SpringConfig::critically_damped(OVERVIEW_CLOSE_TO_STRIP_SPRING_STIFFNESS, 1.0)
 }
 
 #[inline]
@@ -286,6 +296,9 @@ enum TickOutcome {
     SettledOverview,
     /// Overview close settled at `0.0` (`ClosingOverview -> Hidden`): unregister thumbnails & `SW_HIDE`.
     SettledOverviewHidden,
+    /// Overview close settled for an in-flight `Alt+Tab` handoff: keep overlay visible (no `SW_HIDE`)
+    /// and immediately slide in the Floating Dock left strip.
+    SettledOverviewToAltTab,
     /// Overview selected window is zooming toward its target `DWMWA_EXTENDED_FRAME_BOUNDS`.
     AnimatingOverviewTransition(f32),
     /// Overview window selection finished (`t >= 0.999` or settled): lock `t=1.0`, activate,
@@ -785,6 +798,7 @@ pub struct OverlayController {
     outgoing_window_id: Option<usize>,
     transition_target_index: Option<usize>,
     overview_transition_target: Option<usize>,
+    overview_handoff_to_alt_tab: bool,
     emphases_scratch: Vec<f32>,
     selected_index: Option<usize>,
     hovered_index: Option<usize>,
@@ -818,6 +832,7 @@ impl OverlayController {
             outgoing_window_id: None,
             transition_target_index: None,
             overview_transition_target: None,
+            overview_handoff_to_alt_tab: false,
             emphases_scratch: Vec::new(),
             selected_index: None,
             hovered_index: None,
@@ -1431,9 +1446,44 @@ impl OverlayController {
         for tgt in &mut self.dock_target_scales {
             *tgt = 1.0;
         }
+        self.overview_handoff_to_alt_tab = false;
+        self.overview_spring.config = overview_open_spring_config();
         self.overview_spring.set_target(0.0);
         self.state = OverlayState::ClosingOverview;
         true
+    }
+
+    /// Smoothly closes Overview (`OpeningOverview | Overview | ClosingOverview -> ClosingOverview`)
+    /// with a brisk critically damped spring (`k = 360.0`) and marks a seamless handoff into the
+    /// Alt+Tab Floating Dock (left strip) without `SW_HIDE` once Overview finishes zooming in.
+    pub fn close_overview_for_alt_tab(&mut self) -> bool {
+        if !matches!(
+            self.state,
+            OverlayState::OpeningOverview
+                | OverlayState::Overview
+                | OverlayState::ClosingOverview
+        ) {
+            return false;
+        }
+        self.hovered_index = None;
+        for sp in &mut self.card_springs {
+            sp.set_target(0.0);
+        }
+        for tgt in &mut self.dock_target_scales {
+            *tgt = 1.0;
+        }
+        self.overview_handoff_to_alt_tab = true;
+        self.overview_spring.config = overview_close_to_strip_spring_config();
+        self.overview_spring.set_target(0.0);
+        self.state = OverlayState::ClosingOverview;
+        true
+    }
+
+    /// Cancels a pending `Overview -> Alt+Tab` handoff while keeping `ClosingOverview` running
+    /// cleanly to `Hidden`.
+    pub fn cancel_overview_handoff_to_alt_tab(&mut self) {
+        self.overview_handoff_to_alt_tab = false;
+        self.overview_spring.config = overview_open_spring_config();
     }
 
     /// Smoothly reverses an in-flight `ClosingOverview` back to `OpeningOverview`.
@@ -1441,6 +1491,8 @@ impl OverlayController {
         if self.state != OverlayState::ClosingOverview {
             return false;
         }
+        self.overview_handoff_to_alt_tab = false;
+        self.overview_spring.config = overview_open_spring_config();
         self.state = OverlayState::OpeningOverview;
         self.overview_spring.set_target(1.0);
         self.sync_overview_emphasis_targets();
@@ -1525,6 +1577,7 @@ impl OverlayController {
         self.outgoing_window_id = None;
         self.transition_target_index = None;
         self.overview_transition_target = None;
+        self.overview_handoff_to_alt_tab = false;
         self.emphases_scratch.clear();
         self.selected_index = None;
         self.hovered_index = None;
@@ -1582,7 +1635,18 @@ impl OverlayController {
 
             return match self.state {
                 OverlayState::ClosingOverview => {
-                    if self
+                    if self.overview_handoff_to_alt_tab {
+                        if self.overview_spring.position() <= OVERVIEW_HANDOFF_CLOSE_EPS
+                            || self
+                                .overview_spring
+                                .is_settled(SETTLE_POS_EPS, SETTLE_VEL_EPS)
+                        {
+                            self.reset_to_hidden_clean();
+                            TickOutcome::SettledOverviewToAltTab
+                        } else {
+                            TickOutcome::AnimatingOverview(self.overview_spring.position())
+                        }
+                    } else if self
                         .overview_spring
                         .is_settled(SETTLE_POS_EPS, SETTLE_VEL_EPS)
                     {
@@ -1821,6 +1885,15 @@ struct OverviewCardStart {
     is_offscreen_or_minimized: bool,
     search_title_lower: String,
     search_class_lower: String,
+}
+
+/// Pending `Alt+Tab` / `Alt+Shift+Tab` (or 3-finger swipe) handoff queued while Overview
+/// smoothly finishes `ClosingOverview`, so the overlay never flashes or hides to the desktop.
+#[derive(Debug, Clone, Copy)]
+struct PendingAltTabFromOverview {
+    reverse: bool,
+    extra_steps: isize,
+    commit_on_open: bool,
 }
 
 /// Active GNOME-Style Overview window-selection zoom (`TransitioningOverview`) running inside
@@ -2268,6 +2341,7 @@ pub struct ShellApp {
     overview_transition_rects_buf: Vec<RECT>,
     overview_transition_opacities_buf: Vec<u8>,
     overview_nav_hotkeys: Option<OverviewNavHotkeysGuard>,
+    pending_alt_tab_from_overview: Option<PendingAltTabFromOverview>,
     last_pointer_dip: Option<(f32, f32)>,
     z_order_dirty_from_commit: bool,
     perf_tracker: Option<AnimPerfTracker>,
@@ -2334,6 +2408,7 @@ impl ShellApp {
             overview_transition_rects_buf: Vec::new(),
             overview_transition_opacities_buf: Vec::new(),
             overview_nav_hotkeys: None,
+            pending_alt_tab_from_overview: None,
             last_pointer_dip: None,
             z_order_dirty_from_commit: false,
             perf_tracker: None,
@@ -2518,14 +2593,32 @@ impl ShellApp {
                         "Overview settled in Hidden state; locked t=0.0 -> SW_HIDE, thumbnails unregistered, 0% CPU/GPU"
                     );
                 }
+                TickOutcome::SettledOverviewToAltTab => {
+                    self.finish_vsync_segment("overview_handoff_to_strip", &mut last_frame_time);
+                    let pending = self.pending_alt_tab_from_overview.take().unwrap_or(
+                        PendingAltTabFromOverview {
+                            reverse: false,
+                            extra_steps: 0,
+                            commit_on_open: false,
+                        },
+                    );
+                    self.handoff_overview_to_alt_tab_strip(pending, &mut last_frame_time)?;
+                }
                 TickOutcome::AnimatingOverviewTransition(t) => {
                     let _ = self.render_active_overview_transition_step(t, true)?;
                     self.record_vsync_frame();
                 }
                 TickOutcome::CompletedOverviewTransition { .. } => {
                     self.finish_vsync_segment("completed_overview_transition", &mut last_frame_time);
-                    self.finish_overview_transition_and_hide()?;
-                    self.dock.set_overview_active(false);
+                    if let Some(pending) = self.pending_alt_tab_from_overview.take() {
+                        // Finish activating the chosen Overview window, then seamlessly keep
+                        // overlay visible and open the Alt+Tab left strip (no `SW_HIDE` flash).
+                        self.finish_overview_transition_for_alt_tab_handoff()?;
+                        self.handoff_overview_to_alt_tab_strip(pending, &mut last_frame_time)?;
+                    } else {
+                        self.finish_overview_transition_and_hide()?;
+                        self.dock.set_overview_active(false);
+                    }
                 }
                 TickOutcome::Idle => {
                     self.finish_vsync_segment("idle", &mut last_frame_time);
@@ -2935,18 +3028,39 @@ impl ShellApp {
         reverse: bool,
         last_frame_time: &mut Option<Instant>,
     ) -> Result<(), String> {
-        // Switching from Overview directly into Alt+Tab Floating Dock cleanly drops Overview state.
+        // Switching from Overview into Alt+Tab Floating Dock (left strip):
+        // Smoothly close Overview (`ClosingOverview`, overlay stays visible — ZERO `SW_HIDE` or
+        // hard cut to desktop), then seamlessly slide in the left strip with initial selection
+        // pointing in `reverse`'s direction.
         if self.controller.state().is_overview_mode() {
-            tracing::info!("Alt+Tab pressed during Overview; switching cleanly to floating dock");
-            self.clear_overview_runtime_state();
-            if self.perf_tracker.as_ref().is_some_and(|t| t.frame_count > 0) {
-                self.finish_vsync_segment("interrupted_overview", last_frame_time);
+            let was_animating = self.controller.has_active_animation();
+            if let Some(pending) = &mut self.pending_alt_tab_from_overview {
+                pending.extra_steps += if reverse { -1 } else { 1 };
+                pending.commit_on_open = false;
+            } else {
+                self.pending_alt_tab_from_overview = Some(PendingAltTabFromOverview {
+                    reverse,
+                    extra_steps: 0,
+                    commit_on_open: false,
+                });
             }
-            let (base_sizes, card_ids, out_id) = self.capture_and_populate_strip();
-            self.controller
-                .begin_alt_tab_from_hidden(base_sizes, card_ids, out_id, reverse);
-            self.present_initial_strip_frame_and_show()?;
-            self.begin_vsync_segment("strip_open", last_frame_time);
+
+            // Release Overview's transient arrow-key hotkeys immediately so subsequent arrow/swipe
+            // events route through `WH_KEYBOARD_LL` as `AltTabStep`.
+            self.overview_nav_hotkeys = None;
+            self.last_pointer_dip = None;
+
+            if self.controller.state() != OverlayState::TransitioningOverview {
+                if self.controller.close_overview_for_alt_tab() {
+                    tracing::info!(
+                        reverse,
+                        "Alt+Tab received during Overview; smoothly closing Overview into left strip"
+                    );
+                    if !was_animating {
+                        self.begin_vsync_segment("overview_close_to_strip", last_frame_time);
+                    }
+                }
+            }
             return Ok(());
         }
 
@@ -3046,6 +3160,9 @@ impl ShellApp {
 
     fn on_alt_tab_commit(&mut self, last_frame_time: &mut Option<Instant>) -> Result<(), String> {
         if self.controller.state().is_overview_mode() {
+            if let Some(pending) = &mut self.pending_alt_tab_from_overview {
+                pending.commit_on_open = true;
+            }
             return Ok(());
         }
         keyboard_hook::notify_overlay_closing();
@@ -3610,6 +3727,13 @@ impl ShellApp {
     }
 
     fn on_alt_tab_cancel(&mut self, last_frame_time: &mut Option<Instant>) {
+        if self.controller.state() == OverlayState::ClosingOverview
+            && self.pending_alt_tab_from_overview.take().is_some()
+        {
+            self.controller.cancel_overview_handoff_to_alt_tab();
+            tracing::debug!("Canceled pending Overview -> Alt+Tab handoff via Escape");
+            return;
+        }
         if self.controller.state().is_overview_interactive() {
             self.on_overview_escape(last_frame_time);
             return;
@@ -3637,6 +3761,7 @@ impl ShellApp {
                 self.begin_close_overview(last_frame_time);
             }
             OverlayState::ClosingOverview => {
+                self.pending_alt_tab_from_overview = None;
                 if self.controller.reopen_overview_from_closing() {
                     self.overview_nav_hotkeys = Some(OverviewNavHotkeysGuard::register());
                     keyboard_hook::notify_overview_active(true);
@@ -4545,9 +4670,74 @@ impl ShellApp {
         Ok(())
     }
 
+    /// Completes a smooth `ClosingOverview -> Opening` (Alt+Tab Floating Dock left strip) handoff
+    /// while keeping the overlay `HWND` continuously visible (ZERO `SW_HIDE` / desktop flash).
+    fn handoff_overview_to_alt_tab_strip(
+        &mut self,
+        pending: PendingAltTabFromOverview,
+        last_frame_time: &mut Option<Instant>,
+    ) -> Result<(), String> {
+        self.clear_overview_runtime_state();
+        self.dock.set_overview_active(false);
+
+        let (base_sizes, card_ids, out_id) = self.capture_and_populate_strip();
+        self.controller
+            .begin_alt_tab_from_hidden(base_sizes, card_ids, out_id, pending.reverse);
+
+        let extra_count = pending.extra_steps.unsigned_abs();
+        let extra_reverse = pending.extra_steps < 0;
+        for _ in 0..extra_count {
+            let _ = self.controller.step_non_hidden_alt_tab(extra_reverse);
+        }
+
+        // Prime initial strip frame on the already-visible overlay (no `SW_HIDE`).
+        self.present_initial_strip_frame_and_show()?;
+
+        if pending.commit_on_open {
+            // User already released `Alt` / lifted 3 fingers while Overview was finishing its
+            // smooth close: commit immediately into Dual-Swap / Pop-In for the selected target.
+            keyboard_hook::notify_overlay_closing();
+            let decision = self.controller.commit(self.stage_manager_enabled);
+            self.execute_commit_outcome(decision, last_frame_time)?;
+        } else {
+            self.begin_vsync_segment("strip_open", last_frame_time);
+        }
+
+        tracing::debug!(
+            reverse = pending.reverse,
+            extra_steps = pending.extra_steps,
+            commit_on_open = pending.commit_on_open,
+            selected = ?self.controller.selected_index(),
+            "Completed seamless Overview -> Alt+Tab left strip handoff"
+        );
+        Ok(())
+    }
+
+    /// Finishes activating the selected Overview window without calling `SW_HIDE` when an
+    /// `Alt+Tab` handoff was queued during `TransitioningOverview`.
+    fn finish_overview_transition_for_alt_tab_handoff(&mut self) -> Result<(), String> {
+        let incoming_hwnd = self.overview_transition.as_ref().map(|t| t.incoming_hwnd);
+        let _ = self.render_active_overview_transition_step(1.0, false)?;
+
+        let work = self.window.placement().monitor_work_rect;
+        if let Some(tr) = &self.overview_transition {
+            for &old_hwnd in &tr.stage_old_siblings_hwnds {
+                self.staged_windows.stage(old_hwnd, work);
+            }
+        }
+        if let Some(target_hwnd) = incoming_hwnd {
+            let _ = self.staged_windows.unstage(target_hwnd);
+            let _ = activate_window(target_hwnd, self.window.hwnd());
+            self.z_order_dirty_from_commit = true;
+        }
+        self.renderer.wait_dwm_vblanks(2);
+        Ok(())
+    }
+
     fn clear_overview_runtime_state(&mut self) {
         keyboard_hook::notify_overview_active(false);
         self.overview_nav_hotkeys = None;
+        self.pending_alt_tab_from_overview = None;
         self.overview_transition = None;
         self.overview_starts.clear();
         self.overview_items_buf.clear();
@@ -5251,5 +5441,43 @@ mod tests {
         assert!(completed.is_some(), "Overview selection transition did not finish");
         assert_eq!(ctrl.state(), OverlayState::Hidden);
         assert!(!ctrl.has_active_animation());
+    }
+
+    #[test]
+    fn overview_alt_tab_handoff_animates_close_smoothly_then_emits_settled_overview_to_alt_tab() {
+        let mut ctrl = OverlayController::new();
+        ctrl.set_viewport_size_dip(1920.0, 1040.0);
+
+        ctrl.begin_overview(&vec![Some((1920, 1080)); 4]);
+        for _ in 0..180 {
+            if ctrl.tick(1.0 / 60.0) == TickOutcome::SettledOverview {
+                break;
+            }
+        }
+        assert_eq!(ctrl.state(), OverlayState::Overview);
+
+        // Request smooth Overview -> Alt+Tab handoff (must animate ClosingOverview, not cut).
+        assert!(ctrl.close_overview_for_alt_tab());
+        assert_eq!(ctrl.state(), OverlayState::ClosingOverview);
+        assert!(ctrl.has_active_animation());
+
+        let mut saw_animating = false;
+        let mut handed_off = false;
+        for _ in 0..60 {
+            match ctrl.tick(1.0 / 60.0) {
+                TickOutcome::AnimatingOverview(p) => {
+                    assert!(p > OVERVIEW_HANDOFF_CLOSE_EPS && p <= 1.0);
+                    saw_animating = true;
+                }
+                TickOutcome::SettledOverviewToAltTab => {
+                    handed_off = true;
+                    break;
+                }
+                other => panic!("unexpected tick during Overview -> Alt+Tab handoff: {other:?}"),
+            }
+        }
+
+        assert!(saw_animating, "Overview -> Alt+Tab must animate close smoothly");
+        assert!(handed_off, "Overview -> Alt+Tab must emit SettledOverviewToAltTab");
     }
 }
