@@ -125,6 +125,7 @@ const DUAL_SWAP_SETTLE_POS_EPS: f32 = 0.001;
 /// - Fast ~140 ms cubic ease-out (`0.97 -> 1.0` scale centered on target rect, `60 -> 255` opacity).
 /// - Floating Dock strip fades out quickly during the first 65% of the Pop-In curve.
 const POP_IN_DURATION_SECS: f32 = 0.14;
+#[allow(dead_code)]
 const POP_IN_START_SCALE: f32 = 0.97;
 const POP_IN_START_OPACITY: f32 = 60.0;
 const POP_IN_STRIP_FADE_END_T: f32 = 0.65;
@@ -3905,12 +3906,7 @@ impl ShellApp {
         };
 
         let tc = t.clamp(0.0, 1.0);
-        let incoming_rect_px = if tc >= DUAL_SWAP_COMPLETE_PROGRESS {
-            pop.target_rect_px
-        } else {
-            let scale = POP_IN_START_SCALE + (1.0 - POP_IN_START_SCALE) * tc;
-            scale_physical_rect_around_center(pop.target_rect_px, scale)
-        };
+        let incoming_rect_px = pop.target_rect_px;
         let incoming_opacity = compute_pop_in_opacity(tc);
         let strip_alpha = compute_pop_in_strip_alpha(pop.strip_start_alpha, tc);
 
