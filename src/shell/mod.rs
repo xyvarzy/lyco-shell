@@ -1822,12 +1822,19 @@ impl AnimPerfTracker {
         } else {
             0.0
         };
+        // Aggregated once per animation (never per frame) so instrumentation stays off the
+        // render loop's critical path.
+        let thumb_stats = crate::win32::thumbnail::take_thumbnail_update_stats();
         tracing::debug!(
             phase = self.phase,
             outcome,
             frame_count = self.frame_count,
             elapsed_ms = format_args!("{elapsed_ms:.2}"),
             fps = format_args!("{fps:.1}"),
+            thumb_updates = thumb_stats.updates,
+            thumb_update_failures = thumb_stats.failures,
+            thumb_size_queries = thumb_stats.size_queries,
+            thumb_dwm_ms = format_args!("{:.2}", thumb_stats.dwm_micros as f64 / 1000.0),
             "VSync animation settled"
         );
     }
@@ -3952,7 +3959,7 @@ impl ShellApp {
             self.z_order_dirty_from_commit = true;
         }
 
-        self.renderer.wait_dwm_vblanks(2);
+        self.wait_handoff_vblanks_revalidating(self.pop_in.as_ref().map(|p| p.incoming_card_index));
         self.window.hide();
         self.pop_in = None;
         self.clear_cards_and_thumbnails();
@@ -4159,6 +4166,9 @@ impl ShellApp {
         if let Some(swap) = &self.dual_swap {
             for out in &swap.outgoing_windows {
                 self.staged_windows.stage(out.hwnd, work);
+                if let Some(thumb) = out.thumb.as_ref() {
+                    thumb.revalidate_source();
+                }
             }
         }
         Ok(true)
@@ -4207,6 +4217,23 @@ impl ShellApp {
         )
     }
 
+    /// Waits the 2 handoff vblanks (same total as the previous `wait_dwm_vblanks(2)`), but
+    /// re-validates the incoming thumbnail's `rcSource` before each one. Restoring the native
+    /// window on-screen can change its DWM source surface (e.g. maximized Chrome re-layouts from
+    /// the full window rect to the monitor-sized client area); without this the last frames would
+    /// keep a stale crop and the native window would appear to jump when the overlay hides.
+    fn wait_handoff_vblanks_revalidating(&self, incoming_card_index: Option<usize>) {
+        let thumb = incoming_card_index
+            .and_then(|i| self.cards.get(i))
+            .and_then(|c| c.thumbnail.as_ref());
+        for _ in 0..2 {
+            self.renderer.wait_dwm_vblanks(1);
+            if let Some(t) = thumb {
+                t.revalidate_source();
+            }
+        }
+    }
+
     fn finish_dual_swap_and_hide(
         &mut self,
         last_frame_time: &mut Option<Instant>,
@@ -4232,6 +4259,54 @@ impl ShellApp {
             }
         }
 
+        // Chromium/Chrome off-screen maximized path: freeze the exact landed `t = 1.0` frame on
+        // the overlay, release the live DWM thumbnail behind it, unstage & activate Chrome, and
+        // allow Viz to commit its on-monitor D3D surface offset before hiding the overlay.
+        let needs_freeze_frame = self
+            .dual_swap
+            .as_ref()
+            .filter(|s| s.animate_incoming)
+            .and_then(|s| self.cards.get(s.incoming_card_index))
+            .and_then(|c| c.thumbnail.as_ref())
+            .is_some_and(DwmThumbnail::needs_freeze_frame_handoff);
+        if needs_freeze_frame {
+            if let Some((target_hwnd, target_rect_px)) = incoming {
+                let work = self.window.placement().monitor_work_rect;
+                let screen_capture_rect = RECT {
+                    left: target_rect_px.left + work.left,
+                    top: target_rect_px.top + work.top,
+                    right: target_rect_px.right + work.left,
+                    bottom: target_rect_px.bottom + work.top,
+                };
+                if let Some((w, h, bgra)) =
+                    crate::win32::renderer::capture_screen_rect_bgra(screen_capture_rect)
+                {
+                    let _ = self
+                        .renderer
+                        .render_freeze_frame(target_rect_px, w, h, &bgra, true)?;
+                    self.clear_cards_and_thumbnails();
+                    let _ = self.staged_windows.unstage(target_hwnd);
+                    let _ = activate_window(target_hwnd, self.window.hwnd());
+                    self.z_order_dirty_from_commit = true;
+                    std::thread::sleep(Duration::from_millis(65));
+                    self.renderer.wait_dwm_vblanks(1);
+                    self.window.hide();
+                    self.dual_swap = None;
+                    self.captured_outgoing = None;
+                    self.last_pointer_dip = None;
+
+                    let _ = self.renderer.render_frame(0.0, &[], &[], None, None, false)?;
+
+                    tracing::debug!(
+                        ?incoming_hwnd,
+                        staged_count = self.staged_windows.len(),
+                        "Stage Manager Dual-Swap completed via freeze-frame handoff; 0% CPU/GPU"
+                    );
+                    return Ok(());
+                }
+            }
+        }
+
         // Non-minimized instant 0 ms handoff (unchanged).
         if let Some(target_hwnd) = incoming_hwnd {
             let _ = self.staged_windows.unstage(target_hwnd);
@@ -4239,7 +4314,12 @@ impl ShellApp {
             self.z_order_dirty_from_commit = true;
         }
 
-        self.renderer.wait_dwm_vblanks(2);
+        self.wait_handoff_vblanks_revalidating(
+            self.dual_swap
+                .as_ref()
+                .filter(|s| s.animate_incoming)
+                .map(|s| s.incoming_card_index),
+        );
         self.window.hide();
         self.dual_swap = None;
         self.clear_cards_and_thumbnails();
@@ -5243,7 +5323,14 @@ impl ShellApp {
         };
         let mut total_flushes = 0u32;
         let mut confirmed_flushes = 0u32;
+        let overview_incoming_idx = self.overview_transition.as_ref().map(|t| t.incoming_index);
         while total_flushes < max_flushes {
+            if let Some(thumb) = overview_incoming_idx
+                .and_then(|i| self.cards.get(i))
+                .and_then(|c| c.thumbnail.as_ref())
+            {
+                thumb.revalidate_source();
+            }
             self.renderer.wait_dwm_vblanks(1);
             total_flushes += 1;
 
@@ -5337,7 +5424,9 @@ impl ShellApp {
             let _ = activate_window(target_hwnd, self.window.hwnd());
             self.z_order_dirty_from_commit = true;
         }
-        self.renderer.wait_dwm_vblanks(2);
+        self.wait_handoff_vblanks_revalidating(
+            self.overview_transition.as_ref().map(|t| t.incoming_index),
+        );
         Ok(())
     }
 

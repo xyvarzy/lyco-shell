@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
@@ -14,20 +16,100 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
+use windows::Win32::UI::HiDpi::{
+    GetAwarenessFromDpiAwarenessContext, GetDpiForWindow, GetThreadDpiAwarenessContext,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
     GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowPlacement,
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETWORKAREA, SW_RESTORE, SW_SHOWMAXIMIZED,
-    SWP_NOACTIVATE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    IsWindow, IsWindowVisible, IsZoomed, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SPI_GETWORKAREA, SW_RESTORE, SW_SHOWMAXIMIZED, SWP_NOACTIVATE,
+    SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     SetForegroundWindow, SetWindowPlacement, SetWindowPos, ShowWindow, SystemParametersInfoW,
     WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_EX_TOOLWINDOW, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PWSTR};
+
+static WINDOW_DIAGNOSTIC_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+/// Opt-in geometry diagnostics flag (`LYCO_WINDOW_DIAGNOSTICS=1`). Resolved ONCE and cached so
+/// hot paths never pay for an environment-block lookup + allocation per call.
+pub fn window_diagnostics_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LYCO_WINDOW_DIAGNOSTICS")
+            .ok()
+            .is_some_and(|val| {
+                matches!(
+                    val.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+    })
+}
+
+/// Temporary opt-in geometry diagnostics. Enable with `LYCO_WINDOW_DIAGNOSTICS=1`.
+/// `GetWindowRect` and `DWMWA_EXTENDED_FRAME_BOUNDS` are logged separately because the former
+/// includes invisible resize borders and API coordinates can be DPI-virtualized by context.
+pub fn log_window_diagnostic(label: &str, hwnd: HWND) {
+    if !window_diagnostics_enabled() {
+        return;
+    }
+
+    let sequence = WINDOW_DIAGNOSTIC_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let timestamp_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let mut window_rect = RECT::default();
+    let get_window_rect = unsafe { GetWindowRect(hwnd, &mut window_rect) };
+    let mut extended_frame_bounds = RECT::default();
+    let get_extended_frame_bounds = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut extended_frame_bounds as *mut RECT).cast::<c_void>(),
+            size_of::<RECT>() as u32,
+        )
+    };
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    let get_placement = unsafe { GetWindowPlacement(hwnd, &mut placement) };
+    let is_zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
+    let is_iconic = unsafe { IsIconic(hwnd) }.as_bool();
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let dpi_context = unsafe { GetThreadDpiAwarenessContext() };
+    let dpi_awareness = unsafe { GetAwarenessFromDpiAwarenessContext(dpi_context) };
+
+    tracing::info!(
+        diagnostic = true,
+        sequence,
+        timestamp_ns,
+        label,
+        ?hwnd,
+        get_window_rect = ?get_window_rect,
+        ?window_rect,
+        get_extended_frame_bounds = ?get_extended_frame_bounds,
+        ?extended_frame_bounds,
+        get_placement = ?get_placement,
+        show_cmd = placement.showCmd,
+        placement_flags = placement.flags.0,
+        rc_normal_position = ?placement.rcNormalPosition,
+        is_zoomed,
+        is_iconic,
+        dpi,
+        ?monitor,
+        ?dpi_context,
+        ?dpi_awareness,
+        "[WIN_DIAG] Temporary window geometry diagnostic"
+    );
+}
 
 /// Metadata for a single eligible top-level window shown in the switcher overlay.
 #[derive(Debug, Clone)]
@@ -169,17 +251,25 @@ pub fn activate_window(hwnd: HWND, overlay_hwnd: HWND) -> bool {
 
     // SAFETY: Restores minimized window before requesting foreground focus.
     if unsafe { IsIconic(hwnd) }.as_bool() {
+        log_window_diagnostic("activate.before_show_restore", hwnd);
         unsafe {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
+        log_window_diagnostic("activate.after_show_restore", hwnd);
         tracing::debug!(?hwnd, "Restored minimized window prior to foreground focus");
     }
 
     // 1. Fast path: attempt direct foreground activation first.
     // SAFETY: Non-fatal Win32 foreground request.
-    if unsafe { SetForegroundWindow(hwnd) }.as_bool() {
+    log_window_diagnostic("activate.before_set_foreground", hwnd);
+    let foreground_result = unsafe { SetForegroundWindow(hwnd) };
+    if window_diagnostics_enabled() {
+        tracing::info!(diagnostic = true, ?hwnd, set_foreground_result = ?foreground_result, "Direct SetForegroundWindow result");
+    }
+    log_window_diagnostic("activate.after_set_foreground", hwnd);
+    if foreground_result.as_bool() {
         clamp_window_onto_visible_screen_if_offscreen(hwnd);
-        tracing::info!(?hwnd, "Activated selected window directly");
+        tracing::info!(?hwnd, set_foreground_result = ?foreground_result, "Activated selected window directly");
         return true;
     }
 
@@ -207,7 +297,12 @@ pub fn activate_window(hwnd: HWND, overlay_hwnd: HWND) -> bool {
         // transferring foreground focus to non-elevated target windows.
         unsafe {
             let _ = BringWindowToTop(hwnd);
-            activated = SetForegroundWindow(hwnd).as_bool();
+            let fallback_foreground_result = SetForegroundWindow(hwnd);
+            activated = fallback_foreground_result.as_bool();
+            if window_diagnostics_enabled() {
+                tracing::info!(diagnostic = true, ?hwnd, set_foreground_result = ?fallback_foreground_result, "Fallback SetForegroundWindow result");
+            }
+            log_window_diagnostic("activate.after_fallback_set_foreground", hwnd);
             if !activated {
                 last_error = GetLastError();
             }
@@ -554,7 +649,12 @@ pub fn is_protected_process(hwnd: HWND) -> bool {
     let mut len = buf.len() as u32;
     // SAFETY: `buf` is valid writable UTF-16 storage of length `len`.
     if unsafe {
-        QueryFullProcessImageNameW(proc_handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+        QueryFullProcessImageNameW(
+            proc_handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
     }
     .is_err()
     {
@@ -566,10 +666,7 @@ pub fn is_protected_process(hwnd: HWND) -> bool {
         return false;
     }
     let full_path = String::from_utf16_lossy(&buf[..used]);
-    let exe_name = full_path
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(&full_path);
+    let exe_name = full_path.rsplit(['\\', '/']).next().unwrap_or(&full_path);
 
     PROTECTED_EXES
         .iter()
@@ -675,7 +772,8 @@ pub fn stage_window_offscreen(
     let thumbnail_target_rect = get_window_target_rect(hwnd, monitor_rect);
 
     let safe_offscreen_x = compute_safe_offscreen_x();
-    if let Err(err) = unsafe {
+    log_window_diagnostic("stage.before_set_window_pos", hwnd);
+    let stage_result = unsafe {
         SetWindowPos(
             hwnd,
             None,
@@ -685,7 +783,12 @@ pub fn stage_window_offscreen(
             0,
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
         )
-    } {
+    };
+    if window_diagnostics_enabled() {
+        tracing::info!(diagnostic = true, ?hwnd, set_window_pos_result = ?stage_result, "Stage SetWindowPos result");
+    }
+    log_window_diagnostic("stage.after_set_window_pos", hwnd);
+    if let Err(err) = stage_result {
         tracing::debug!(
             ?hwnd,
             error = %err,
@@ -735,12 +838,16 @@ pub fn unstage_all_windows(staged: &mut HashMap<isize, StagedWindow>) -> usize {
         }
     }
     if restored > 0 {
-        tracing::info!(restored, "Restored all off-screen staged windows to original positions");
+        tracing::info!(
+            restored,
+            "Restored all off-screen staged windows to original positions"
+        );
     }
     restored
 }
 
 fn restore_staged_window_geometry(hwnd: HWND, saved: StagedWindow) {
+    log_window_diagnostic("restore.before", hwnd);
     // If the window is currently minimized (`IsIconic`), `SetWindowPos` alone does not update
     // its saved restore position; overwrite `WINDOWPLACEMENT::rcNormalPosition` so Windows
     // restores it cleanly on-screen instead of at `safe_offscreen_x`.
@@ -763,14 +870,20 @@ fn restore_staged_window_geometry(hwnd: HWND, saved: StagedWindow) {
                 wp.flags |= WPF_RESTORETOMAXIMIZED;
             }
             // SAFETY: `wp.length` is initialized to `size_of::<WINDOWPLACEMENT>()`.
-            let _ = unsafe { SetWindowPlacement(hwnd, &wp) };
+            let placement_result = unsafe { SetWindowPlacement(hwnd, &wp) };
+            if window_diagnostics_enabled() {
+                tracing::info!(diagnostic = true, ?hwnd, set_window_placement_result = ?placement_result, "Restore minimized SetWindowPlacement result");
+            }
+            log_window_diagnostic("restore.after_set_window_placement", hwnd);
         }
+        log_window_diagnostic("restore.after", hwnd);
         return;
     }
 
     // SAFETY: Restores the window to its original screen coordinates synchronously without
     // resizing or activating, then re-applies `SW_SHOWMAXIMIZED` if it was maximized.
-    if let Err(err) = unsafe {
+    log_window_diagnostic("restore.before_set_window_pos", hwnd);
+    let set_position_result = unsafe {
         SetWindowPos(
             hwnd,
             None,
@@ -780,7 +893,12 @@ fn restore_staged_window_geometry(hwnd: HWND, saved: StagedWindow) {
             0,
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
         )
-    } {
+    };
+    if window_diagnostics_enabled() {
+        tracing::info!(diagnostic = true, ?hwnd, set_window_pos_result = ?set_position_result, "Restore SetWindowPos result");
+    }
+    log_window_diagnostic("restore.after_set_window_pos", hwnd);
+    if let Err(err) = set_position_result {
         tracing::debug!(
             ?hwnd,
             error = %err,
@@ -789,6 +907,10 @@ fn restore_staged_window_geometry(hwnd: HWND, saved: StagedWindow) {
     }
     if saved.was_maximized && !unsafe { IsZoomed(hwnd) }.as_bool() {
         let shown = unsafe { ShowWindow(hwnd, SW_SHOWMAXIMIZED) };
+        if window_diagnostics_enabled() {
+            tracing::info!(diagnostic = true, ?hwnd, show_window_return = ?shown, "Restore ShowWindow(SW_SHOWMAXIMIZED) return value (previous visibility state)");
+        }
+        log_window_diagnostic("restore.after_show_maximized", hwnd);
         if !shown.as_bool() {
             let err = unsafe { GetLastError() };
             if err.0 != 0 {
@@ -800,6 +922,7 @@ fn restore_staged_window_geometry(hwnd: HWND, saved: StagedWindow) {
             }
         }
     }
+    log_window_diagnostic("restore.after", hwnd);
 }
 
 /// Captures the active foreground application window (and its target screen `RECT` inside
@@ -1290,7 +1413,10 @@ mod tests {
             right: 1928,
             bottom: 1040,
         };
-        assert_eq!(clamp_or_fit_rect_to_monitor(maximized_raw, monitor), monitor);
+        assert_eq!(
+            clamp_or_fit_rect_to_monitor(maximized_raw, monitor),
+            monitor
+        );
 
         // Centered 75% fallback rect
         let fallback = centered_fallback_rect(monitor);
