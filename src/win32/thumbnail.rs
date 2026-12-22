@@ -1,11 +1,15 @@
 use std::cell::Cell;
+use std::ffi::c_void;
+use std::mem::size_of;
 
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{
-    DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION,
-    DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE, DwmQueryThumbnailSourceSize,
-    DwmRegisterThumbnail, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
+    DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE,
+    DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE, DWMWA_EXTENDED_FRAME_BOUNDS,
+    DwmGetWindowAttribute, DwmQueryThumbnailSourceSize, DwmRegisterThumbnail,
+    DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
 };
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsZoomed};
 
 /// RAII handle for a live DWM window thumbnail bound to the overlay host `HWND`.
 /// Automatically calls `DwmUnregisterThumbnail` on `Drop` to prevent DWM handle leaks.
@@ -13,6 +17,7 @@ pub struct DwmThumbnail {
     handle: isize,
     source_hwnd: HWND,
     source_size: Option<(i32, i32)>,
+    source_crop: Option<RECT>,
     last_applied: Cell<Option<(RECT, u8, bool)>>,
     warned_update_error: Cell<bool>,
 }
@@ -47,11 +52,49 @@ impl DwmThumbnail {
         };
 
         let source_size = query_thumbnail_source_size(handle, source_hwnd);
+        let is_zoomed = unsafe { IsZoomed(source_hwnd) }.as_bool();
+        let source_crop = if !unsafe { IsIconic(source_hwnd) }.as_bool() && is_zoomed {
+            source_size.and_then(|(src_w, src_h)| {
+                let mut win = RECT::default();
+                let mut ext = RECT::default();
+                if unsafe { GetWindowRect(source_hwnd, &mut win) }.is_err()
+                    || unsafe {
+                        DwmGetWindowAttribute(
+                            source_hwnd,
+                            DWMWA_EXTENDED_FRAME_BOUNDS,
+                            (&mut ext as *mut RECT).cast::<c_void>(),
+                            size_of::<RECT>() as u32,
+                        )
+                    }
+                    .is_err()
+                {
+                    return None;
+                }
+                if src_w > (ext.right - ext.left) || src_h > (ext.bottom - ext.top) {
+                    let left = (ext.left - win.left).max(0);
+                    let top = (ext.top - win.top).max(0);
+                    let right = (ext.right - win.left).min(src_w);
+                    let bottom = (ext.bottom - win.top).min(src_h);
+                    if right > left && bottom > top {
+                        return Some(RECT {
+                            left,
+                            top,
+                            right,
+                            bottom,
+                        });
+                    }
+                }
+                None
+            })
+        } else {
+            None
+        };
 
         Some(Self {
             handle,
             source_hwnd,
             source_size,
+            source_crop,
             last_applied: Cell::new(None),
             warned_update_error: Cell::new(false),
         })
@@ -92,13 +135,21 @@ impl DwmThumbnail {
             return;
         }
 
+        let mut dw_flags = DWM_TNP_RECTDESTINATION
+            | DWM_TNP_OPACITY
+            | DWM_TNP_VISIBLE
+            | DWM_TNP_SOURCECLIENTAREAONLY;
+        let rc_source = if let Some(rc_src) = self.source_crop {
+            dw_flags |= DWM_TNP_RECTSOURCE;
+            rc_src
+        } else {
+            RECT::default()
+        };
+
         let props = DWM_THUMBNAIL_PROPERTIES {
-            dwFlags: DWM_TNP_RECTDESTINATION
-                | DWM_TNP_OPACITY
-                | DWM_TNP_VISIBLE
-                | DWM_TNP_SOURCECLIENTAREAONLY,
+            dwFlags: dw_flags,
             rcDestination: rc_dest,
-            rcSource: RECT::default(),
+            rcSource: rc_source,
             opacity,
             fVisible: visible.into(),
             fSourceClientAreaOnly: false.into(),
