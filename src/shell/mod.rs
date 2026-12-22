@@ -4288,7 +4288,7 @@ impl ShellApp {
                     let _ = self.staged_windows.unstage(target_hwnd);
                     let _ = activate_window(target_hwnd, self.window.hwnd());
                     self.z_order_dirty_from_commit = true;
-                    std::thread::sleep(Duration::from_millis(65));
+                    std::thread::sleep(Duration::from_millis(35));
                     self.renderer.wait_dwm_vblanks(1);
                     self.window.hide();
                     self.dual_swap = None;
