@@ -4227,10 +4227,10 @@ impl ShellApp {
             .and_then(|i| self.cards.get(i))
             .and_then(|c| c.thumbnail.as_ref());
         for _ in 0..2 {
-            if let Some(thumb) = thumb {
-                thumb.revalidate_source();
-            }
             self.renderer.wait_dwm_vblanks(1);
+            if let Some(t) = thumb {
+                t.revalidate_source();
+            }
         }
     }
 
@@ -4256,6 +4256,54 @@ impl ShellApp {
             if let Some((target_hwnd, target_rect_px)) = incoming {
                 self.enter_minimized_wake_mask(target_hwnd, target_rect_px, last_frame_time)?;
                 return Ok(());
+            }
+        }
+
+        // Chromium/Chrome off-screen maximized path: freeze the exact landed `t = 1.0` frame on
+        // the overlay, release the live DWM thumbnail behind it, unstage & activate Chrome, and
+        // allow Viz to commit its on-monitor D3D surface offset before hiding the overlay.
+        let needs_freeze_frame = self
+            .dual_swap
+            .as_ref()
+            .filter(|s| s.animate_incoming)
+            .and_then(|s| self.cards.get(s.incoming_card_index))
+            .and_then(|c| c.thumbnail.as_ref())
+            .is_some_and(DwmThumbnail::needs_freeze_frame_handoff);
+        if needs_freeze_frame {
+            if let Some((target_hwnd, target_rect_px)) = incoming {
+                let work = self.window.placement().monitor_work_rect;
+                let screen_capture_rect = RECT {
+                    left: target_rect_px.left + work.left,
+                    top: target_rect_px.top + work.top,
+                    right: target_rect_px.right + work.left,
+                    bottom: target_rect_px.bottom + work.top,
+                };
+                if let Some((w, h, bgra)) =
+                    crate::win32::renderer::capture_screen_rect_bgra(screen_capture_rect)
+                {
+                    let _ = self
+                        .renderer
+                        .render_freeze_frame(target_rect_px, w, h, &bgra, true)?;
+                    self.clear_cards_and_thumbnails();
+                    let _ = self.staged_windows.unstage(target_hwnd);
+                    let _ = activate_window(target_hwnd, self.window.hwnd());
+                    self.z_order_dirty_from_commit = true;
+                    std::thread::sleep(Duration::from_millis(65));
+                    self.renderer.wait_dwm_vblanks(1);
+                    self.window.hide();
+                    self.dual_swap = None;
+                    self.captured_outgoing = None;
+                    self.last_pointer_dip = None;
+
+                    let _ = self.renderer.render_frame(0.0, &[], &[], None, None, false)?;
+
+                    tracing::debug!(
+                        ?incoming_hwnd,
+                        staged_count = self.staged_windows.len(),
+                        "Stage Manager Dual-Swap completed via freeze-frame handoff; 0% CPU/GPU"
+                    );
+                    return Ok(());
+                }
             }
         }
 

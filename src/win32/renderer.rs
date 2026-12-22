@@ -9,14 +9,21 @@ use windows::Win32::Foundation::{
     CloseHandle, DXGI_STATUS_OCCLUDED, GENERIC_READ, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
+    D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE,
     D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ROUNDED_RECT, ID2D1Bitmap1,
-    ID2D1BitmapBrush1, ID2D1DeviceContext, ID2D1Image, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_ROUNDED_RECT,
+    ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1DeviceContext, ID2D1Image, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle,
+};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HGDIOBJ, ROP_CODE, ReleaseDC, SRCCOPY,
+    SelectObject,
 };
 use windows::Win32::Graphics::DirectComposition::{IDCompositionTarget, IDCompositionVisual};
 use windows::Win32::Graphics::DirectWrite::{
@@ -1019,6 +1026,86 @@ impl GpuRenderer {
                 }
             }
         })
+    }
+
+    /// Renders a static BGRA freeze-frame bitmap over `target_rect_px` (in overlay client pixels)
+    /// on a transparent backdrop so a Chromium window can unstage and commit its Viz D3D offset
+    /// behind an identical static image with zero visual shift.
+    pub fn render_freeze_frame(
+        &self,
+        target_rect_px: RECT,
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+        wait_for_vblank: bool,
+    ) -> Result<PresentOutcome, String> {
+        let pitch = width
+            .checked_mul(4)
+            .ok_or_else(|| "render_freeze_frame pitch overflow".to_owned())?;
+        let required_bytes = (pitch as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| "render_freeze_frame buffer size overflow".to_owned())?;
+        if width == 0 || height == 0 || bgra.len() < required_bytes {
+            return Err(
+                "render_freeze_frame received invalid dimensions or short BGRA buffer".to_owned(),
+            );
+        }
+
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: self.dpi as f32,
+            dpiY: self.dpi as f32,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+            colorContext: ManuallyDrop::new(None),
+        };
+        let size = D2D_SIZE_U { width, height };
+        // SAFETY: `bgra` has at least `pitch * height` bytes in B8G8R8A8 format.
+        let bitmap = unsafe {
+            self.d2d_context.CreateBitmap(
+                size,
+                Some(bgra.as_ptr().cast::<c_void>()),
+                pitch,
+                &props,
+            )
+        }
+        .map_err(|err| format!("ID2D1DeviceContext::CreateBitmap (freeze-frame) failed: {err}"))?;
+
+        let scale = (self.dpi as f32) / 96.0;
+        let dest_dip = D2D_RECT_F {
+            left: (target_rect_px.left as f32) / scale,
+            top: (target_rect_px.top as f32) / scale,
+            right: (target_rect_px.right as f32) / scale,
+            bottom: (target_rect_px.bottom as f32) / scale,
+        };
+        let clear_transparent = D2D1_COLOR_F {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        };
+
+        // SAFETY: Direct2D command recording on the main UI thread.
+        unsafe {
+            self.d2d_context.BeginDraw();
+            set_d2d_translation(&self.d2d_context, 0.0, 0.0);
+            self.d2d_context.Clear(Some(&clear_transparent));
+            self.d2d_context.DrawBitmap(
+                &bitmap,
+                Some(&dest_dip),
+                1.0,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                None,
+                None,
+            );
+            self.d2d_context
+                .EndDraw(None, None)
+                .map_err(|err| format!("ID2D1DeviceContext::EndDraw (freeze-frame) failed: {err}"))?;
+        }
+
+        self.present_commit_update_and_flush(wait_for_vblank, || {})
     }
 
     /// Renders a soft dark wake mask (`#18181B`, `alpha = opacity`) strictly over `target_rect_px`
@@ -3137,6 +3224,113 @@ fn create_target_bitmap(
     // SAFETY: `dxgi_surface` and `props` match the swapchain's B8G8R8A8 premultiplied format.
     unsafe { d2d_context.CreateBitmapFromDxgiSurface(&dxgi_surface, Some(&props)) }
         .map_err(|err| format!("CreateBitmapFromDxgiSurface failed: {err}"))
+}
+
+/// Captures the currently composited screen pixels inside `rect` (in physical screen coordinates)
+/// as a top-down 32-bit BGRA buffer `(width, height, bgra)` via GDI `BitBlt(SRCCOPY | CAPTUREBLT)`.
+pub fn capture_screen_rect_bgra(rect: RECT) -> Option<(u32, u32, Vec<u8>)> {
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let byte_len = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+
+    // SAFETY: Acquires the primary desktop screen DC and cleans up every GDI handle on all paths.
+    let screen_dc = unsafe { GetDC(None) };
+    if screen_dc.is_invalid() {
+        return None;
+    }
+
+    let mem_dc = unsafe { CreateCompatibleDC(Some(screen_dc)) };
+    if mem_dc.is_invalid() {
+        unsafe {
+            let _ = ReleaseDC(None, screen_dc);
+        }
+        return None;
+    }
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height, // top-down DIB
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+    let hbitmap = match unsafe {
+        CreateDIBSection(
+            Some(mem_dc),
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits_ptr,
+            None,
+            0,
+        )
+    } {
+        Ok(bmp) if !bmp.is_invalid() && !bits_ptr.is_null() => bmp,
+        Ok(bmp) => {
+            unsafe {
+                if !bmp.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(bmp.0));
+                }
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(None, screen_dc);
+            }
+            return None;
+        }
+        Err(_) => {
+            unsafe {
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(None, screen_dc);
+            }
+            return None;
+        }
+    };
+
+    let prev_obj = unsafe { SelectObject(mem_dc, HGDIOBJ(hbitmap.0)) };
+    let captured = if !prev_obj.is_invalid()
+        && unsafe {
+            BitBlt(
+                mem_dc,
+                0,
+                0,
+                width,
+                height,
+                Some(screen_dc),
+                rect.left,
+                rect.top,
+                ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0),
+            )
+        }
+        .is_ok()
+    {
+        // SAFETY: `bits_ptr` points to a valid top-down 32-bit DIB buffer of `byte_len` bytes
+        // owned by `hbitmap` until `DeleteObject` is called below.
+        let slice = unsafe { std::slice::from_raw_parts(bits_ptr.cast::<u8>(), byte_len) };
+        Some((width as u32, height as u32, slice.to_vec()))
+    } else {
+        None
+    };
+
+    unsafe {
+        if !prev_obj.is_invalid() {
+            let _ = SelectObject(mem_dc, prev_obj);
+        }
+        let _ = DeleteObject(HGDIOBJ(hbitmap.0));
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(None, screen_dc);
+    }
+
+    captured
 }
 
 fn create_brush(

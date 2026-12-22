@@ -129,6 +129,17 @@ impl DwmThumbnail {
         self.raw_source_size
     }
 
+    /// Returns `true` when this maximized thumbnail's off-screen content crop starts at `(0, 0)`
+    /// (e.g. Chromium/Chrome collapsing its non-client insets off-monitor), indicating that
+    /// handoff should use a static freeze-frame while Viz commits its on-monitor D3D offset.
+    pub fn needs_freeze_frame_handoff(&self) -> bool {
+        self.is_maximized
+            && self
+                .active_crop
+                .get()
+                .is_some_and(|r| r.left == 0 && r.top == 0)
+    }
+
     /// Re-evaluates the maximized window's `GetWindowRect`-relative content crop and re-applies
     /// `DwmUpdateThumbnailProperties` only if the crop rectangle actually changed (e.g. Chromium
     /// moving between `(0, 0, w, h)` off-monitor and `(bx, by, bx + w, by + h)` on-monitor).
