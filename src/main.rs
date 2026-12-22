@@ -22,8 +22,15 @@ fn main() -> ExitCode {
 
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
+        cwd = ?std::env::current_dir().ok(),
+        log_file = LOG_FILE_PATH,
         "Starting lyco-shell (Milestone 5 Phase 1 - Intellihide Floating Bottom Dock)"
     );
+    if win32::enum_windows::window_diagnostics_enabled() {
+        tracing::info!("WINDOW_DIAGNOSTICS_ENABLED=true");
+    } else {
+        tracing::info!("WINDOW_DIAGNOSTICS_ENABLED=false");
+    }
 
     let mut app = match shell::ShellApp::init() {
         Ok(app) => app,
