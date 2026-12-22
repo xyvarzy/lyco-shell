@@ -101,6 +101,7 @@ use crate::config::{
     AppConfig, PinnedApp, TaskbarPinsSignature, compute_taskbar_pins_signature,
     extract_exe_filename_lower, file_modified_time, scan_windows_taskbar_pins,
 };
+use crate::win32::appbar::VisibilityMode;
 use crate::win32::dock_preview::{
     DockPreviewEvent, DockPreviewOutcome, DockPreviewPopup, PreviewWindowSpec,
 };
@@ -120,9 +121,14 @@ const DOCK_CLASS_NAME: PCWSTR = w!("LycoShellBottomDockWindow");
 /// headroom stays `HTTRANSPARENT` / click-through.
 pub const DOCK_WINDOW_HEIGHT_PX: i32 = 112;
 
-/// Compact Windows 11 Taskbar-proportional Floating Dock pill geometry (`44 px` + `4 px` = `48 px`).
-const PILL_HEIGHT: f32 = 44.0;
-const PILL_BOTTOM_MARGIN: f32 = 4.0;
+/// Compact Windows 11 Taskbar-proportional Floating Dock pill geometry (`44 px` pill + `4 px` bottom margin).
+/// AppBar reservation uses `DOCK_PILL_HEIGHT_PX + (DOCK_BOTTOM_MARGIN_PX * 2) = 52 px` so the
+/// gap above the pill (maximized window bottom -> pill top) matches the gap below the pill.
+pub const DOCK_PILL_HEIGHT_PX: i32 = 44;
+pub const DOCK_BOTTOM_MARGIN_PX: i32 = 4;
+pub const DOCK_APPBAR_HEIGHT_PX: i32 = DOCK_PILL_HEIGHT_PX + (DOCK_BOTTOM_MARGIN_PX * 2);
+const PILL_HEIGHT: f32 = DOCK_PILL_HEIGHT_PX as f32;
+const PILL_BOTTOM_MARGIN: f32 = DOCK_BOTTOM_MARGIN_PX as f32;
 const PILL_REST_TOP: f32 = (DOCK_WINDOW_HEIGHT_PX as f32) - PILL_BOTTOM_MARGIN - PILL_HEIGHT; // 52.0
 const PILL_CORNER_RADIUS: f32 = 16.0;
 const PILL_PAD_X: f32 = 14.0;
@@ -2291,6 +2297,8 @@ pub struct FloatingDock {
     tray_tooltip_visible: bool,
     dock_enabled: bool,
     theme: DockTheme,
+    visibility_mode: VisibilityMode,
+    appbar_should_show: bool,
     visibility_spring: Spring,
     drawer_spring: Spring,
     drawer_expanded: bool,
@@ -2482,6 +2490,8 @@ impl FloatingDock {
             tray_tooltip_visible: false,
             dock_enabled: initial_dock_enabled,
             theme: initial_theme,
+            visibility_mode: VisibilityMode::AlwaysVisible,
+            appbar_should_show: true,
             visibility_spring: Spring::new(visibility_spring_config(), 1.0),
             drawer_spring: Spring::new(drawer_bouncy_spring_config(), 0.0),
             drawer_expanded: false,
@@ -2543,6 +2553,27 @@ impl FloatingDock {
 
     pub const fn hwnd(&self) -> HWND {
         self.hwnd_guard.0
+    }
+
+    /// Returns the resting screen-space rectangle of the floating dock pill (invariant even
+    /// while the dock is slid off-screen) for accurate overlap detection in `AutoHideOnMaximize`.
+    pub fn pill_screen_rect(&self) -> RECT {
+        let pill = self.layout.pill_rect;
+        if pill.right > pill.left {
+            RECT {
+                left: self.mon_rect.left + pill.left.floor() as i32,
+                top: self.mon_rect.bottom - DOCK_APPBAR_HEIGHT_PX,
+                right: self.mon_rect.left + pill.right.ceil() as i32,
+                bottom: self.mon_rect.bottom,
+            }
+        } else {
+            RECT {
+                left: self.mon_rect.left,
+                top: self.mon_rect.bottom - DOCK_APPBAR_HEIGHT_PX,
+                right: self.mon_rect.right,
+                bottom: self.mon_rect.bottom,
+            }
+        }
     }
 
     pub const fn is_dock_enabled(&self) -> bool {
@@ -2739,6 +2770,33 @@ impl FloatingDock {
         let next = self.theme.cycle();
         self.set_theme(next);
         next
+    }
+
+    /// Applies the authoritative `AppBar` / dock visibility decision from `ShellApp`.
+    /// Drives the actual dock window (`SW_HIDE` via `hide_window_completely` when settled hidden,
+    /// `SW_SHOWNOACTIVATE` via `show_window_no_activate` when revealing) without stealing focus.
+    pub fn set_appbar_visibility(&mut self, mode: VisibilityMode, should_show: bool) {
+        let changed = self.visibility_mode != mode || self.appbar_should_show != should_show;
+        self.visibility_mode = mode;
+        self.appbar_should_show = should_show;
+        if changed {
+            tracing::debug!(
+                target_hwnd = ?self.hwnd(),
+                class = DOCK_CLASS_NAME_STR,
+                ?mode,
+                should_show,
+                drawer_expanded = self.drawer_expanded,
+                context_menu_open = self.context_menu_open,
+                preview_visible = self.preview_popup.is_visible(),
+                spring_pos = self.visibility_spring.position(),
+                spring_target = self.visibility_spring.target(),
+                "set_appbar_visibility"
+            );
+            self.edge_revealed = false;
+            self.edge_dwell_start = None;
+            self.edge_leave_start = None;
+            self.update_visibility_target();
+        }
     }
 
     /// Hides the Bottom Dock cleanly while GNOME Overview is active (avoiding overlap with
@@ -2970,14 +3028,14 @@ impl FloatingDock {
 
     fn show_window_no_activate(&mut self) {
         let hwnd = self.hwnd();
-        if !self.is_window_shown {
+        let was_visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+        let mut sw_ret = BOOL(0);
+        if !self.is_window_shown || !was_visible {
             self.is_window_shown = true;
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            }
+            sw_ret = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
         }
-        unsafe {
-            let _ = SetWindowPos(
+        let swp_ok = unsafe {
+            SetWindowPos(
                 hwnd,
                 Some(HWND_TOPMOST),
                 0,
@@ -2985,19 +3043,38 @@ impl FloatingDock {
                 0,
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-        }
+            )
+            .is_ok()
+        };
+        tracing::debug!(
+            target_hwnd = ?hwnd,
+            class = DOCK_CLASS_NAME_STR,
+            action = "show",
+            was_visible,
+            show_window_ret = sw_ret.0,
+            set_window_pos_ok = swp_ok,
+            "Dock ShowWindow/SetWindowPos"
+        );
         self.sync_click_through_with_cursor();
     }
 
     fn hide_window_completely(&mut self) {
         self.cancel_pressed_icon();
+        self.close_preview_popup();
         self.set_click_through(true);
-        if self.is_window_shown {
+        let hwnd = self.hwnd();
+        let was_visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+        if self.is_window_shown || was_visible {
             self.is_window_shown = false;
-            unsafe {
-                let _ = ShowWindow(self.hwnd(), SW_HIDE);
-            }
+            let sw_ret = unsafe { ShowWindow(hwnd, SW_HIDE) };
+            tracing::debug!(
+                target_hwnd = ?hwnd,
+                class = DOCK_CLASS_NAME_STR,
+                action = "hide",
+                was_visible,
+                show_window_ret = sw_ret.0,
+                "Dock ShowWindow"
+            );
         }
     }
 
@@ -4703,19 +4780,22 @@ impl FloatingDock {
     fn update_visibility_target(&mut self) {
         let should_show = if !self.dock_enabled || self.overview_active || self.fullscreen_active {
             false
-        } else if !self.intellihide_obstructed {
-            true
         } else {
-            self.edge_revealed
-                || self.drawer_expanded
-                || self.context_menu_open
-                || self.preview_popup.is_visible()
+            match self.visibility_mode {
+                VisibilityMode::AlwaysVisible => self.appbar_should_show,
+                VisibilityMode::AutoHideOnMaximize | VisibilityMode::AutoHide => {
+                    // Only keep the dock pinned while a right-click context menu is actively open;
+                    // do not let an expanded tray drawer or hover preview block auto-hide forever.
+                    self.appbar_should_show || self.context_menu_open
+                }
+            }
         };
 
         let target = if should_show { 1.0 } else { 0.0 };
         if (self.visibility_spring.target() - target).abs() > 0.001 {
             self.visibility_spring.set_target(target);
             if !should_show {
+                self.close_preview_popup();
                 self.set_hover_target(DockHoverTarget::None);
                 self.set_click_through(true);
             } else {
@@ -4724,6 +4804,8 @@ impl FloatingDock {
             }
         } else if should_show && !self.is_window_shown {
             self.show_window_no_activate();
+        } else if !should_show && self.visibility_spring.position() <= 0.001 {
+            self.hide_window_completely();
         }
     }
 
@@ -4780,6 +4862,14 @@ impl FloatingDock {
                     }
                 }
             }
+        }
+
+        // Visibility for AlwaysVisible / AutoHideOnMaximize / AutoHide is driven centrally by
+        // `ShellApp::update_dock_visibility()` via `set_appbar_visibility()`.
+        if self.visibility_mode != VisibilityMode::AlwaysVisible {
+            self.edge_dwell_start = None;
+            self.edge_leave_start = None;
+            return;
         }
 
         let mut pt = POINT::default();

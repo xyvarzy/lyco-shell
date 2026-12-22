@@ -12,15 +12,15 @@ use std::sync::{Mutex, Once, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetShellWindow,
+    EnumWindows, GWL_EXSTYLE, GetClassNameW, GetCursorPos, GetForegroundWindow, GetShellWindow,
     GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, SW_MINIMIZE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow,
-    WINDOWPLACEMENT, WM_QUIT, WPF_RESTORETOMAXIMIZED, WS_EX_TOOLWINDOW,
+    IsWindow, IsWindowVisible, IsZoomed, KillTimer, SW_MINIMIZE, SW_SHOWMAXIMIZED,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetTimer,
+    SetWindowPos, ShowWindow, WINDOWPLACEMENT, WM_QUIT, WPF_RESTORETOMAXIMIZED, WS_EX_TOOLWINDOW,
 };
 use windows::core::BOOL;
 
@@ -30,8 +30,11 @@ use crate::anim::{
     compute_overview_spread_layout, compute_overview_workspace_rect, hit_test_overview_grid,
     navigate_overview_grid, scale_rect_around_center,
 };
+use crate::win32::appbar::{
+    AppBarGuard, VisibilityMode, is_cursor_in_bottom_hotzone, is_window_overlapping_dock,
+};
 use crate::win32::desktops::{self, VirtualDesktopState};
-use crate::win32::dock::{self, DockAction, FloatingDock};
+use crate::win32::dock::{self, DOCK_APPBAR_HEIGHT_PX, DockAction, FloatingDock};
 use crate::win32::gpu_context::SharedGpuContext;
 use crate::win32::tray::{self, SystemTray, TrayAction, TrayEvent};
 use crate::win32::enum_windows::{
@@ -58,14 +61,20 @@ use crate::win32::thumbnail::{
     DwmThumbnail, fit_aspect_ratio_rect, fit_aspect_ratio_size_dip,
 };
 use crate::win32::window::{
-    MouseEvent, OverlayPlacement, OverlayWindow, is_foreground_window,
-    screen_rect_to_overlay_client,
+    AppBarEvent, MouseEvent, NOTCH_POLL_INTERVAL_MS, OverlayPlacement, OverlayWindow,
+    TIMER_ID_NOTCH_POLL, WM_APPBAR_CALLBACK, is_foreground_window,
+    notify_appbar_foreground_changed, screen_rect_to_overlay_client,
 };
 use crate::win32::{self, ComGuard, PumpEvent};
 
 /// Sub-pixel settling thresholds for normalized `[0.0, 1.0]` slide & emphasis springs.
 const SETTLE_POS_EPS: f32 = 0.0005;
 const SETTLE_VEL_EPS: f32 = 0.005;
+
+/// Bottom-edge dock hover hot-zone timings (`DOCK_APPBAR_HEIGHT_PX` = `pill_h + margin * 2` = `52 px`).
+const DOCK_HOTZONE_TRIGGER_PX: i32 = 3;
+const DOCK_HOVER_DWELL_DURATION: Duration = Duration::from_millis(100);
+const DOCK_HOVER_LEAVE_DURATION: Duration = Duration::from_millis(400);
 
 /// Sub-pixel settling thresholds for `scroll_offset_dip` (measured in DIPs).
 const SCROLL_SETTLE_POS_EPS: f32 = 0.15;
@@ -526,16 +535,32 @@ pub const fn target_card_emphasis(card_index: usize, focus_index: Option<usize>)
     }
 }
 
+/// Minimum base card dimensions (in DIPs) for the left Alt+Tab floating strip.
+/// Cards never shrink below this floor; when total card height exceeds the viewport,
+/// overflow is handled entirely by clamped vertical scrolling.
+pub const MIN_STRIP_CARD_WIDTH: f32 = 112.0;
+pub const MIN_STRIP_CARD_HEIGHT: f32 = 63.0;
+
+#[inline]
+fn clamp_strip_card_base_size(base_w: f32, base_h: f32) -> (f32, f32) {
+    (
+        base_w.max(MIN_STRIP_CARD_WIDTH),
+        base_h.max(MIN_STRIP_CARD_HEIGHT),
+    )
+}
+
 /// Computes the unmagnified `(width_dip, height_dip)` of a card's `thumb_rect` from its
-/// DWM source window dimensions (`DwmQueryThumbnailSourceSize`).
+/// DWM source window dimensions (`DwmQueryThumbnailSourceSize`), respecting the minimum
+/// strip card size floor (`MIN_STRIP_CARD_WIDTH` × `MIN_STRIP_CARD_HEIGHT`).
 pub fn base_thumb_size_dip(source_size: Option<(i32, i32)>) -> (f32, f32) {
-    fit_aspect_ratio_size_dip(
+    let (w, h) = fit_aspect_ratio_size_dip(
         MAX_THUMB_WIDTH_DIP,
         MAX_THUMB_HEIGHT_DIP,
         FALLBACK_THUMB_WIDTH_DIP,
         FALLBACK_THUMB_HEIGHT_DIP,
         source_size,
-    )
+    );
+    clamp_strip_card_base_size(w, h)
 }
 
 #[inline]
@@ -555,6 +580,28 @@ pub fn compute_dock_layouts(
     scroll_offset_dip: f32,
     out: &mut Vec<CardLayoutDip>,
 ) {
+    compute_dock_layouts_with_margin(
+        emphases,
+        base_thumb_sizes,
+        viewport_h_dip,
+        scroll_offset_dip,
+        LIST_PADDING_Y_DIP,
+        out,
+    );
+}
+
+/// Same as [`compute_dock_layouts`], reserving `safe_bottom_margin_dip` at the bottom edge
+/// (e.g. for an `AlwaysVisible` `ABE_BOTTOM` dock). Cards keep their full base size (clamped
+/// to `MIN_STRIP_CARD_WIDTH` × `MIN_STRIP_CARD_HEIGHT`); when the stack exceeds `viewport_h_dip`,
+/// overflow is handled entirely by strictly clamped vertical scrolling (`0.0..=max_scroll`).
+pub fn compute_dock_layouts_with_margin(
+    emphases: &[f32],
+    base_thumb_sizes: &[(f32, f32)],
+    viewport_h_dip: f32,
+    scroll_offset_dip: f32,
+    safe_bottom_margin_dip: f32,
+    out: &mut Vec<CardLayoutDip>,
+) {
     out.clear();
     let count = emphases.len().min(base_thumb_sizes.len());
     if count == 0 {
@@ -562,25 +609,39 @@ pub fn compute_dock_layouts(
     }
     out.reserve(count);
 
+    let top_pad = LIST_PADDING_Y_DIP;
+    let bottom_pad = safe_bottom_margin_dip.max(LIST_PADDING_Y_DIP);
+    let available_h = (viewport_h_dip - top_pad - bottom_pad).max(64.0);
+
     let mut sum_heights = 0.0_f32;
     for idx in 0..count {
-        sum_heights += scaled_item_total_height(base_thumb_sizes[idx].1, emphases[idx]);
+        let (_, base_h) = clamp_strip_card_base_size(
+            base_thumb_sizes[idx].0,
+            base_thumb_sizes[idx].1,
+        );
+        sum_heights += scaled_item_total_height(base_h, emphases[idx]);
     }
     let total_gaps = ((count.saturating_sub(1)) as f32) * BASE_CARD_GAP_DIP;
-    let total_content_h = 2.0 * LIST_PADDING_Y_DIP + sum_heights + total_gaps;
+    let inner_h = sum_heights + total_gaps;
+    let total_content_h = top_pad + inner_h + bottom_pad;
+    let max_scroll = (total_content_h - viewport_h_dip).max(0.0);
+    let effective_scroll = clamp_scroll_target_dip(scroll_offset_dip, max_scroll);
 
-    let unscrolled_start_y = if viewport_h_dip > total_content_h {
-        ((viewport_h_dip - total_content_h) * 0.5).max(LIST_PADDING_Y_DIP)
+    let unscrolled_start_y = if available_h > inner_h {
+        top_pad + (available_h - inner_h) * 0.5
     } else {
-        LIST_PADDING_Y_DIP
+        top_pad
     };
 
-    let mut y = unscrolled_start_y - scroll_offset_dip;
+    let mut y = unscrolled_start_y - effective_scroll;
     for idx in 0..count {
         let raw_e = emphases[idx];
         let e = raw_e.max(0.0);
         let scale = 1.0 + EMPHASIS_SCALE_GAIN * e;
-        let (base_w, base_h) = base_thumb_sizes[idx];
+        let (base_w, base_h) = clamp_strip_card_base_size(
+            base_thumb_sizes[idx].0,
+            base_thumb_sizes[idx].1,
+        );
 
         let thumb_w = base_w * scale;
         let thumb_h = base_h * scale;
@@ -614,17 +675,33 @@ pub fn compute_target_content_height_dip(
     base_thumb_sizes: &[(f32, f32)],
     focus_index: Option<usize>,
 ) -> f32 {
+    compute_target_content_height_dip_with_margin(
+        base_thumb_sizes,
+        focus_index,
+        LIST_PADDING_Y_DIP,
+    )
+}
+
+/// Same as [`compute_target_content_height_dip`], accounting for `safe_bottom_margin_dip`.
+pub fn compute_target_content_height_dip_with_margin(
+    base_thumb_sizes: &[(f32, f32)],
+    focus_index: Option<usize>,
+    safe_bottom_margin_dip: f32,
+) -> f32 {
     let count = base_thumb_sizes.len();
     if count == 0 {
         return 0.0;
     }
+    let top_pad = LIST_PADDING_Y_DIP;
+    let bottom_pad = safe_bottom_margin_dip.max(LIST_PADDING_Y_DIP);
     let mut sum_heights = 0.0_f32;
-    for (idx, &(_, base_h)) in base_thumb_sizes.iter().enumerate() {
+    for (idx, &(base_w, base_h)) in base_thumb_sizes.iter().enumerate() {
+        let (_, clamped_h) = clamp_strip_card_base_size(base_w, base_h);
         let e = target_card_emphasis(idx, focus_index);
-        sum_heights += scaled_item_total_height(base_h, e);
+        sum_heights += scaled_item_total_height(clamped_h, e);
     }
     let total_gaps = ((count.saturating_sub(1)) as f32) * BASE_CARD_GAP_DIP;
-    2.0 * LIST_PADDING_Y_DIP + sum_heights + total_gaps
+    top_pad + sum_heights + total_gaps + bottom_pad
 }
 
 /// Computes the maximum valid `scroll_offset_dip` (`>= 0.0`) for `viewport_h_dip`.
@@ -633,10 +710,29 @@ pub fn compute_max_scroll_offset_dip(
     focus_index: Option<usize>,
     viewport_h_dip: f32,
 ) -> f32 {
+    compute_max_scroll_offset_dip_with_margin(
+        base_thumb_sizes,
+        focus_index,
+        viewport_h_dip,
+        LIST_PADDING_Y_DIP,
+    )
+}
+
+/// Same as [`compute_max_scroll_offset_dip`], accounting for `safe_bottom_margin_dip`.
+pub fn compute_max_scroll_offset_dip_with_margin(
+    base_thumb_sizes: &[(f32, f32)],
+    focus_index: Option<usize>,
+    viewport_h_dip: f32,
+    safe_bottom_margin_dip: f32,
+) -> f32 {
     if base_thumb_sizes.is_empty() || viewport_h_dip <= 0.0 {
         return 0.0;
     }
-    let content_h = compute_target_content_height_dip(base_thumb_sizes, focus_index);
+    let content_h = compute_target_content_height_dip_with_margin(
+        base_thumb_sizes,
+        focus_index,
+        safe_bottom_margin_dip,
+    );
     (content_h - viewport_h_dip).max(0.0)
 }
 
@@ -649,43 +745,58 @@ pub fn clamp_scroll_target_dip(desired_scroll_dip: f32, max_scroll_dip: f32) -> 
     desired_scroll_dip.clamp(0.0, max_scroll_dip.max(0.0))
 }
 
-/// Computes a minimally adjusted scroll target so `target_card_index` (both `thumb_rect` and its
-/// floating title pill at target emphasis) is fully visible inside `viewport_h_dip`.
+/// Deterministically computes the vertical scroll target that centers `target_card_index`
+/// inside `viewport_h_dip`, strictly clamped to `0.0..=max_scroll`.
 pub fn compute_scroll_target_to_reveal_card(
     current_scroll_target_dip: f32,
     base_thumb_sizes: &[(f32, f32)],
     target_card_index: usize,
     viewport_h_dip: f32,
 ) -> f32 {
+    compute_scroll_target_to_reveal_card_with_margin(
+        current_scroll_target_dip,
+        base_thumb_sizes,
+        target_card_index,
+        viewport_h_dip,
+        LIST_PADDING_Y_DIP,
+    )
+}
+
+/// Same as [`compute_scroll_target_to_reveal_card`], accounting for `safe_bottom_margin_dip`.
+pub fn compute_scroll_target_to_reveal_card_with_margin(
+    _current_scroll_target_dip: f32,
+    base_thumb_sizes: &[(f32, f32)],
+    target_card_index: usize,
+    viewport_h_dip: f32,
+    safe_bottom_margin_dip: f32,
+) -> f32 {
     if target_card_index >= base_thumb_sizes.len() || viewport_h_dip <= 0.0 {
         return 0.0;
     }
 
     let focus = Some(target_card_index);
-    let max_scroll = compute_max_scroll_offset_dip(base_thumb_sizes, focus, viewport_h_dip);
+    let max_scroll = compute_max_scroll_offset_dip_with_margin(
+        base_thumb_sizes,
+        focus,
+        viewport_h_dip,
+        safe_bottom_margin_dip,
+    );
     if max_scroll <= 0.0 {
         return 0.0;
     }
 
     let mut item_top_unscrolled = LIST_PADDING_Y_DIP;
-    for (idx, &(_, base_h)) in base_thumb_sizes.iter().take(target_card_index).enumerate() {
+    for (idx, &(base_w, base_h)) in base_thumb_sizes.iter().take(target_card_index).enumerate() {
+        let (_, clamped_h) = clamp_strip_card_base_size(base_w, base_h);
         let e = target_card_emphasis(idx, focus);
-        item_top_unscrolled += scaled_item_total_height(base_h, e) + BASE_CARD_GAP_DIP;
+        item_top_unscrolled += scaled_item_total_height(clamped_h, e) + BASE_CARD_GAP_DIP;
     }
-    let item_h =
-        scaled_item_total_height(base_thumb_sizes[target_card_index].1, FOCUS_CARD_EMPHASIS);
-    let item_bottom_unscrolled = item_top_unscrolled + item_h;
+    let (sel_w, sel_h) = base_thumb_sizes[target_card_index];
+    let (_, clamped_sel_h) = clamp_strip_card_base_size(sel_w, sel_h);
+    let item_h = scaled_item_total_height(clamped_sel_h, FOCUS_CARD_EMPHASIS);
+    let selected_card_center_y = item_top_unscrolled + item_h * 0.5;
 
-    let mut desired = current_scroll_target_dip;
-    let min_visible_top = desired + LIST_PADDING_Y_DIP;
-    let max_visible_bottom = desired + (viewport_h_dip - LIST_PADDING_Y_DIP).max(item_h);
-
-    if item_top_unscrolled < min_visible_top {
-        desired = item_top_unscrolled - LIST_PADDING_Y_DIP;
-    } else if item_bottom_unscrolled > max_visible_bottom {
-        desired = item_bottom_unscrolled + LIST_PADDING_Y_DIP - viewport_h_dip;
-    }
-
+    let desired = selected_card_center_y - viewport_h_dip * 0.5;
     clamp_scroll_target_dip(desired, max_scroll)
 }
 
@@ -815,6 +926,7 @@ pub struct OverlayController {
     hovered_index: Option<usize>,
     viewport_w_dip: f32,
     viewport_h_dip: f32,
+    safe_bottom_margin_dip: f32,
 }
 
 impl OverlayController {
@@ -849,6 +961,7 @@ impl OverlayController {
             hovered_index: None,
             viewport_w_dip: 1920.0,
             viewport_h_dip: 900.0,
+            safe_bottom_margin_dip: LIST_PADDING_Y_DIP,
         }
     }
 
@@ -989,6 +1102,11 @@ impl OverlayController {
         self.set_viewport_height_dip(viewport_h_dip);
     }
 
+    pub fn set_safe_bottom_margin_dip(&mut self, margin_dip: f32) {
+        self.safe_bottom_margin_dip = margin_dip.max(LIST_PADDING_Y_DIP);
+        self.clamp_current_scroll_target();
+    }
+
     /// Returns `true` whenever ANY spring (slide-in/out, Dual-Swap, Overview open/close/select,
     /// scroll, or any card's `emphasis`) has not yet settled.
     pub fn has_active_animation(&self) -> bool {
@@ -1069,11 +1187,12 @@ impl OverlayController {
         let scroll_cfg = smooth_scroll_spring_config();
         self.scroll_spring = Spring::new(scroll_cfg, 0.0);
         if let Some(sel) = self.selected_index {
-            let initial_scroll = compute_scroll_target_to_reveal_card(
+            let initial_scroll = compute_scroll_target_to_reveal_card_with_margin(
                 0.0,
                 &self.base_thumb_sizes,
                 sel,
                 self.viewport_h_dip,
+                self.safe_bottom_margin_dip,
             );
             self.scroll_spring = Spring::new(scroll_cfg, initial_scroll);
         }
@@ -1084,11 +1203,12 @@ impl OverlayController {
         self.emphases_scratch.clear();
         self.emphases_scratch
             .extend(self.card_springs.iter().map(Spring::position));
-        compute_dock_layouts(
+        compute_dock_layouts_with_margin(
             &self.emphases_scratch,
             &self.base_thumb_sizes,
             self.viewport_h_dip,
             self.scroll_spring.position(),
+            self.safe_bottom_margin_dip,
             out,
         );
     }
@@ -1104,10 +1224,11 @@ impl OverlayController {
     }
 
     pub fn scroll_by_dip(&mut self, delta_dip: f32) {
-        let max_scroll = compute_max_scroll_offset_dip(
+        let max_scroll = compute_max_scroll_offset_dip_with_margin(
             &self.base_thumb_sizes,
             self.focus_index(),
             self.viewport_h_dip,
+            self.safe_bottom_margin_dip,
         );
         let next_target =
             clamp_scroll_target_dip(self.scroll_spring.target() + delta_dip, max_scroll);
@@ -1123,10 +1244,11 @@ impl OverlayController {
     }
 
     fn clamp_current_scroll_target(&mut self) {
-        let max_scroll = compute_max_scroll_offset_dip(
+        let max_scroll = compute_max_scroll_offset_dip_with_margin(
             &self.base_thumb_sizes,
             self.focus_index(),
             self.viewport_h_dip,
+            self.safe_bottom_margin_dip,
         );
         let clamped = clamp_scroll_target_dip(self.scroll_spring.target(), max_scroll);
         self.scroll_spring.set_target(clamped);
@@ -1134,11 +1256,12 @@ impl OverlayController {
 
     fn reveal_selected_card_in_scroll(&mut self) {
         if let Some(sel) = self.selected_index {
-            let next_scroll = compute_scroll_target_to_reveal_card(
+            let next_scroll = compute_scroll_target_to_reveal_card_with_margin(
                 self.scroll_spring.target(),
                 &self.base_thumb_sizes,
                 sel,
                 self.viewport_h_dip,
+                self.safe_bottom_margin_dip,
             );
             self.scroll_spring.set_target(next_scroll);
         }
@@ -1729,6 +1852,7 @@ impl OverlayController {
             self.slide_spring.step(dt);
         }
 
+        self.clamp_current_scroll_target();
         self.scroll_spring.step(dt);
         if self
             .scroll_spring
@@ -2604,6 +2728,7 @@ unsafe extern "system" fn foreground_win_event_proc(
         if event == EVENT_OBJECT_LOCATIONCHANGE {
             if unsafe { GetForegroundWindow() } == hwnd {
                 dock::notify_desktop_changed();
+                notify_appbar_foreground_changed();
             }
             return;
         }
@@ -2668,6 +2793,7 @@ unsafe extern "system" fn foreground_win_event_proc(
             clamp_window_onto_visible_screen_if_offscreen(hwnd);
         }
         dock::notify_desktop_changed();
+        notify_appbar_foreground_changed();
     }));
 }
 
@@ -2792,6 +2918,13 @@ pub struct ShellApp {
     last_pointer_dip: Option<(f32, f32)>,
     z_order_dirty_from_commit: bool,
     perf_tracker: Option<AnimPerfTracker>,
+    visibility_mode: VisibilityMode,
+    appbar_guard: AppBarGuard,
+    fullscreen_active: bool,
+    dock_should_show: bool,
+    hotzone_dwell_since: Option<Instant>,
+    hover_leave_since: Option<Instant>,
+    dock_vis_poll_timer_active: bool,
     _keyboard_hook: KeyboardHookGuard,
     _hotkeys: HotkeyGuard,
     renderer: GpuRenderer,
@@ -2808,7 +2941,7 @@ impl ShellApp {
 
         let com = ComGuard::init_apartment_threaded()?;
         let gpu = SharedGpuContext::new()?;
-        let placement = OverlayPlacement::for_primary_work_area()?;
+        let placement = OverlayPlacement::for_primary_monitor()?;
         let window = OverlayWindow::create(placement)?;
         let actual_placement = window.placement();
 
@@ -2837,7 +2970,7 @@ impl ShellApp {
             renderer.viewport_height_dip(),
         );
 
-        Ok(Self {
+        let mut app = Self {
             _console_ctrl_guard: console_ctrl_guard,
             _foreground_hook: foreground_hook,
             staged_windows,
@@ -2866,6 +2999,13 @@ impl ShellApp {
             last_pointer_dip: None,
             z_order_dirty_from_commit: false,
             perf_tracker: None,
+            visibility_mode: VisibilityMode::AlwaysVisible,
+            appbar_guard: AppBarGuard::new(),
+            fullscreen_active: false,
+            dock_should_show: true,
+            hotzone_dwell_since: None,
+            hover_leave_since: None,
+            dock_vis_poll_timer_active: false,
             _keyboard_hook: keyboard_hook,
             _hotkeys: hotkeys,
             renderer,
@@ -2873,7 +3013,207 @@ impl ShellApp {
             dock,
             tray,
             _com: com,
-        })
+        };
+
+        // Register bottom-edge AppBar (`ABE_BOTTOM`) immediately when default mode is `AlwaysVisible`.
+        app.set_visibility_mode(app.visibility_mode);
+        Ok(app)
+    }
+
+    /// Switches bottom-edge dock visibility policy (`AlwaysVisible`, `AutoHideOnMaximize`, `AutoHide`),
+    /// registering/unregistering `AppBarGuard` (`ABE_BOTTOM`), toggling the lightweight 50 ms poll timer,
+    /// and refreshing `monitor_work_rect` + dock visibility immediately.
+    pub fn set_visibility_mode(&mut self, mode: VisibilityMode) {
+        self.visibility_mode = mode;
+        self.hotzone_dwell_since = None;
+        self.hover_leave_since = None;
+
+        let monitor_rect = OverlayPlacement::for_primary_work_area()
+            .map(|p| p.monitor_rect)
+            .unwrap_or_else(|_| self.window.placement().monitor_rect);
+
+        if mode == VisibilityMode::AlwaysVisible {
+            let registered = self.appbar_guard.register(
+                self.window.hwnd(),
+                WM_APPBAR_CALLBACK,
+                monitor_rect,
+                DOCK_APPBAR_HEIGHT_PX,
+            );
+            self.stop_dock_vis_poll_timer();
+            tracing::info!(
+                ?mode,
+                registered,
+                height_px = DOCK_APPBAR_HEIGHT_PX,
+                "Updated bottom-edge dock visibility mode"
+            );
+        } else {
+            self.appbar_guard.unregister();
+            self.start_dock_vis_poll_timer();
+            tracing::info!(?mode, "Updated bottom-edge dock visibility mode");
+        }
+
+        if self.controller.state() == OverlayState::Hidden {
+            let _ = self.sync_work_area_while_hidden();
+        }
+        self.update_strip_safe_bottom_margin();
+        self.update_dock_visibility();
+    }
+
+    fn update_strip_safe_bottom_margin(&mut self) {
+        let margin_dip = if self.visibility_mode == VisibilityMode::AlwaysVisible {
+            let scale = self.renderer.dpi_scale().max(0.5);
+            LIST_PADDING_Y_DIP + (DOCK_APPBAR_HEIGHT_PX as f32) / scale
+        } else {
+            LIST_PADDING_Y_DIP
+        };
+        self.controller.set_safe_bottom_margin_dip(margin_dip);
+    }
+
+    fn start_dock_vis_poll_timer(&mut self) {
+        if self.dock_vis_poll_timer_active {
+            return;
+        }
+        self.dock_vis_poll_timer_active = true;
+        unsafe {
+            let _ = SetTimer(
+                Some(self.window.hwnd()),
+                TIMER_ID_NOTCH_POLL,
+                NOTCH_POLL_INTERVAL_MS,
+                None,
+            );
+        }
+    }
+
+    fn stop_dock_vis_poll_timer(&mut self) {
+        if !self.dock_vis_poll_timer_active {
+            return;
+        }
+        self.dock_vis_poll_timer_active = false;
+        unsafe {
+            let _ = KillTimer(Some(self.window.hwnd()), TIMER_ID_NOTCH_POLL);
+        }
+    }
+
+    /// Evaluates whether the bottom-edge dock should currently be visible according to
+    /// `visibility_mode`, `fullscreen_active`, foreground window state, and cursor dwell/leave timers.
+    fn update_dock_visibility(&mut self) {
+        let mon = self.window.placement().monitor_rect;
+        let fg_hwnd = unsafe { GetForegroundWindow() };
+        let dock_rect = self.dock.pill_screen_rect();
+        let is_max = is_window_overlapping_dock(
+            fg_hwnd,
+            self.window.hwnd(),
+            self.dock.hwnd(),
+            dock_rect,
+            mon,
+        );
+        let mut cursor_pt = POINT::default();
+        let cursor = unsafe { GetCursorPos(&mut cursor_pt) }.ok().map(|()| cursor_pt);
+
+        let in_hotzone = cursor.is_some_and(|pt| {
+            is_cursor_in_bottom_hotzone(pt, mon, DOCK_HOTZONE_TRIGGER_PX, None)
+        });
+        let in_dock_area = cursor.is_some_and(|pt| {
+            is_cursor_in_bottom_hotzone(pt, mon, DOCK_APPBAR_HEIGHT_PX, None)
+        });
+        let now = Instant::now();
+
+        let next_show = if self.fullscreen_active {
+            self.hotzone_dwell_since = None;
+            self.hover_leave_since = None;
+            false
+        } else {
+            match self.visibility_mode {
+                VisibilityMode::AlwaysVisible => {
+                    self.hotzone_dwell_since = None;
+                    self.hover_leave_since = None;
+                    true
+                }
+                VisibilityMode::AutoHideOnMaximize => {
+                    if !is_max {
+                        self.hotzone_dwell_since = None;
+                        self.hover_leave_since = None;
+                        true
+                    } else if in_dock_area {
+                        self.hover_leave_since = None;
+                        if self.dock_should_show {
+                            self.hotzone_dwell_since = None;
+                            true
+                        } else if in_hotzone {
+                            let since = *self.hotzone_dwell_since.get_or_insert(now);
+                            if now.duration_since(since) >= DOCK_HOVER_DWELL_DURATION {
+                                self.hotzone_dwell_since = None;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            self.hotzone_dwell_since = None;
+                            false
+                        }
+                    } else {
+                        self.hotzone_dwell_since = None;
+                        if self.dock_should_show {
+                            let since = *self.hover_leave_since.get_or_insert(now);
+                            if now.duration_since(since) >= DOCK_HOVER_LEAVE_DURATION {
+                                self.hover_leave_since = None;
+                                false
+                            } else {
+                                true
+                            }
+                        } else {
+                            self.hover_leave_since = None;
+                            false
+                        }
+                    }
+                }
+                VisibilityMode::AutoHide => {
+                    if self.dock_should_show {
+                        self.hotzone_dwell_since = None;
+                        if in_dock_area {
+                            self.hover_leave_since = None;
+                            true
+                        } else {
+                            let since = *self.hover_leave_since.get_or_insert(now);
+                            if now.duration_since(since) >= DOCK_HOVER_LEAVE_DURATION {
+                                self.hover_leave_since = None;
+                                false
+                            } else {
+                                true
+                            }
+                        }
+                    } else {
+                        self.hover_leave_since = None;
+                        if in_hotzone {
+                            let since = *self.hotzone_dwell_since.get_or_insert(now);
+                            if now.duration_since(since) >= DOCK_HOVER_DWELL_DURATION {
+                                self.hotzone_dwell_since = None;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            self.hotzone_dwell_since = None;
+                            false
+                        }
+                    }
+                }
+            }
+        };
+
+        if next_show != self.dock_should_show {
+            self.dock_should_show = next_show;
+            tracing::debug!(
+                mode = ?self.visibility_mode,
+                should_show = next_show,
+                ?fg_hwnd,
+                is_max,
+                in_hotzone,
+                "Updated bottom-edge dock visibility"
+            );
+        }
+        self.dock
+            .set_appbar_visibility(self.visibility_mode, self.dock_should_show);
     }
 
     pub fn run(&mut self) -> Result<(), String> {
@@ -3041,6 +3381,7 @@ impl ShellApp {
                     self.clear_overview_runtime_state();
                     self.clear_cards_and_thumbnails();
                     self.last_pointer_dip = None;
+                    let _ = self.sync_work_area_while_hidden();
                     self.dock.set_overview_active(false);
 
                     let _ = self.renderer.render_frame(0.0, &[], &[], None, None, false)?;
@@ -3127,10 +3468,12 @@ impl ShellApp {
     ) -> Result<bool, String> {
         match event {
             PumpEvent::Quit => {
+                self.appbar_guard.unregister();
                 tracing::info!("Received WM_QUIT; shutting down");
                 return Ok(false);
             }
             PumpEvent::Hotkey(HotkeyAction::EmergencyQuit) => {
+                self.appbar_guard.unregister();
                 tracing::info!("Emergency quit hotkey (Ctrl+Shift+Alt+Q) triggered");
                 return Ok(false);
             }
@@ -3248,6 +3591,7 @@ impl ShellApp {
                     }
                     DockAction::QuitShell => {
                         dock::emergency_restore_windows_taskbar();
+                        self.appbar_guard.unregister();
                         self.tray.remove();
                         tracing::info!("Quit lyco-shell triggered from Bottom Dock context menu");
                         return Ok(false);
@@ -3262,9 +3606,39 @@ impl ShellApp {
                     self.on_dock_preview_window_selected(target_hwnd, last_frame_time)?;
                 }
             }
+            PumpEvent::AppBar(appbar_event) => match appbar_event {
+                AppBarEvent::PosChanged => {
+                    if self.visibility_mode == VisibilityMode::AlwaysVisible {
+                        let mon_rect = OverlayPlacement::for_primary_work_area()
+                            .map(|p| p.monitor_rect)
+                            .unwrap_or_else(|_| self.window.placement().monitor_rect);
+                        let _ = self
+                            .appbar_guard
+                            .update_pos(mon_rect, DOCK_APPBAR_HEIGHT_PX);
+                    }
+                    if self.controller.state() == OverlayState::Hidden {
+                        let _ = self.sync_work_area_while_hidden();
+                    }
+                }
+                AppBarEvent::FullscreenApp(is_fs) => {
+                    self.fullscreen_active = is_fs;
+                    self.update_dock_visibility();
+                }
+                AppBarEvent::WorkAreaChanged => {
+                    if self.controller.state() == OverlayState::Hidden {
+                        let _ = self.sync_work_area_while_hidden();
+                    }
+                }
+                AppBarEvent::NotchPollTick | AppBarEvent::ForegroundOrLocationChanged => {
+                    self.update_dock_visibility();
+                }
+            },
             PumpEvent::Tray(tray_event) => match tray_event {
                 TrayEvent::ContextMenu => {
-                    match self.tray.show_context_menu(self.dock.is_dock_enabled()) {
+                    match self
+                        .tray
+                        .show_context_menu(self.dock.is_dock_enabled(), self.visibility_mode)
+                    {
                         TrayAction::OpenSettings => {
                             tray::launch_settings_app();
                         }
@@ -3277,8 +3651,12 @@ impl ShellApp {
                         TrayAction::UnstuckWindows => {
                             self.unstuck_all_windows();
                         }
+                        TrayAction::SetVisibilityMode(mode) => {
+                            self.set_visibility_mode(mode);
+                        }
                         TrayAction::Quit => {
                             tracing::info!("Quit lyco-shell triggered from System Tray menu");
+                            self.appbar_guard.unregister();
                             self.tray.remove();
                             return Ok(false);
                         }
@@ -4278,12 +4656,15 @@ impl ShellApp {
                     right: target_rect_px.right + work.left,
                     bottom: target_rect_px.bottom + work.top,
                 };
-                if let Some((w, h, bgra)) =
-                    crate::win32::renderer::capture_screen_rect_bgra(screen_capture_rect)
-                {
-                    let _ = self
-                        .renderer
-                        .render_freeze_frame(target_rect_px, w, h, &bgra, true)?;
+                let render_res = crate::win32::renderer::with_captured_screen_rect_bgra(
+                    screen_capture_rect,
+                    |w, h, bgra| {
+                        self.renderer
+                            .render_freeze_frame(target_rect_px, w, h, bgra, true)
+                    },
+                );
+                if let Some(res) = render_res {
+                    let _ = res?;
                     self.clear_cards_and_thumbnails();
                     let _ = self.staged_windows.unstage(target_hwnd);
                     let _ = activate_window(target_hwnd, self.window.hwnd());
@@ -4472,12 +4853,13 @@ impl ShellApp {
 
     fn open_overview_session(
         &mut self,
-        sync_work_area: bool,
+        _sync_work_area: bool,
         last_frame_time: &mut Option<Instant>,
     ) -> Result<(), String> {
-        if sync_work_area {
-            self.sync_work_area_while_hidden()?;
-        }
+        // Overview always spans the full monitor (`rcMonitor`) so it is never clipped at the
+        // bottom when the bottom-edge dock AppBar (`AlwaysVisible`) shrinks `rcWork`.
+        self.sync_full_monitor_for_overview()?;
+        self.dock.set_overview_active(true);
         self.renderer.refresh_wallpaper_cache();
 
         self.dual_swap = None;
@@ -5094,6 +5476,8 @@ impl ShellApp {
         self.clear_cards_and_thumbnails();
         self.controller.reset_to_hidden_immediate();
         self.last_pointer_dip = None;
+        let _ = self.sync_work_area_while_hidden();
+        self.dock.set_overview_active(false);
         let _ = self.renderer.render_frame(0.0, &[], &[], None, None, false)?;
         Ok(())
     }
@@ -5352,6 +5736,8 @@ impl ShellApp {
         self.clear_cards_and_thumbnails();
         self.captured_outgoing = None;
         self.last_pointer_dip = None;
+        let _ = self.sync_work_area_while_hidden();
+        self.dock.set_overview_active(false);
 
         let _ = self.renderer.render_frame(0.0, &[], &[], None, None, false)?;
 
@@ -5471,9 +5857,9 @@ impl ShellApp {
         }
     }
 
-    fn sync_work_area_while_hidden(&mut self) -> Result<(), String> {
-        if let Ok(primary_work) = OverlayPlacement::for_primary_work_area() {
-            if self.window.sync_work_area_while_hidden(primary_work)? {
+    fn sync_full_monitor_for_overview(&mut self) -> Result<(), String> {
+        if let Ok(full_mon) = OverlayPlacement::for_primary_monitor() {
+            if self.window.sync_work_area_while_hidden(full_mon)? {
                 let pl = self.window.placement();
                 self.renderer
                     .resize_with_dpi(pl.width_px, pl.height_px, pl.dpi)?;
@@ -5483,6 +5869,23 @@ impl ShellApp {
             self.renderer.viewport_width_dip(),
             self.renderer.viewport_height_dip(),
         );
+        self.update_strip_safe_bottom_margin();
+        Ok(())
+    }
+
+    fn sync_work_area_while_hidden(&mut self) -> Result<(), String> {
+        if let Ok(full_mon) = OverlayPlacement::for_primary_monitor() {
+            if self.window.sync_work_area_while_hidden(full_mon)? {
+                let pl = self.window.placement();
+                self.renderer
+                    .resize_with_dpi(pl.width_px, pl.height_px, pl.dpi)?;
+            }
+        }
+        self.controller.set_viewport_size_dip(
+            self.renderer.viewport_width_dip(),
+            self.renderer.viewport_height_dip(),
+        );
+        self.update_strip_safe_bottom_margin();
         Ok(())
     }
 

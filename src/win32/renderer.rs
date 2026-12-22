@@ -10,20 +10,20 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
-    D2D1_PIXEL_FORMAT,
+    D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE,
     D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_ROUNDED_RECT,
-    ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1DeviceContext, ID2D1Image, ID2D1SolidColorBrush,
-    ID2D1StrokeStyle,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, ID2D1Bitmap1, ID2D1BitmapBrush1,
+    ID2D1DeviceContext, ID2D1Image, ID2D1LinearGradientBrush, ID2D1RenderTarget,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HGDIOBJ, ROP_CODE, ReleaseDC, SRCCOPY,
-    SelectObject,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::Graphics::DirectComposition::{IDCompositionTarget, IDCompositionVisual};
 use windows::Win32::Graphics::DirectWrite::{
@@ -87,14 +87,22 @@ pub const TITLE_PILL_HEIGHT_DIP: f32 = 22.0;
 const TITLE_PILL_CORNER_RADIUS_DIP: f32 = 6.0;
 
 /// Dock magnification constants at `emphasis = 1.0`.
-pub const EMPHASIS_SCALE_GAIN: f32 = 0.10; // 1.00x -> 1.10x
-pub const EMPHASIS_SHIFT_X_DIP: f32 = 12.0; // +12.0 DIP rightward pop (`+3.84` ~ `+4.0` at 0.32)
+pub const EMPHASIS_SCALE_GAIN: f32 = 0.20; // 1.00x -> 1.20x (~+9% over prior 1.10x)
+pub const EMPHASIS_SHIFT_X_DIP: f32 = 24.0; // +24.0 DIP rightward pop so selected card stands out clearly
 
 /// Total horizontal travel distance in DIPs so magnified thumbnails + shadows clear the left edge at `0.0`.
 pub const SLIDE_TRAVEL_X_DIP: f32 = 360.0;
 
+/// Horizontal dark gradient scrim drawn behind the left app-switcher strip (`BackdropStyle` ready).
+pub const STRIP_SCRIM_COLOR_R: f32 = 0.0;
+pub const STRIP_SCRIM_COLOR_G: f32 = 0.0;
+pub const STRIP_SCRIM_COLOR_B: f32 = 0.0;
+pub const STRIP_SCRIM_PEAK_ALPHA: f32 = 0.60; // ~153 / 255 at left edge (x = 0)
+pub const STRIP_SCRIM_WIDTH_FRAC: f32 = 0.32; // fades smoothly to 0 alpha at 32% of screen width
+
 const THUMB_SHADOW_RADIUS_DIP: f32 = 2.0;
 const THUMB_ACTIVE_BORDER_STROKE_DIP: f32 = 1.25;
+const THUMB_SELECTED_BORDER_STROKE_DIP: f32 = 2.0;
 const FALLBACK_BOX_RADIUS_DIP: f32 = 4.0;
 const SHADOW_CULL_MARGIN_DIP: f32 = 24.0;
 const MAX_DRAW_ORDER_SLOTS: usize = 32;
@@ -450,6 +458,7 @@ pub struct GpuRenderer {
     wallpaper_bitmap: Option<ID2D1Bitmap1>,
     wallpaper_path: Option<String>,
     scrim_brush: ID2D1SolidColorBrush,
+    strip_scrim_brush: ID2D1LinearGradientBrush,
     shadow_brush: ID2D1SolidColorBrush,
     fallback_fill_brush: ID2D1SolidColorBrush,
     thumb_border_brush: ID2D1SolidColorBrush,
@@ -577,6 +586,7 @@ impl GpuRenderer {
                 a: 0.80,
             },
         )?;
+        let strip_scrim_brush = create_strip_scrim_gradient_brush(&d2d_context)?;
         let shadow_brush = create_brush(
             &d2d_context,
             D2D1_COLOR_F {
@@ -663,6 +673,7 @@ impl GpuRenderer {
             wallpaper_bitmap: None,
             wallpaper_path: None,
             scrim_brush,
+            strip_scrim_brush,
             shadow_brush,
             fallback_fill_brush,
             thumb_border_brush,
@@ -859,13 +870,20 @@ impl GpuRenderer {
         }
         let draw_order = &mut draw_order_buf[..draw_count];
         draw_order.sort_unstable_by(|&a, &b| {
-            let a_focus = focus_index == Some(a);
-            let b_focus = focus_index == Some(b);
-            match a_focus.cmp(&b_focus) {
-                Ordering::Equal => layouts[a]
-                    .emphasis
-                    .partial_cmp(&layouts[b].emphasis)
-                    .unwrap_or(Ordering::Equal),
+            let a_sel = selected_index == Some(a);
+            let b_sel = selected_index == Some(b);
+            match a_sel.cmp(&b_sel) {
+                Ordering::Equal => {
+                    let a_focus = focus_index == Some(a);
+                    let b_focus = focus_index == Some(b);
+                    match a_focus.cmp(&b_focus) {
+                        Ordering::Equal => layouts[a]
+                            .emphasis
+                            .partial_cmp(&layouts[b].emphasis)
+                            .unwrap_or(Ordering::Equal),
+                        ord => ord,
+                    }
+                }
                 ord => ord,
             }
         });
@@ -878,6 +896,7 @@ impl GpuRenderer {
             self.d2d_context.Clear(Some(&clear_transparent));
 
             if slide_alpha > 0.001 {
+                self.draw_left_strip_scrim(overlay_h_dip, slide_alpha);
                 set_d2d_translation(&self.d2d_context, slide_offset_x_dip, 0.0);
 
                 if cards.is_empty() && slide_offset_x_dip > -SLIDE_TRAVEL_X_DIP + 4.0 {
@@ -1208,6 +1227,7 @@ impl GpuRenderer {
             self.d2d_context.Clear(Some(&clear_transparent));
 
             if strip_a > 0.001 && count > 0 {
+                self.draw_left_strip_scrim(overlay_h_dip, strip_a);
                 let mut draw_order_buf = [0usize; MAX_DRAW_ORDER_SLOTS];
                 let mut draw_count = 0usize;
                 for idx in 0..count {
@@ -1226,13 +1246,20 @@ impl GpuRenderer {
                 }
                 let draw_order = &mut draw_order_buf[..draw_count];
                 draw_order.sort_unstable_by(|&a, &b| {
-                    let a_focus = focus_index == Some(a);
-                    let b_focus = focus_index == Some(b);
-                    match a_focus.cmp(&b_focus) {
-                        Ordering::Equal => strip_layouts[a]
-                            .emphasis
-                            .partial_cmp(&strip_layouts[b].emphasis)
-                            .unwrap_or(Ordering::Equal),
+                    let a_sel = selected_index == Some(a);
+                    let b_sel = selected_index == Some(b);
+                    match a_sel.cmp(&b_sel) {
+                        Ordering::Equal => {
+                            let a_focus = focus_index == Some(a);
+                            let b_focus = focus_index == Some(b);
+                            match a_focus.cmp(&b_focus) {
+                                Ordering::Equal => strip_layouts[a]
+                                    .emphasis
+                                    .partial_cmp(&strip_layouts[b].emphasis)
+                                    .unwrap_or(Ordering::Equal),
+                                ord => ord,
+                            }
+                        }
                         ord => ord,
                     }
                 });
@@ -2267,6 +2294,39 @@ impl GpuRenderer {
         }
     }
 
+    /// Draws the horizontal ease-out dark scrim behind the left switcher strip
+    /// (`x = 0` at `STRIP_SCRIM_PEAK_ALPHA * alpha` fading to `0` at `STRIP_SCRIM_WIDTH_FRAC`).
+    unsafe fn draw_left_strip_scrim(&self, overlay_h_dip: f32, alpha: f32) {
+        let a = alpha.clamp(0.0, 1.0);
+        if a <= 0.001 {
+            return;
+        }
+        let scale = (self.dpi as f32) / 96.0;
+        let overlay_w_dip = (self.width_px as f32) / scale;
+        let scrim_w_dip = (overlay_w_dip * STRIP_SCRIM_WIDTH_FRAC).max(1.0);
+
+        let mut start = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES::default().startPoint;
+        start.x = 0.0;
+        start.y = 0.0;
+        let mut end = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES::default().endPoint;
+        end.x = scrim_w_dip;
+        end.y = 0.0;
+
+        let scrim_rect = D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: scrim_w_dip,
+            bottom: overlay_h_dip,
+        };
+        unsafe {
+            self.strip_scrim_brush.SetStartPoint(start);
+            self.strip_scrim_brush.SetEndPoint(end);
+            self.strip_scrim_brush.SetOpacity(a);
+            self.d2d_context
+                .FillRectangle(&scrim_rect, &self.strip_scrim_brush);
+        }
+    }
+
     unsafe fn draw_floating_preview_item(
         &self,
         card: &SwitcherCard,
@@ -2315,9 +2375,10 @@ impl GpuRenderer {
                 );
             }
 
-            // 3. No border on unselected resting items; draw a crisp hairline border (`1.25 DIP`,
-            //    up to `rgba(255, 255, 255, 0.55)` at focus) hugging the outside edge of `thumb_rect`
-            //    so DWM's live thumbnail never occludes the border.
+            // 3. No border on unselected resting items; draw a crisp white border (`2.0 DIP` when
+            //    selected, `1.25 DIP` for emphasized neighbors; up to `rgba(255, 255, 255, 0.90)`
+            //    at focus) hugging the outside edge of `thumb_rect` so DWM's live thumbnail never
+            //    occludes the border.
             if let Some(border_alpha) = compute_active_thumb_border_alpha(is_selected, e) {
                 self.thumb_border_brush.SetColor(&D2D1_COLOR_F {
                     r: 1.0,
@@ -2325,7 +2386,12 @@ impl GpuRenderer {
                     b: 1.0,
                     a: (border_alpha * slide_alpha).clamp(0.0, 1.0),
                 });
-                let outset = THUMB_ACTIVE_BORDER_STROKE_DIP * 0.5;
+                let stroke = if is_selected {
+                    THUMB_SELECTED_BORDER_STROKE_DIP
+                } else {
+                    THUMB_ACTIVE_BORDER_STROKE_DIP
+                };
+                let outset = stroke * 0.5;
                 let border_rounded = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: thumb_rect.left - outset,
@@ -2339,7 +2405,7 @@ impl GpuRenderer {
                 self.d2d_context.DrawRoundedRectangle(
                     &border_rounded,
                     &self.thumb_border_brush,
-                    THUMB_ACTIVE_BORDER_STROKE_DIP,
+                    stroke,
                     None::<&ID2D1StrokeStyle>,
                 );
             }
@@ -2746,16 +2812,16 @@ pub fn compute_dual_swap_scrim_alpha(t: f32) -> f32 {
 }
 
 /// Returns `None` for unselected resting thumbnails (`!is_selected && emphasis <= 0.1`),
-/// or a crisp hairline border opacity up to `0.55` when selected or actively emphasized.
+/// or a crisp white border opacity up to `0.90` when selected or actively emphasized.
 #[inline]
 pub fn compute_active_thumb_border_alpha(is_selected: bool, emphasis: f32) -> Option<f32> {
     let e = emphasis.clamp(0.0, 1.0);
     if !is_selected && e <= 0.1 {
         return None;
     }
-    let effective = if is_selected { e.max(0.45) } else { e };
+    let effective = if is_selected { e.max(0.65) } else { e };
     let t = ((effective - 0.1) / 0.9).clamp(0.0, 1.0);
-    Some(0.18 + (0.55 - 0.18) * t)
+    Some(0.22 + (0.90 - 0.22) * t)
 }
 
 /// Converts a floating `thumb_rect` in untranslated DIPs + GPU spring X-offset (in DIPs)
@@ -3227,8 +3293,12 @@ fn create_target_bitmap(
 }
 
 /// Captures the currently composited screen pixels inside `rect` (in physical screen coordinates)
-/// as a top-down 32-bit BGRA buffer `(width, height, bgra)` via GDI `BitBlt(SRCCOPY | CAPTUREBLT)`.
-pub fn capture_screen_rect_bgra(rect: RECT) -> Option<(u32, u32, Vec<u8>)> {
+/// as a top-down 32-bit BGRA slice via GDI `BitBlt(SRCCOPY)` and passes it directly to `f`
+/// with zero heap allocation/copy before releasing all GDI handles.
+pub fn with_captured_screen_rect_bgra<R>(
+    rect: RECT,
+    f: impl FnOnce(u32, u32, &[u8]) -> R,
+) -> Option<R> {
     let width = rect.right - rect.left;
     let height = rect.bottom - rect.top;
     if width <= 0 || height <= 0 {
@@ -3297,7 +3367,7 @@ pub fn capture_screen_rect_bgra(rect: RECT) -> Option<(u32, u32, Vec<u8>)> {
     };
 
     let prev_obj = unsafe { SelectObject(mem_dc, HGDIOBJ(hbitmap.0)) };
-    let captured = if !prev_obj.is_invalid()
+    let result = if !prev_obj.is_invalid()
         && unsafe {
             BitBlt(
                 mem_dc,
@@ -3308,7 +3378,7 @@ pub fn capture_screen_rect_bgra(rect: RECT) -> Option<(u32, u32, Vec<u8>)> {
                 Some(screen_dc),
                 rect.left,
                 rect.top,
-                ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0),
+                SRCCOPY,
             )
         }
         .is_ok()
@@ -3316,7 +3386,7 @@ pub fn capture_screen_rect_bgra(rect: RECT) -> Option<(u32, u32, Vec<u8>)> {
         // SAFETY: `bits_ptr` points to a valid top-down 32-bit DIB buffer of `byte_len` bytes
         // owned by `hbitmap` until `DeleteObject` is called below.
         let slice = unsafe { std::slice::from_raw_parts(bits_ptr.cast::<u8>(), byte_len) };
-        Some((width as u32, height as u32, slice.to_vec()))
+        Some(f(width as u32, height as u32, slice))
     } else {
         None
     };
@@ -3330,7 +3400,69 @@ pub fn capture_screen_rect_bgra(rect: RECT) -> Option<(u32, u32, Vec<u8>)> {
         let _ = ReleaseDC(None, screen_dc);
     }
 
-    captured
+    result
+}
+
+fn create_strip_scrim_gradient_brush(
+    d2d_context: &ID2D1DeviceContext,
+) -> Result<ID2D1LinearGradientBrush, String> {
+    let stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: D2D1_COLOR_F {
+                r: STRIP_SCRIM_COLOR_R,
+                g: STRIP_SCRIM_COLOR_G,
+                b: STRIP_SCRIM_COLOR_B,
+                a: STRIP_SCRIM_PEAK_ALPHA,
+            },
+        },
+        D2D1_GRADIENT_STOP {
+            position: 0.38,
+            color: D2D1_COLOR_F {
+                r: STRIP_SCRIM_COLOR_R,
+                g: STRIP_SCRIM_COLOR_G,
+                b: STRIP_SCRIM_COLOR_B,
+                a: STRIP_SCRIM_PEAK_ALPHA * 0.62,
+            },
+        },
+        D2D1_GRADIENT_STOP {
+            position: 0.72,
+            color: D2D1_COLOR_F {
+                r: STRIP_SCRIM_COLOR_R,
+                g: STRIP_SCRIM_COLOR_G,
+                b: STRIP_SCRIM_COLOR_B,
+                a: STRIP_SCRIM_PEAK_ALPHA * 0.22,
+            },
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: D2D1_COLOR_F {
+                r: STRIP_SCRIM_COLOR_R,
+                g: STRIP_SCRIM_COLOR_G,
+                b: STRIP_SCRIM_COLOR_B,
+                a: 0.0,
+            },
+        },
+    ];
+
+    let collection = unsafe {
+        ID2D1RenderTarget::CreateGradientStopCollection(
+            d2d_context,
+            &stops,
+            D2D1_GAMMA_2_2,
+            D2D1_EXTEND_MODE_CLAMP,
+        )
+    }
+    .map_err(|err| format!("CreateGradientStopCollection(strip scrim) failed: {err}"))?;
+
+    let mut props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES::default();
+    props.startPoint.x = 0.0;
+    props.startPoint.y = 0.0;
+    props.endPoint.x = 360.0;
+    props.endPoint.y = 0.0;
+
+    unsafe { d2d_context.CreateLinearGradientBrush(&props, None, &collection) }
+        .map_err(|err| format!("CreateLinearGradientBrush(strip scrim) failed: {err}"))
 }
 
 fn create_brush(
@@ -3374,13 +3506,13 @@ mod tests {
         assert_eq!(compute_active_thumb_border_alpha(false, 0.1), None);
 
         let focused = compute_active_thumb_border_alpha(false, 1.0).unwrap();
-        assert!((focused - 0.55).abs() < 1e-6);
+        assert!((focused - 0.90).abs() < 1e-6);
 
         let selected_rest = compute_active_thumb_border_alpha(true, 0.0);
         assert!(selected_rest.is_some());
 
         let neighbor = compute_active_thumb_border_alpha(false, 0.32).unwrap();
-        assert!(neighbor > 0.18 && neighbor < 0.55);
+        assert!(neighbor > 0.22 && neighbor < 0.90);
     }
 
     #[test]

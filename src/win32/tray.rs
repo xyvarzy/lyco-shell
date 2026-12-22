@@ -20,6 +20,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
+use crate::win32::appbar::VisibilityMode;
+
 const TRAY_CLASS_NAME: PCWSTR = w!("LycoShellSystemTrayWindow");
 const APP_ICON_RESOURCE_ID: usize = 1;
 const TRAY_ICON_RESOURCE_ID: usize = 2;
@@ -32,6 +34,9 @@ const CMD_OPEN_SETTINGS: usize = 1;
 const CMD_SHOW_DOCK: usize = 2;
 const CMD_UNSTUCK_WINDOWS: usize = 3;
 const CMD_QUIT: usize = 4;
+const CMD_VIS_ALWAYS_VISIBLE: usize = 5;
+const CMD_VIS_AUTO_HIDE_ON_MAXIMIZE: usize = 6;
+const CMD_VIS_AUTO_HIDE: usize = 7;
 
 static REGISTER_TRAY_CLASS_ONCE: Once = Once::new();
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
@@ -55,6 +60,7 @@ pub enum TrayAction {
     OpenSettings,
     ToggleDock,
     UnstuckWindows,
+    SetVisibilityMode(VisibilityMode),
     Quit,
 }
 
@@ -225,7 +231,11 @@ impl SystemTray {
 
     /// Displays the Win32 right-click popup menu at the current cursor position and returns
     /// the selected [`TrayAction`].
-    pub fn show_context_menu(&self, dock_enabled: bool) -> TrayAction {
+    pub fn show_context_menu(
+        &self,
+        dock_enabled: bool,
+        visibility_mode: VisibilityMode,
+    ) -> TrayAction {
         let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
             return TrayAction::None;
         };
@@ -233,6 +243,24 @@ impl SystemTray {
 
         let show_dock_flags = MF_STRING
             | if dock_enabled {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+        let vis_always_flags = MF_STRING
+            | if visibility_mode == VisibilityMode::AlwaysVisible {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+        let vis_max_flags = MF_STRING
+            | if visibility_mode == VisibilityMode::AutoHideOnMaximize {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+        let vis_auto_flags = MF_STRING
+            | if visibility_mode == VisibilityMode::AutoHide {
                 MF_CHECKED
             } else {
                 MF_UNCHECKED
@@ -247,6 +275,20 @@ impl SystemTray {
                 CMD_UNSTUCK_WINDOWS,
                 w!("Unstuck Windows"),
             );
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(
+                hmenu,
+                vis_always_flags,
+                CMD_VIS_ALWAYS_VISIBLE,
+                w!("Always Visible"),
+            );
+            let _ = AppendMenuW(
+                hmenu,
+                vis_max_flags,
+                CMD_VIS_AUTO_HIDE_ON_MAXIMIZE,
+                w!("Auto-Hide on Maximize"),
+            );
+            let _ = AppendMenuW(hmenu, vis_auto_flags, CMD_VIS_AUTO_HIDE, w!("Auto-Hide"));
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_QUIT, w!("Quit"));
         }
@@ -274,6 +316,13 @@ impl SystemTray {
             CMD_OPEN_SETTINGS => TrayAction::OpenSettings,
             CMD_SHOW_DOCK => TrayAction::ToggleDock,
             CMD_UNSTUCK_WINDOWS => TrayAction::UnstuckWindows,
+            CMD_VIS_ALWAYS_VISIBLE => {
+                TrayAction::SetVisibilityMode(VisibilityMode::AlwaysVisible)
+            }
+            CMD_VIS_AUTO_HIDE_ON_MAXIMIZE => {
+                TrayAction::SetVisibilityMode(VisibilityMode::AutoHideOnMaximize)
+            }
+            CMD_VIS_AUTO_HIDE => TrayAction::SetVisibilityMode(VisibilityMode::AutoHide),
             CMD_QUIT => TrayAction::Quit,
             _ => TrayAction::None,
         }

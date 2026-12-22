@@ -1,3 +1,4 @@
+pub mod appbar;
 pub mod desktops;
 pub mod dock;
 pub mod dock_preview;
@@ -25,7 +26,7 @@ use self::dock_preview::DockPreviewEvent;
 use self::hotkey::HotkeyAction;
 use self::keyboard_hook::SwitcherEvent;
 use self::tray::TrayEvent;
-use self::window::MouseEvent;
+use self::window::{AppBarEvent, MouseEvent};
 
 /// Activates `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` for crisp multi-monitor rendering.
 pub fn enable_per_monitor_dpi_v2() {
@@ -90,6 +91,8 @@ pub enum PumpEvent {
     DockPreview(DockPreviewEvent),
     /// A System Tray icon interaction arrived from the Windows Notification Area.
     Tray(TrayEvent),
+    /// A top-edge AppBar / notch visibility notification (`WM_APPBAR_CALLBACK`, `SPI_SETWORKAREA`, poll).
+    AppBar(AppBarEvent),
     /// `WM_QUIT` or fatal `GetMessageW` error signaled exit.
     Quit,
 }
@@ -99,6 +102,9 @@ pub enum PumpEvent {
 pub fn wait_and_dispatch_one() -> PumpEvent {
     if let Some(mouse_ev) = window::pop_pending_mouse_event() {
         return PumpEvent::Mouse(mouse_ev);
+    }
+    if let Some(appbar_ev) = window::pop_pending_appbar_event() {
+        return PumpEvent::AppBar(appbar_ev);
     }
     if let Some(dock_ev) = dock::pop_pending_event() {
         return PumpEvent::Dock(dock_ev);
@@ -128,6 +134,9 @@ pub fn wait_and_dispatch_one() -> PumpEvent {
 pub fn poll_and_dispatch_one() -> Option<PumpEvent> {
     if let Some(mouse_ev) = window::pop_pending_mouse_event() {
         return Some(PumpEvent::Mouse(mouse_ev));
+    }
+    if let Some(appbar_ev) = window::pop_pending_appbar_event() {
+        return Some(PumpEvent::AppBar(appbar_ev));
     }
     if let Some(dock_ev) = dock::pop_pending_event() {
         return Some(PumpEvent::Dock(dock_ev));
@@ -172,6 +181,9 @@ fn handle_fetched_message(msg: &MSG) -> PumpEvent {
 
     if let Some(mouse_ev) = window::pop_pending_mouse_event() {
         return PumpEvent::Mouse(mouse_ev);
+    }
+    if let Some(appbar_ev) = window::pop_pending_appbar_event() {
+        return PumpEvent::AppBar(appbar_ev);
     }
     if let Some(dock_ev) = dock::pop_pending_event() {
         return PumpEvent::Dock(dock_ev);

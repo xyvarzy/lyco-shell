@@ -14,13 +14,15 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
+use windows::Win32::UI::Shell::{ABN_FULLSCREENAPP, ABN_POSCHANGED};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow, HWND_TOPMOST, IDC_ARROW,
-    LoadCursorW, MA_NOACTIVATE, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow, WM_CLOSE,
-    WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_PAINT, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    KillTimer, LoadCursorW, MA_NOACTIVATE, PostQuitMessage, RegisterClassExW, SPI_SETWORKAREA,
+    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SetWindowPos, ShowWindow, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETTINGCHANGE, WM_TIMER,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -30,10 +32,28 @@ use crate::win32::keyboard_hook::{
 
 const OVERLAY_CLASS_NAME: PCWSTR = w!("LycoShellOverlayWindow");
 
+/// Custom Win32 callback message registered with `SHAppBarMessage(ABM_NEW)`.
+pub const WM_APPBAR_CALLBACK: u32 = WM_APP + 20;
+
+/// Lightweight 50 ms timer used to poll `GetForegroundWindow` & `GetCursorPos` for top-edge
+/// notch visibility ONLY when `VisibilityMode != AlwaysVisible`.
+pub const TIMER_ID_NOTCH_POLL: usize = 30;
+pub const NOTCH_POLL_INTERVAL_MS: u32 = 50;
+
 /// Standard Win32 `WM_MOUSELEAVE` message constant (`0x02A3`, emitted by `TrackMouseEvent(TME_LEAVE)`).
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 
 static REGISTER_CLASS_ONCE: Once = Once::new();
+
+/// AppBar / top-edge notch visibility notifications forwarded from `overlay_wnd_proc` and WinEvent hooks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppBarEvent {
+    PosChanged,
+    FullscreenApp(bool),
+    WorkAreaChanged,
+    NotchPollTick,
+    ForegroundOrLocationChanged,
+}
 
 /// Pointer and scroll events captured by `overlay_wnd_proc` in physical client pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +72,39 @@ struct ThreadMouseState {
 
 thread_local! {
     static MOUSE_STATE: RefCell<ThreadMouseState> = RefCell::new(ThreadMouseState::default());
+    static APPBAR_EVENTS: RefCell<VecDeque<AppBarEvent>> = RefCell::new(VecDeque::new());
+}
+
+/// Pops the next queued [`AppBarEvent`] recorded by `overlay_wnd_proc` or `SetWinEventHook`.
+pub fn pop_pending_appbar_event() -> Option<AppBarEvent> {
+    APPBAR_EVENTS.with(|cell| cell.borrow_mut().pop_front())
+}
+
+/// Signals `ShellApp` from `EVENT_SYSTEM_FOREGROUND` / `EVENT_OBJECT_LOCATIONCHANGE` to
+/// re-evaluate top-edge notch visibility.
+pub fn notify_appbar_foreground_changed() {
+    push_appbar_event(AppBarEvent::ForegroundOrLocationChanged);
+}
+
+fn push_appbar_event(event: AppBarEvent) {
+    APPBAR_EVENTS.with(|cell| {
+        let mut q = cell.borrow_mut();
+        let coalesce = match (q.back(), event) {
+            (Some(AppBarEvent::PosChanged), AppBarEvent::PosChanged) => true,
+            (Some(AppBarEvent::WorkAreaChanged), AppBarEvent::WorkAreaChanged) => true,
+            (Some(AppBarEvent::NotchPollTick), AppBarEvent::NotchPollTick) => true,
+            (
+                Some(AppBarEvent::ForegroundOrLocationChanged),
+                AppBarEvent::ForegroundOrLocationChanged,
+            ) => true,
+            (Some(AppBarEvent::FullscreenApp(_)), AppBarEvent::FullscreenApp(_)) => true,
+            _ => false,
+        };
+        if coalesce {
+            q.pop_back();
+        }
+        q.push_back(event);
+    });
 }
 
 /// Pops the next queued [`MouseEvent`] recorded by `overlay_wnd_proc`.
@@ -91,6 +144,7 @@ pub struct OverlayPlacement {
     pub width_px: u32,
     pub height_px: u32,
     pub dpi: u32,
+    pub monitor_rect: RECT,
     pub monitor_work_rect: RECT,
 }
 
@@ -129,7 +183,49 @@ impl OverlayPlacement {
             width_px: work_width,
             height_px: work_height,
             dpi,
+            monitor_rect: monitor_info.rcMonitor,
             monitor_work_rect: work,
+        })
+    }
+
+    /// Queries the primary monitor's FULL rectangle (`MONITORINFO::rcMonitor`) and effective DPI.
+    /// Used while Overview is active so Overview fills edge-to-edge even when an AppBar reserves
+    /// space at the bottom (`AlwaysVisible`).
+    pub fn for_primary_monitor() -> Result<Self, String> {
+        let hmon = primary_monitor_handle();
+
+        let mut monitor_info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `monitor_info` is properly sized and initialized on stack.
+        if !unsafe { GetMonitorInfoW(hmon, &mut monitor_info) }.as_bool() {
+            return Err("GetMonitorInfoW failed for primary monitor".to_owned());
+        }
+
+        let mut dpi_x: u32 = 96;
+        let mut dpi_y: u32 = 96;
+        // SAFETY: `dpi_x` and `dpi_y` are valid writable out-pointers.
+        if let Err(err) =
+            unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }
+        {
+            tracing::warn!(error = %err, "GetDpiForMonitor failed; falling back to 96 DPI");
+            dpi_x = 96;
+        }
+        let dpi = dpi_x.max(48);
+
+        let mon = monitor_info.rcMonitor;
+        let mon_width = (mon.right - mon.left).max(1) as u32;
+        let mon_height = (mon.bottom - mon.top).max(1) as u32;
+
+        Ok(Self {
+            x: mon.left,
+            y: mon.top,
+            width_px: mon_width,
+            height_px: mon_height,
+            dpi,
+            monitor_rect: mon,
+            monitor_work_rect: mon,
         })
     }
 }
@@ -313,7 +409,11 @@ impl OverlayWindow {
 impl Drop for OverlayWindow {
     fn drop(&mut self) {
         reset_mouse_tracking_state();
+        APPBAR_EVENTS.with(|cell| cell.borrow_mut().clear());
         if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_ID_NOTCH_POLL);
+            }
             // SAFETY: `OverlayWindow` uniquely owns `self.hwnd`.
             if let Err(err) = unsafe { DestroyWindow(self.hwnd) } {
                 tracing::warn!(error = %err, "DestroyWindow returned an error during cleanup");
@@ -408,6 +508,26 @@ unsafe extern "system" fn overlay_wnd_proc(
             LRESULT(0)
         }
         WM_APP_ALTTAB_STEP | WM_APP_ALTTAB_COMMIT | WM_APP_ALTTAB_CANCEL => LRESULT(0),
+        WM_APPBAR_CALLBACK => {
+            match wparam.0 as u32 {
+                ABN_POSCHANGED => push_appbar_event(AppBarEvent::PosChanged),
+                ABN_FULLSCREENAPP => push_appbar_event(AppBarEvent::FullscreenApp(lparam.0 != 0)),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            if wparam.0 == SPI_SETWORKAREA.0 as usize {
+                push_appbar_event(AppBarEvent::WorkAreaChanged);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_ID_NOTCH_POLL {
+                push_appbar_event(AppBarEvent::NotchPollTick);
+            }
+            LRESULT(0)
+        }
         WM_CLOSE => {
             // Request clean loop shutdown; `OverlayWindow::drop` owns `DestroyWindow`.
             // SAFETY: Posts `WM_QUIT` to the current UI thread message queue.
