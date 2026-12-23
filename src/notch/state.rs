@@ -2,10 +2,12 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
-use super::config::{LYRICS_OFFSET_MAX_MS, LYRICS_OFFSET_MIN_MS, NotchConfig};
+use super::config::{
+    BatteryDisplayMode, CompactDateFormat, LYRICS_OFFSET_MAX_MS, LYRICS_OFFSET_MIN_MS, NotchConfig,
+};
 use super::fullscreen::WindowOcclusion;
 use super::lyrics::{LyricsStatus, LyricsUpdate, active_line_index};
-use super::providers::{DEFAULT_SPECTRUM_ACCENT_RGB, MediaSnapshot};
+use super::providers::{BatterySnapshot, DEFAULT_SPECTRUM_ACCENT_RGB, MediaSnapshot};
 
 /// Soft critically damped spring (`zeta = 1.0`, `c = 2 * sqrt(k)`) tuned for silky 144Hz
 /// hover transitions: light takeoff, smooth deceleration, zero harsh snap or overshoot.
@@ -19,6 +21,25 @@ const SPECTRUM_SPEED_RAD_PER_SEC: f32 = 5.5;
 /// Duration (seconds) of the cubic ease-out lyric transition (crossfade in `LyricsSingle`,
 /// slide-up in `LyricsSplit`).
 pub const LYRIC_ANIM_DURATION_SECS: f32 = 0.25;
+
+/// Panic-free float clamp that handles inverted bounds (`min > max`) and `NaN` safely.
+#[inline]
+fn safe_clamp_f32(value: f32, min: f32, max: f32) -> f32 {
+    if !min.is_finite() || !max.is_finite() {
+        return if value.is_finite() { value } else { 0.0 };
+    }
+    let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
+    if !value.is_finite() {
+        return lo;
+    }
+    if value < lo {
+        lo
+    } else if value > hi {
+        hi
+    } else {
+        value
+    }
+}
 
 /// Cubic ease-out curve (`0.0..=1.0 -> 0.0..=1.0`) for lyric fade & slide-up transitions.
 #[inline]
@@ -42,15 +63,38 @@ pub const PEEK_OPACITY: f32 = 0.35;
 /// Minimum hit-zone height (in DIPs) for the fullscreen peek handle so hover-to-reveal is easy.
 pub const PEEK_HIT_HEIGHT_DIP: f32 = 6.0;
 
+/// Locked logical widths for `Compact` (identical between idle and active media)
+/// per `BatteryDisplayMode` when a system battery is present.
+pub const COMPACT_WIDTH_ICON_AND_PERCENT_DIP: f32 = 196.0;
+pub const COMPACT_WIDTH_ICON_ONLY_DIP: f32 = 172.0;
+pub const COMPACT_WIDTH_PERCENT_ONLY_DIP: f32 = 176.0;
+
+/// Top padding (in DIPs) above the status strip inside `MediaExpanded` and `LyricsSplit`
+/// so the top margin matches the bottom card margin symmetrically (floating & non-floating).
+pub const TOP_STATUS_STRIP_TOP_PAD_DIP: f32 = 10.0;
+
+/// Top status strip row height (in DIPs) rendered inside `MediaExpanded` and `LyricsSplit`.
+pub const TOP_STATUS_STRIP_HEIGHT_DIP: f32 = 22.0;
+
+/// Total header height (in DIPs) reserved at the top of `MediaExpanded` and `LyricsSplit`.
+pub const TOP_STATUS_STRIP_TOTAL_DIP: f32 =
+    TOP_STATUS_STRIP_TOP_PAD_DIP + TOP_STATUS_STRIP_HEIGHT_DIP;
+
+/// Extra height (in DIPs) added to `MediaExpanded` to keep top & bottom margins symmetrical.
+pub const EXPANDED_STATUS_STRIP_EXTRA_H_DIP: f32 = 22.0;
+
 /// Logical dimensions for the split media + synced lyrics panel (`NotchMode::LyricsSplit`).
 pub const LYRICS_SPLIT_WIDTH_DIP: f32 = 640.0;
-pub const LYRICS_SPLIT_HEIGHT_DIP: f32 = 180.0;
+pub const LYRICS_SPLIT_HEIGHT_DIP: f32 = 200.0;
 
 /// Maximum logical width for single-line pinned lyrics (`NotchMode::LyricsSingle`), further
 /// clamped to `45%` of the target monitor's logical width.
 pub const LYRICS_SINGLE_MAX_WIDTH_DIP: f32 = 440.0;
 pub const LYRICS_SINGLE_MONITOR_FRACTION: f32 = 0.45;
 const DEFAULT_MONITOR_LOGICAL_WIDTH_DIP: f32 = 1920.0;
+
+/// Vertical detachment offset (in DIPs) below the top bezel when `floating_pill == true`.
+pub const FLOATING_PILL_OFFSET_Y_DIP: f32 = 8.0;
 
 /// Horizontal padding (in DIPs, per side) reserved around the maximum notch width
 /// so top ear curves and spring overshoot are never clipped by the fixed-size HWND.
@@ -60,23 +104,24 @@ pub const CANVAS_PADDING_X_DIP: f32 = 32.0;
 pub const CANVAS_PADDING_BOTTOM_DIP: f32 = 24.0;
 
 /// Returns the fixed logical canvas dimensions `(width_dip, height_dip)` sized for the
-/// largest configured notch state plus overshoot/ear margins.
+/// largest configured notch state plus overshoot/ear/floating-offset margins.
 pub fn canvas_logical_size(cfg: &NotchConfig) -> (f32, f32) {
     let max_w = cfg
         .compact_width
+        .max(COMPACT_WIDTH_ICON_AND_PERCENT_DIP)
         .max(cfg.expanded_width)
         .max(cfg.spotlight_width)
         .max(LYRICS_SPLIT_WIDTH_DIP)
         .max(64.0);
     let max_h = cfg
         .compact_height
-        .max(cfg.expanded_height)
+        .max(cfg.expanded_height + EXPANDED_STATUS_STRIP_EXTRA_H_DIP)
         .max(cfg.spotlight_height)
         .max(LYRICS_SPLIT_HEIGHT_DIP)
         .max(32.0);
     (
         max_w + CANVAS_PADDING_X_DIP * 2.0,
-        max_h + CANVAS_PADDING_BOTTOM_DIP,
+        max_h + FLOATING_PILL_OFFSET_Y_DIP + CANVAS_PADDING_BOTTOM_DIP,
     )
 }
 
@@ -154,13 +199,15 @@ impl ExpandedMediaLayout {
         // prev/next feature paging arrows (`‹` / `›`), and balanced 20/16 px padding in `LyricsSplit`.
         let pad_left = if in_split_pane { 20.0 * s } else { 28.0 * s };
         let pad_right = if in_split_pane { 16.0 * s } else { 28.0 * s };
+        let content_top = pill.top + TOP_STATUS_STRIP_TOTAL_DIP * s;
+        let content_h = (pill.bottom - content_top).max(48.0 * s);
         let art_size = if in_split_pane {
-            (pill.height() - 48.0 * s).clamp(56.0 * s, 88.0 * s)
+            safe_clamp_f32(content_h - 36.0 * s, 56.0 * s, 88.0 * s)
         } else {
-            (pill.height() - 42.0 * s).clamp(56.0 * s, 96.0 * s)
+            safe_clamp_f32(content_h - 30.0 * s, 56.0 * s, 96.0 * s)
         };
         let art_left = pill.left + pad_left;
-        let art_top = pill.top + (pill.height() - art_size) * 0.5;
+        let art_top = content_top + (content_h - art_size) * 0.5;
         let art_rect = PillRect {
             left: art_left,
             top: art_top,
@@ -281,8 +328,9 @@ impl LyricsSplitLayout {
 
         // Exact 50% horizontal split (320px left media / 320px right lyrics on 640px default width).
         let divider_x = pill.left + pill.width() * 0.5;
-        let divider_top = pill.top + 24.0 * s;
-        let divider_bottom = (pill.bottom - 24.0 * s).max(divider_top);
+        let content_top = pill.top + TOP_STATUS_STRIP_TOTAL_DIP * s;
+        let divider_top = content_top + 6.0 * s;
+        let divider_bottom = (pill.bottom - 18.0 * s).max(divider_top);
 
         let left_pill = PillRect {
             left: pill.left,
@@ -296,7 +344,7 @@ impl LyricsSplitLayout {
         let right_right = (pill.right - 20.0 * s).max(right_left + 40.0 * s);
 
         let icon_btn = 26.0 * s;
-        let top_y = pill.top + 12.0 * s;
+        let top_y = content_top + 6.0 * s;
 
         let minimize_rect = PillRect {
             left: (right_right - icon_btn).max(right_left),
@@ -386,7 +434,9 @@ pub fn resolve_occlusion_hidden_behavior(
         WindowOcclusion::Maximized => cfg.auto_hide_maximized.then_some(HiddenBehavior::PeekBar),
         WindowOcclusion::Fullscreen => {
             if !cfg.auto_hide_fullscreen {
-                None
+                // Keep top peek bar behavior identical to maximized windows instead of
+                // dropping back into the full compact notch capsule.
+                cfg.auto_hide_maximized.then_some(HiddenBehavior::PeekBar)
             } else if !cfg.allow_hover_on_fullscreen {
                 Some(HiddenBehavior::CompletelyHidden)
             } else if cfg.effective_show_bar_on_fullscreen() {
@@ -469,12 +519,76 @@ pub fn format_local_clock_hhmm() -> String {
     format!("{:02}:{:02}", st.wHour, st.wMinute)
 }
 
+/// Formats date components into `"{DAY_UPPER}, {day} {Mon} {year}"` (e.g. `"WEDNESDAY, 23 Dec 2026"`).
+pub fn format_date_from_parts(day_of_week: u16, day: u16, month: u16, year: u16) -> String {
+    const DAYS: [&str; 7] = [
+        "SUNDAY",
+        "MONDAY",
+        "TUESDAY",
+        "WEDNESDAY",
+        "THURSDAY",
+        "FRIDAY",
+        "SATURDAY",
+    ];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+
+    let day_name = DAYS.get(day_of_week as usize).copied().unwrap_or("SUNDAY");
+    let month_name = month
+        .checked_sub(1)
+        .and_then(|idx| MONTHS.get(idx as usize))
+        .copied()
+        .unwrap_or("Jan");
+    format!("{day_name}, {day} {month_name} {year}")
+}
+
+/// Formats the current local system date as `"{DAY_UPPER}, {day} {Mon} {year}"` via Win32 `GetLocalTime`.
+pub fn format_local_date_str() -> String {
+    let st = unsafe { GetLocalTime() };
+    format_date_from_parts(st.wDayOfWeek, st.wDay, st.wMonth, st.wYear)
+}
+
+/// Formats short compact date components according to [`CompactDateFormat`]:
+/// - `DayMonthShort` -> `"23 Dec"` (`{day} {Mon}`)
+/// - `DayMonthNumeric` -> `"23/12"` (`{day:02}/{month:02}`)
+pub fn format_compact_date_from_parts(day: u16, month: u16, fmt: CompactDateFormat) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+
+    match fmt {
+        CompactDateFormat::DayMonthShort => {
+            let month_name = month
+                .checked_sub(1)
+                .and_then(|idx| MONTHS.get(idx as usize))
+                .copied()
+                .unwrap_or("Jan");
+            format!("{day} {month_name}")
+        }
+        CompactDateFormat::DayMonthNumeric => format!("{day:02}/{month:02}"),
+    }
+}
+
+/// Formats the current local compact date pair `(short, numeric)` via Win32 `GetLocalTime`.
+pub fn format_local_compact_dates() -> (String, String) {
+    let st = unsafe { GetLocalTime() };
+    (
+        format_compact_date_from_parts(st.wDay, st.wMonth, CompactDateFormat::DayMonthShort),
+        format_compact_date_from_parts(st.wDay, st.wMonth, CompactDateFormat::DayMonthNumeric),
+    )
+}
+
 /// Animated runtime state of `lyco-notch`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NotchState {
     pub mode: NotchMode,
     pub hidden_behavior: HiddenBehavior,
     pub overview_active: bool,
+    pub floating_pill: bool,
+    /// `true` when the active monitor is occluded in TopBar / PeekBar mode (e.g. maximized window),
+    /// suppressing the floating top gap so hovering from the top bar never flickers.
+    pub is_maximized_topbar: bool,
     pub width: Spring1D,
     pub height: Spring1D,
     pub corner_radius: Spring1D,
@@ -486,6 +600,10 @@ pub struct NotchState {
     pub spectrum_phase: f32,
     pub spectrum_accent_rgb: [f32; 3],
     pub clock_text: String,
+    pub date_text: String,
+    pub compact_date_short: String,
+    pub compact_date_numeric: String,
+    pub battery: BatterySnapshot,
     pub lyrics_enabled: bool,
     pub lyrics_pinned_single: bool,
     pub suppress_hover_expand_until_leave: bool,
@@ -523,10 +641,14 @@ impl NotchState {
                 )
             };
 
+        let (compact_date_short, compact_date_numeric) = format_local_compact_dates();
+
         Self {
             mode,
             hidden_behavior,
             overview_active: false,
+            floating_pill: cfg.floating_pill,
+            is_maximized_topbar: false,
             width: Spring1D::new(initial_w, DEFAULT_STIFFNESS, DEFAULT_DAMPING),
             height: Spring1D::new(initial_h, DEFAULT_STIFFNESS, DEFAULT_DAMPING),
             corner_radius: Spring1D::new(initial_r, DEFAULT_STIFFNESS, DEFAULT_DAMPING),
@@ -538,6 +660,10 @@ impl NotchState {
             spectrum_phase: 0.0,
             spectrum_accent_rgb: DEFAULT_SPECTRUM_ACCENT_RGB,
             clock_text: format_local_clock_hhmm(),
+            date_text: format_local_date_str(),
+            compact_date_short,
+            compact_date_numeric,
+            battery: BatterySnapshot::default(),
             lyrics_enabled: false,
             lyrics_pinned_single: false,
             suppress_hover_expand_until_leave: false,
@@ -550,6 +676,41 @@ impl NotchState {
             lyric_anim_progress: 1.0,
             lyric_anim_direction: 1,
             monitor_logical_width: DEFAULT_MONITOR_LOGICAL_WIDTH_DIP,
+        }
+    }
+
+    /// Returns the locked logical width for `NotchMode::Compact` (identical for idle and active media).
+    ///
+    /// - Desktop without battery: `cfg.compact_width` (`164.0`)
+    /// - `IconAndPercent`: `196.0`
+    /// - `Icon`: `172.0`
+    /// - `Percent`: `176.0`
+    pub fn compact_target_width_dip(&self, cfg: &NotchConfig) -> f32 {
+        if !self.battery.present {
+            return cfg.compact_width;
+        }
+        let desired = match cfg.battery_display {
+            BatteryDisplayMode::IconAndPercent => COMPACT_WIDTH_ICON_AND_PERCENT_DIP,
+            BatteryDisplayMode::Icon => COMPACT_WIDTH_ICON_ONLY_DIP,
+            BatteryDisplayMode::Percent => COMPACT_WIDTH_PERCENT_ONLY_DIP,
+        };
+        cfg.compact_width.max(desired)
+    }
+
+    /// Updates `battery` snapshot. Returns `true` if any battery field changed.
+    pub fn update_battery(&mut self, next: BatterySnapshot) -> bool {
+        if self.battery != next {
+            self.battery = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Re-syncs the `Compact` width spring target whenever media or battery presence changes.
+    pub fn sync_compact_width(&mut self, cfg: &NotchConfig) {
+        if self.mode == NotchMode::Compact {
+            self.width.set_target(self.compact_target_width_dip(cfg));
         }
     }
 
@@ -634,13 +795,30 @@ impl NotchState {
     }
 
     /// Handles hover entry from resting modes (`Compact` or `LyricsSingle`).
+    /// No-op when `cfg.expand_on_hover == false` (click-to-expand mode).
     pub fn on_hover_enter(&mut self, cfg: &NotchConfig) {
-        if self.suppress_hover_expand_until_leave {
+        if !cfg.expand_on_hover || self.suppress_hover_expand_until_leave {
             return;
         }
         if matches!(self.mode, NotchMode::Compact | NotchMode::LyricsSingle) {
             let next = self.hover_expand_mode();
             self.set_mode(next, cfg);
+        }
+    }
+
+    /// Handles left-click on the resting pill (`Compact` or `LyricsSingle`) when
+    /// `cfg.expand_on_hover == false`. Returns `true` if the click expanded the notch.
+    pub fn on_compact_click(&mut self, cfg: &NotchConfig) -> bool {
+        if cfg.expand_on_hover {
+            return false;
+        }
+        if matches!(self.mode, NotchMode::Compact | NotchMode::LyricsSingle) {
+            self.suppress_hover_expand_until_leave = false;
+            let next = self.hover_expand_mode();
+            self.set_mode(next, cfg);
+            true
+        } else {
+            false
         }
     }
 
@@ -657,6 +835,13 @@ impl NotchState {
                 self.set_mode(next, cfg);
             }
         }
+    }
+
+    /// Resolves whether pointer exit should wait for a delayed timer (`Some(delay_ms)`)
+    /// or collapse immediately (`None` when `auto_collapse_delay_ms == 0`).
+    pub fn collapse_delay_ms(cfg: &NotchConfig) -> Option<u64> {
+        let ms = cfg.effective_auto_collapse_delay_ms();
+        if ms == 0 { None } else { Some(ms) }
     }
 
     /// Updates `lyrics_active_line` from interpolated playback time plus `offset_ms`
@@ -731,10 +916,23 @@ impl NotchState {
         }
     }
 
-    /// Updates `clock_text` if the formatted `"HH:MM"` string changed. Returns `true` on change.
+    /// Returns the pre-formatted short date label for `Compact` idle mode.
+    pub fn compact_date_text(&self, fmt: CompactDateFormat) -> &str {
+        match fmt {
+            CompactDateFormat::DayMonthShort => &self.compact_date_short,
+            CompactDateFormat::DayMonthNumeric => &self.compact_date_numeric,
+        }
+    }
+
+    /// Updates `clock_text` (and refreshes `date_text` & compact dates on minute rollover).
+    /// Returns `true` on change.
     pub fn update_clock_text(&mut self, next: String) -> bool {
         if self.clock_text != next {
             self.clock_text = next;
+            self.date_text = format_local_date_str();
+            let (short, numeric) = format_local_compact_dates();
+            self.compact_date_short = short;
+            self.compact_date_numeric = numeric;
             true
         } else {
             false
@@ -753,6 +951,7 @@ impl NotchState {
 
     pub fn set_mode(&mut self, mode: NotchMode, cfg: &NotchConfig) {
         self.mode = mode;
+        self.floating_pill = cfg.floating_pill;
         if !matches!(mode, NotchMode::MediaExpanded | NotchMode::LyricsSplit) {
             self.hovered_button = None;
         }
@@ -773,7 +972,7 @@ impl NotchState {
                 }
             }
             NotchMode::Compact => (
-                cfg.compact_width,
+                self.compact_target_width_dip(cfg),
                 cfg.compact_height,
                 COMPACT_CORNER_RADIUS_DIP,
                 1.0,
@@ -786,7 +985,7 @@ impl NotchState {
             ),
             NotchMode::MediaExpanded | NotchMode::Utility(_) => (
                 cfg.expanded_width,
-                cfg.expanded_height,
+                cfg.expanded_height + EXPANDED_STATUS_STRIP_EXTRA_H_DIP,
                 EXPANDED_CORNER_RADIUS_DIP,
                 1.0,
             ),
@@ -850,8 +1049,20 @@ impl NotchState {
         self.media = incoming;
     }
 
+    /// Returns the effective vertical detachment offset (in DIPs) below the top bezel.
+    ///
+    /// Always `0.0` when `Hidden` or when opened from TopBar / maximized mode so the pill
+    /// stays flush with the top edge without creating a flicker gap.
+    pub fn effective_floating_offset_y_dip(&self) -> f32 {
+        if self.floating_pill && self.mode != NotchMode::Hidden && !self.is_maximized_topbar {
+            FLOATING_PILL_OFFSET_Y_DIP
+        } else {
+            0.0
+        }
+    }
+
     /// Computes the current physical-pixel bounding box of the notch pill, horizontally
-    /// centered at the top edge (`y = 0`) of the fixed HWND canvas.
+    /// centered at the top edge (`y = 0` when docked/maximized, or `y = 8 * dpi_scale` when floating).
     pub fn current_pill_rect(&self, canvas_width_px: f32, dpi_scale: f32) -> PillRect {
         let scale = if dpi_scale.is_finite() && dpi_scale > 0.0 {
             dpi_scale
@@ -862,12 +1073,28 @@ impl NotchState {
         let pill_w = self.width.value.max(0.0) * scale;
         let pill_h = self.height.value.max(0.0) * scale;
         let left = (cw - pill_w) * 0.5;
+        let top = self.effective_floating_offset_y_dip() * scale;
         PillRect {
             left,
-            top: 0.0,
+            top,
             right: left + pill_w,
-            bottom: pill_h,
+            bottom: top + pill_h,
         }
+    }
+
+    /// Hit-test rectangle used for hover retention (`WM_NCHITTEST` and collapse guards).
+    ///
+    /// When `floating_pill == true` and the notch is expanded (`MediaExpanded` or `LyricsSplit`),
+    /// bridges the top gap (`top = 0.0`) across the pill's horizontal span so resting in the
+    /// gap above the floating pill never triggers a false `WM_MOUSELEAVE` / flicker loop.
+    pub fn hover_hit_rect(&self, canvas_width_px: f32, dpi_scale: f32) -> PillRect {
+        let mut rect = self.current_pill_rect(canvas_width_px, dpi_scale);
+        if self.floating_pill
+            && matches!(self.mode, NotchMode::MediaExpanded | NotchMode::LyricsSplit)
+        {
+            rect.top = 0.0;
+        }
+        rect
     }
 
     /// Returns whether a media transport button is currently actionable according to SMTC controls.
@@ -1041,7 +1268,10 @@ mod tests {
         assert!(!still_animating);
         assert!(!state.is_animating());
         assert_eq!(state.width.value, cfg.expanded_width);
-        assert_eq!(state.height.value, cfg.expanded_height);
+        assert_eq!(
+            state.height.value,
+            cfg.expanded_height + super::EXPANDED_STATUS_STRIP_EXTRA_H_DIP
+        );
         assert_eq!(state.opacity.value, 1.0);
     }
 
@@ -1227,15 +1457,34 @@ mod tests {
     #[test]
     fn occlusion_policy_distinguishes_maximized_and_fullscreen_modes() {
         let mut cfg = NotchConfig::default();
+
+        // 1. Restored normal window -> normal notch (`None`).
+        assert_eq!(
+            super::resolve_occlusion_hidden_behavior(super::WindowOcclusion::None, &cfg),
+            None
+        );
+
+        // 2. Maximized window (not fullscreen) -> top peek bar (`PeekBar`).
         assert_eq!(
             super::resolve_occlusion_hidden_behavior(super::WindowOcclusion::Maximized, &cfg),
             Some(super::HiddenBehavior::PeekBar)
         );
+
+        // 3. Fullscreen with `auto_hide_fullscreen = true` -> completely hidden (`CompletelyHidden`).
         assert_eq!(
             super::resolve_occlusion_hidden_behavior(super::WindowOcclusion::Fullscreen, &cfg),
             Some(super::HiddenBehavior::CompletelyHidden)
         );
 
+        // 4. Fullscreen with `auto_hide_fullscreen = false` -> stays top peek bar (`PeekBar`), not notch.
+        cfg.auto_hide_fullscreen = false;
+        assert_eq!(
+            super::resolve_occlusion_hidden_behavior(super::WindowOcclusion::Fullscreen, &cfg),
+            Some(super::HiddenBehavior::PeekBar)
+        );
+
+        // Re-enable `auto_hide_fullscreen` to verify hover/bar sub-options.
+        cfg.auto_hide_fullscreen = true;
         cfg.allow_hover_on_fullscreen = true;
         cfg.show_bar_on_fullscreen = false;
         assert_eq!(
@@ -1413,7 +1662,7 @@ mod tests {
             is_playing: false,
             has_session: true,
             position_ms: 5_000,
-            last_updated: Some(now),
+            timeline_updated_at: Some(now),
             ..MediaSnapshot::default()
         });
         state.lyrics_status = LyricsStatus::Ready(vec![
@@ -1451,5 +1700,140 @@ mod tests {
         // Large dt spike is clamped to MAX_STEP_DT (20ms), never jumping straight to 1.0.
         state.tick(5.0);
         assert!(state.lyric_anim_progress > 0.0 && state.lyric_anim_progress < 0.2);
+    }
+
+    #[test]
+    fn compact_width_is_locked_between_idle_and_media_per_battery_display() {
+        let mut cfg = NotchConfig::default();
+        let mut state = NotchState::new(&cfg);
+
+        // Desktop without battery -> 164.0
+        assert_eq!(state.compact_target_width_dip(&cfg), cfg.compact_width);
+
+        // Laptop with battery (`IconAndPercent`) -> 196.0 in both idle and active media
+        assert!(state.update_battery(crate::notch::providers::BatterySnapshot::from_raw(
+            0, 1, 80, 0
+        )));
+        state.sync_compact_width(&cfg);
+        let idle_both = state.compact_target_width_dip(&cfg);
+        assert_eq!(idle_both, super::COMPACT_WIDTH_ICON_AND_PERCENT_DIP);
+
+        state.apply_media_snapshot(MediaSnapshot {
+            title: "Song".to_owned(),
+            artist: "Artist".to_owned(),
+            is_playing: true,
+            has_session: true,
+            ..MediaSnapshot::default()
+        });
+        state.sync_compact_width(&cfg);
+        assert_eq!(state.compact_target_width_dip(&cfg), idle_both);
+
+        // `Icon` only -> 172.0 (same for idle & media)
+        cfg.battery_display = crate::notch::config::BatteryDisplayMode::Icon;
+        assert_eq!(
+            state.compact_target_width_dip(&cfg),
+            super::COMPACT_WIDTH_ICON_ONLY_DIP
+        );
+
+        // `Percent` only -> 176.0 (same for idle & media)
+        cfg.battery_display = crate::notch::config::BatteryDisplayMode::Percent;
+        assert_eq!(
+            state.compact_target_width_dip(&cfg),
+            super::COMPACT_WIDTH_PERCENT_ONLY_DIP
+        );
+    }
+
+    #[test]
+    fn date_formatter_matches_uppercase_day_and_short_month_spec() {
+        assert_eq!(
+            super::format_date_from_parts(3, 23, 12, 2026),
+            "WEDNESDAY, 23 Dec 2026"
+        );
+        assert_eq!(
+            super::format_date_from_parts(0, 1, 1, 2027),
+            "SUNDAY, 1 Jan 2027"
+        );
+    }
+
+    #[test]
+    fn expand_on_hover_false_requires_click_and_floating_pill_offsets_y() {
+        let mut cfg = NotchConfig::default();
+        cfg.expand_on_hover = false;
+        cfg.floating_pill = true;
+        cfg.auto_collapse_delay_ms = 4000;
+
+        let mut state = NotchState::new(&cfg);
+        assert_eq!(state.mode, NotchMode::Compact);
+
+        // Hover must NOT expand when `expand_on_hover == false`.
+        state.on_hover_enter(&cfg);
+        assert_eq!(state.mode, NotchMode::Compact);
+
+        // Floating pill shifts `top` down by `FLOATING_PILL_OFFSET_Y_DIP` (8.0).
+        let rect = state.current_pill_rect(704.0, 1.0);
+        assert_eq!(rect.top, super::FLOATING_PILL_OFFSET_Y_DIP);
+        assert_eq!(
+            rect.bottom,
+            super::FLOATING_PILL_OFFSET_Y_DIP + cfg.compact_height
+        );
+
+        // Left-clicking the compact pill opens `MediaExpanded`.
+        assert!(state.on_compact_click(&cfg));
+        assert_eq!(state.mode, NotchMode::MediaExpanded);
+
+        // Configured delay is exposed cleanly for the auto-collapse timer.
+        assert_eq!(cfg.effective_auto_collapse_delay_ms(), 4000);
+    }
+
+    #[test]
+    fn auto_collapse_delay_instant_zero_vs_timed_delays() {
+        let mut cfg = NotchConfig::default();
+        cfg.auto_collapse_delay_ms = 0;
+        assert_eq!(NotchState::collapse_delay_ms(&cfg), None);
+
+        let mut state = NotchState::new(&cfg);
+        state.set_mode(NotchMode::MediaExpanded, &cfg);
+        assert_eq!(state.mode, NotchMode::MediaExpanded);
+
+        // With `auto_collapse_delay_ms == 0`, pointer exit collapses immediately without a timer.
+        if NotchState::collapse_delay_ms(&cfg).is_none() {
+            state.on_mouse_leave(&cfg, super::WindowOcclusion::None);
+        }
+        assert_eq!(state.mode, NotchMode::Compact);
+
+        // `1000` ms and `2000` ms return timed delays for the Win32 timer.
+        cfg.auto_collapse_delay_ms = 1000;
+        assert_eq!(NotchState::collapse_delay_ms(&cfg), Some(1000));
+
+        cfg.auto_collapse_delay_ms = 2000;
+        assert_eq!(NotchState::collapse_delay_ms(&cfg), Some(2000));
+    }
+
+    #[test]
+    fn floating_pill_bridges_top_gap_on_hover_and_flushes_when_maximized() {
+        let mut cfg = NotchConfig::default();
+        cfg.floating_pill = true;
+
+        let mut state = NotchState::new(&cfg);
+        state.set_mode(NotchMode::MediaExpanded, &cfg);
+        for _ in 0..240 {
+            if !state.tick(1.0 / 60.0) {
+                break;
+            }
+        }
+
+        // Restored floating expanded pill has visual `top == 8.0`, but `hover_hit_rect` bridges to `0.0`.
+        let visual = state.current_pill_rect(704.0, 1.0);
+        assert_eq!(visual.top, super::FLOATING_PILL_OFFSET_Y_DIP);
+        assert!(!visual.contains_px(352, 3));
+
+        let hit = state.hover_hit_rect(704.0, 1.0);
+        assert_eq!(hit.top, 0.0);
+        assert!(hit.contains_px(352, 3));
+
+        // When maximized (TopBar mode), effective floating Y offset drops to `0.0` (no gap).
+        state.is_maximized_topbar = true;
+        assert_eq!(state.effective_floating_offset_y_dip(), 0.0);
+        assert_eq!(state.current_pill_rect(704.0, 1.0).top, 0.0);
     }
 }

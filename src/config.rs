@@ -10,6 +10,8 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersi
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 use windows::core::{Interface, PCWSTR};
 
+use crate::notch::NotchConfig;
+
 const CONFIG_FILE_NAME: &str = "config.toml";
 const APPDATA_SUBDIR: &str = "lyco-shell";
 
@@ -53,7 +55,7 @@ const fn default_true() -> bool {
 }
 
 /// Persistent configuration for `lyco-shell` stored in `config.toml`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AppConfig {
     /// Cooperative runtime toggle controlled by `lyco-settings`.
     /// Automatically reset to `true` on startup; when changed externally to `false`,
@@ -67,12 +69,17 @@ pub struct AppConfig {
     /// Visual theme of the Floating Bottom Dock (`"dark" | "light" | "acrylic" | "translucent"`).
     #[serde(default)]
     pub dock_theme: DockTheme,
+    /// Whether the horizontal DarkFade gradient scrim is drawn behind the left Alt+Tab switcher strip.
+    #[serde(default = "default_true")]
+    pub switcher_scrim_enabled: bool,
     #[serde(default)]
     pub pinned_apps: Vec<PinnedApp>,
     /// Lowercase keys (`aumid` / `exe` / `path`) of Windows Taskbar `.lnk` pins explicitly
     /// unpinned by the user from `lyco-shell`'s Dock so auto-sync does not re-add them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_taskbar_pins: Vec<String>,
+    #[serde(default)]
+    pub notch: NotchConfig,
 }
 
 /// Single pinned application entry displayed on the Floating Bottom Dock.
@@ -141,6 +148,7 @@ impl Default for AppConfig {
             shell_enabled: true,
             dock_enabled: true,
             dock_theme: DockTheme::Dark,
+            switcher_scrim_enabled: true,
             pinned_apps: vec![PinnedApp {
                 name: "File Explorer".to_owned(),
                 path: r"C:\Windows\explorer.exe".to_owned(),
@@ -149,6 +157,7 @@ impl Default for AppConfig {
                 aumid: None,
             }],
             hidden_taskbar_pins: Vec::new(),
+            notch: NotchConfig::default(),
         }
     }
 }

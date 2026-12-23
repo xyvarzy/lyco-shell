@@ -459,6 +459,7 @@ pub struct GpuRenderer {
     wallpaper_path: Option<String>,
     scrim_brush: ID2D1SolidColorBrush,
     strip_scrim_brush: ID2D1LinearGradientBrush,
+    switcher_scrim_enabled: bool,
     shadow_brush: ID2D1SolidColorBrush,
     fallback_fill_brush: ID2D1SolidColorBrush,
     thumb_border_brush: ID2D1SolidColorBrush,
@@ -674,6 +675,7 @@ impl GpuRenderer {
             wallpaper_path: None,
             scrim_brush,
             strip_scrim_brush,
+            switcher_scrim_enabled: true,
             shadow_brush,
             fallback_fill_brush,
             thumb_border_brush,
@@ -760,6 +762,10 @@ impl GpuRenderer {
                 .and_then(|icon| hicon_to_d2d_bitmap(&self.d2d_context, icon.hicon()).ok());
             self.icon_cache.insert(key, bitmap);
         }
+    }
+
+    pub fn set_switcher_scrim_enabled(&mut self, enabled: bool) {
+        self.switcher_scrim_enabled = enabled;
     }
 
     pub fn viewport_width_dip(&self) -> f32 {
@@ -2297,6 +2303,9 @@ impl GpuRenderer {
     /// Draws the horizontal ease-out dark scrim behind the left switcher strip
     /// (`x = 0` at `STRIP_SCRIM_PEAK_ALPHA * alpha` fading to `0` at `STRIP_SCRIM_WIDTH_FRAC`).
     unsafe fn draw_left_strip_scrim(&self, overlay_h_dip: f32, alpha: f32) {
+        if !self.switcher_scrim_enabled {
+            return;
+        }
         let a = alpha.clamp(0.0, 1.0);
         if a <= 0.001 {
             return;

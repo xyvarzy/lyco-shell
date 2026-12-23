@@ -2945,7 +2945,7 @@ impl ShellApp {
         let window = OverlayWindow::create(placement)?;
         let actual_placement = window.placement();
 
-        let renderer = GpuRenderer::new(
+        let mut renderer = GpuRenderer::new(
             window.hwnd(),
             actual_placement.width_px,
             actual_placement.height_px,
@@ -2956,6 +2956,7 @@ impl ShellApp {
         let _ = renderer.render_frame(0.0, &[], &[], None, None, false)?;
 
         let dock = FloatingDock::create(window.hwnd(), Rc::clone(&gpu))?;
+        renderer.set_switcher_scrim_enabled(dock.switcher_scrim_enabled());
         let tray = SystemTray::create()?;
 
         let hotkeys = HotkeyGuard::register_all()?;
@@ -3541,10 +3542,12 @@ impl ShellApp {
                 self.dock
                     .set_stage_manager_active(self.stage_manager_enabled);
                 let defer_heavy = self.controller.has_active_animation();
-                match self
+                let dock_action = self
                     .dock
-                    .handle_event(dock_event, self.window.hwnd(), defer_heavy)
-                {
+                    .handle_event(dock_event, self.window.hwnd(), defer_heavy);
+                self.renderer
+                    .set_switcher_scrim_enabled(self.dock.switcher_scrim_enabled());
+                match dock_action {
                     DockAction::OpenStartMenu => {
                         dock::open_windows_start_menu();
                     }

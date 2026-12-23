@@ -9,9 +9,9 @@ use std::time::Instant;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateRectRgn, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW, HDC, HGDIOBJ, HMONITOR,
-    MONITOR_DEFAULTTOPRIMARY, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
-    MonitorFromWindow, ScreenToClient, SetWindowRgn,
+    CreateRectRgn, CreateRoundRectRgn, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW, HDC,
+    HGDIOBJ, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromPoint, MonitorFromWindow, ScreenToClient, SetWindowRgn,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentProcessId;
@@ -22,16 +22,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_VOLUME_DOWN, VK_VOLUME_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
-    EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW,
-    GetWindowRect, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IsWindow, IsWindowVisible,
-    KillTimer, LoadCursorW, MA_ACTIVATE, MA_NOACTIVATE, MONITORINFOF_PRIMARY, OBJID_WINDOW,
-    PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WA_INACTIVE, WHEEL_DELTA,
-    WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCHITTEST, WM_TIMER,
-    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
+    GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HTCLIENT, HTTRANSPARENT,
+    HWND_TOPMOST, IDC_ARROW, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, MA_ACTIVATE,
+    MA_NOACTIVATE, MONITORINFOF_PRIMARY, MSGFLT_ALLOW, OBJID_WINDOW, PBT_APMPOWERSTATUSCHANGE,
+    PostMessageW, RegisterClassExW, RegisterWindowMessageW, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WA_INACTIVE, WHEEL_DELTA, WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_APP, WM_DESTROY,
+    WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
+    WM_NCHITTEST, WM_POWERBROADCAST, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -45,7 +46,9 @@ use crate::notch::lyrics::{
     LyricsRequest, LyricsRequester, LyricsStatus, LyricsUpdate, WM_APP_NOTCH_LYRICS_EVENT,
     lyrics_track_key,
 };
-use crate::notch::providers::{MediaCommand, NotchEvent, WM_APP_NOTCH_EVENT};
+use crate::notch::providers::{
+    MediaCommand, NotchEvent, WM_APP_NOTCH_EVENT, read_battery_snapshot,
+};
 use crate::notch::renderer::NotchRenderer;
 use crate::notch::state::{
     HiddenBehavior, MediaButton, NotchMode, NotchState, PEEK_HEIGHT_DIP, PEEK_HIT_HEIGHT_DIP,
@@ -56,6 +59,7 @@ use crate::win32::gpu_context::SharedGpuContext;
 
 const NOTCH_WINDOW_CLASS: PCWSTR = w!("LycoNotchWindow");
 const NOTCH_WINDOW_TITLE: PCWSTR = w!("LycoNotch");
+const RELOAD_CONFIG_MSG_NAME: PCWSTR = w!("LycoShell_ReloadConfig");
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_NOTCH_OVERVIEW_SYNC: u32 = WM_APP + 102;
 const ANIM_TIMER_ID: usize = 1;
@@ -63,6 +67,8 @@ const PEEK_REVEAL_TIMER_ID: usize = 3;
 const CLOCK_TIMER_ID: usize = 4;
 const LYRICS_SYNC_TIMER_ID: usize = 5;
 const SHRINK_GRACE_TIMER_ID: usize = 6;
+const BATTERY_TIMER_ID: usize = 7;
+const AUTO_COLLAPSE_TIMER_ID: usize = 8;
 /// ~144 Hz animation tick interval while springs are actively moving.
 const ANIM_SPRING_INTERVAL_MS: u32 = 7;
 /// ~30 fps lightweight tick interval for compact equalizer spectrum when springs are settled.
@@ -75,14 +81,42 @@ const CLOCK_TIMER_INTERVAL_MS: u32 = 1000;
 const LYRICS_SYNC_INTERVAL_MS: u32 = 150;
 /// Post-shrink grace check (ms) after collapsing `LyricsSplit -> MediaExpanded`.
 const SHRINK_GRACE_CHECK_MS: u32 = 310;
+/// Low-frequency 30-second fallback timer for battery percentage updates (`WM_POWERBROADCAST`
+/// handles instant AC/charging/saver transitions).
+const BATTERY_POLL_INTERVAL_MS: u32 = 30_000;
 /// Region padding around `current_pill_rect` (DIPs) so concave top ears (up to 16 DIP) and
 /// bottom border are unclipped while keeping outside areas click-through.
 const RGN_PAD_X_DIP: f32 = 16.0;
 const RGN_PAD_BOTTOM_DIP: f32 = 2.0;
 
 static CLASS_REGISTRATION: OnceLock<Result<(), String>> = OnceLock::new();
+static RELOAD_CONFIG_MSG: OnceLock<u32> = OnceLock::new();
 static OVERVIEW_HOOK_TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
 static OVERVIEW_ACTIVE_OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// Returns the system-wide registered Win32 message ID for `"LycoShell_ReloadConfig"`.
+fn reload_config_window_message() -> u32 {
+    *RELOAD_CONFIG_MSG.get_or_init(|| unsafe { RegisterWindowMessageW(RELOAD_CONFIG_MSG_NAME) })
+}
+
+/// Loads the latest `[notch]` section from the active `config.toml` (`<exe_dir>` or `%APPDATA%`).
+fn reload_notch_config_from_disk() -> Option<NotchConfig> {
+    let exe_candidate = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("config.toml")));
+    let appdata_candidate = std::env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
+        .map(|v| std::path::PathBuf::from(v).join("lyco-shell").join("config.toml"));
+
+    for candidate in [exe_candidate, appdata_candidate].into_iter().flatten() {
+        if candidate.is_file() {
+            if let Ok(app_cfg) = crate::config::AppConfig::try_load_from_path(&candidate) {
+                return Some(app_cfg.notch);
+            }
+        }
+    }
+    None
+}
 
 /// Own-process WinEvent observer that detects when `lyco-shell`'s fullscreen Overview (`Win+Tab`)
 /// overlay window is shown or hidden, triggering smooth notch close/open transitions.
@@ -273,6 +307,7 @@ struct NotchWindowInner {
     target_monitor: HMONITOR,
     current_occlusion: WindowOcclusion,
     peek_reveal_pending: bool,
+    auto_collapse_pending: bool,
     event_rx: Option<Receiver<NotchEvent>>,
     cmd_tx: Option<SyncSender<MediaCommand>>,
     lyrics_rx: Option<Receiver<LyricsUpdate>>,
@@ -355,6 +390,8 @@ impl NotchWindow {
         let initial_hidden_behavior = resolve_occlusion_hidden_behavior(initial_occlusion, &config);
 
         let mut state = NotchState::new(&config);
+        state.battery = read_battery_snapshot();
+        state.is_maximized_topbar = initial_hidden_behavior == Some(HiddenBehavior::PeekBar);
         state.monitor_logical_width = ((mon.rect.right - mon.rect.left) as f32 / mon.dpi_scale).max(320.0);
         if let Some(behavior) = initial_hidden_behavior {
             state.set_hidden_with_behavior(behavior, &config);
@@ -407,6 +444,7 @@ impl NotchWindow {
             target_monitor: mon.hmonitor,
             current_occlusion: initial_occlusion,
             peek_reveal_pending: false,
+            auto_collapse_pending: false,
             event_rx: None,
             cmd_tx: None,
             lyrics_rx: None,
@@ -425,12 +463,21 @@ impl NotchWindow {
         let user_data_ptr = Rc::into_raw(Rc::clone(&inner)) as isize;
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, user_data_ptr) };
 
+        // Allow medium-integrity `lyco-settings` to post `LycoShell_ReloadConfig` even when
+        // `lyco-shell` runs elevated / with `uiAccess="true"`.
+        let reload_msg = reload_config_window_message();
+        if reload_msg != 0 {
+            let _ = unsafe { ChangeWindowMessageFilterEx(hwnd, reload_msg, MSGFLT_ALLOW, None) };
+        }
+
         if inner
             .try_borrow()
             .map(|guard| guard.config.enabled)
             .unwrap_or(false)
         {
             let _ = unsafe { SetTimer(Some(hwnd), CLOCK_TIMER_ID, CLOCK_TIMER_INTERVAL_MS, None) };
+            let _ =
+                unsafe { SetTimer(Some(hwnd), BATTERY_TIMER_ID, BATTERY_POLL_INTERVAL_MS, None) };
             if !initially_completely_hidden {
                 let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
             }
@@ -526,7 +573,9 @@ impl NotchWindow {
                 inner.current_occlusion == WindowOcclusion::Maximized,
             );
             inner.current_occlusion = occlusion;
-            if let Some(behavior) = resolve_occlusion_hidden_behavior(occlusion, &inner.config) {
+            let hidden_behavior = resolve_occlusion_hidden_behavior(occlusion, &inner.config);
+            inner.state.is_maximized_topbar = hidden_behavior == Some(HiddenBehavior::PeekBar);
+            if let Some(behavior) = hidden_behavior {
                 inner.state.set_hidden_with_behavior(behavior, &inner.config);
             } else {
                 let next = inner.state.resting_mode();
@@ -565,8 +614,13 @@ impl NotchWindow {
                 let monitor_changed = inner.config.monitor_index != cfg.monitor_index
                     || inner.target_monitor != mon.hmonitor
                     || (inner.dpi_scale - mon.dpi_scale).abs() > 0.001;
+                let floating_changed = inner.config.floating_pill != cfg.floating_pill;
                 let was_enabled = inner.config.enabled;
                 inner.config = cfg;
+                inner.state.floating_pill = inner.config.floating_pill;
+                if floating_changed {
+                    inner.last_rgn_rect = None;
+                }
                 inner.dpi_scale = mon.dpi_scale;
                 inner.target_monitor = mon.hmonitor;
                 inner.state.monitor_logical_width =
@@ -591,16 +645,27 @@ impl NotchWindow {
                     sync_inner_window_region(self.hwnd, inner);
                     stop_anim_timer(self.hwnd, inner);
                     stop_lyrics_timer(self.hwnd, inner);
+                    stop_auto_collapse_timer(self.hwnd, inner);
                     let _ = unsafe { KillTimer(Some(self.hwnd), FULLSCREEN_DEBOUNCE_TIMER_ID) };
                     let _ = unsafe { KillTimer(Some(self.hwnd), CLOCK_TIMER_ID) };
+                    let _ = unsafe { KillTimer(Some(self.hwnd), BATTERY_TIMER_ID) };
                     should_hide = true;
                 } else {
                     if !was_enabled {
+                        inner.state.battery = read_battery_snapshot();
                         let _ = unsafe {
                             SetTimer(
                                 Some(self.hwnd),
                                 CLOCK_TIMER_ID,
                                 CLOCK_TIMER_INTERVAL_MS,
+                                None,
+                            )
+                        };
+                        let _ = unsafe {
+                            SetTimer(
+                                Some(self.hwnd),
+                                BATTERY_TIMER_ID,
+                                BATTERY_POLL_INTERVAL_MS,
                                 None,
                             )
                         };
@@ -616,6 +681,8 @@ impl NotchWindow {
                     inner.current_occlusion = occlusion;
                     let hidden_behavior =
                         resolve_occlusion_hidden_behavior(occlusion, &inner.config);
+                    inner.state.is_maximized_topbar =
+                        hidden_behavior == Some(HiddenBehavior::PeekBar);
 
                     if let Some(behavior) = hidden_behavior {
                         if inner.focus_manager.is_active() {
@@ -718,9 +785,11 @@ impl NotchWindow {
             stop_anim_timer(self.hwnd, inner);
             stop_peek_reveal_timer(self.hwnd, inner);
             stop_lyrics_timer(self.hwnd, inner);
+            stop_auto_collapse_timer(self.hwnd, inner);
             let _ = unsafe { KillTimer(Some(self.hwnd), FULLSCREEN_DEBOUNCE_TIMER_ID) };
             let _ = unsafe { KillTimer(Some(self.hwnd), CLOCK_TIMER_ID) };
             let _ = unsafe { KillTimer(Some(self.hwnd), SHRINK_GRACE_TIMER_ID) };
+            let _ = unsafe { KillTimer(Some(self.hwnd), BATTERY_TIMER_ID) };
             inner.tracking_mouse = false;
             inner.event_rx = None;
             inner.cmd_tx = None;
@@ -979,6 +1048,27 @@ fn stop_peek_reveal_timer(hwnd: HWND, inner: &mut NotchWindowInner) {
     }
 }
 
+fn start_auto_collapse_timer(hwnd: HWND, inner: &mut NotchWindowInner) {
+    if inner.state.faulted || !inner.config.enabled || inner.state.overview_active {
+        return;
+    }
+    let Some(delay_ms) = NotchState::collapse_delay_ms(&inner.config) else {
+        stop_auto_collapse_timer(hwnd, inner);
+        return;
+    };
+    let id = unsafe { SetTimer(Some(hwnd), AUTO_COLLAPSE_TIMER_ID, delay_ms as u32, None) };
+    if id != 0 {
+        inner.auto_collapse_pending = true;
+    }
+}
+
+fn stop_auto_collapse_timer(hwnd: HWND, inner: &mut NotchWindowInner) {
+    if inner.auto_collapse_pending {
+        let _ = unsafe { KillTimer(Some(hwnd), AUTO_COLLAPSE_TIMER_ID) };
+        inner.auto_collapse_pending = false;
+    }
+}
+
 fn should_hide_hwnd_after_settle(inner: &NotchWindowInner) -> bool {
     if inner.state.faulted || !inner.config.enabled {
         return true;
@@ -1029,7 +1119,19 @@ fn hit_rect_for_state(state: &NotchState, canvas_w_px: f32, dpi_scale: f32) -> O
         }
     }
 
-    Some(state.current_pill_rect(canvas_w_px, dpi_scale))
+    Some(state.hover_hit_rect(canvas_w_px, dpi_scale))
+}
+
+#[inline]
+fn safe_clamp_i32(value: i32, min: i32, max: i32) -> i32 {
+    let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
+    if value < lo {
+        lo
+    } else if value > hi {
+        hi
+    } else {
+        value
+    }
 }
 
 fn compute_region_rect(
@@ -1065,20 +1167,20 @@ fn compute_region_rect(
                 // Even when visual width/height animate to 0, keep a slim top-center hit strip (~6px).
                 let strip = centered_peek_strip_rect(canvas_w_px as f32, scale);
                 let pad_x = (2.0 * scale).ceil() as i32;
-                let left = (pill.left.min(strip.left).floor() as i32 - pad_x).clamp(0, max_w);
-                let right = (pill.right.max(strip.right).ceil() as i32 + pad_x).clamp(left, max_w);
-                let bottom = (pill.bottom.max(strip.bottom).ceil() as i32).clamp(0, max_h);
+                let left = safe_clamp_i32(pill.left.min(strip.left).floor() as i32 - pad_x, 0, max_w);
+                let right =
+                    safe_clamp_i32(pill.right.max(strip.right).ceil() as i32 + pad_x, left, max_w);
+                let bottom = safe_clamp_i32(pill.bottom.max(strip.bottom).ceil() as i32, 0, max_h);
                 return (left, 0, right, bottom);
             }
             HiddenBehavior::PeekBar => {
                 if pill.height() <= 8.0 * scale {
                     let pad_x = (2.0 * scale).ceil() as i32;
                     let min_peek_bottom = (PEEK_HIT_HEIGHT_DIP * scale).ceil() as i32;
-                    let left = (pill.left.floor() as i32 - pad_x).clamp(0, max_w);
-                    let right = (pill.right.ceil() as i32 + pad_x).clamp(left, max_w);
-                    let bottom = (pill.bottom.ceil() as i32)
-                        .max(min_peek_bottom)
-                        .clamp(0, max_h);
+                    let left = safe_clamp_i32(pill.left.floor() as i32 - pad_x, 0, max_w);
+                    let right = safe_clamp_i32(pill.right.ceil() as i32 + pad_x, left, max_w);
+                    let bottom =
+                        safe_clamp_i32((pill.bottom.ceil() as i32).max(min_peek_bottom), 0, max_h);
                     return (left, 0, right, bottom);
                 }
             }
@@ -1089,13 +1191,30 @@ fn compute_region_rect(
         return (0, 0, 0, 0);
     }
 
-    let pad_x = (RGN_PAD_X_DIP * scale).ceil().max(6.0) as i32;
+    let is_detached = pill.top > 0.5;
+    let bridge_top_gap = is_detached
+        && matches!(mode, NotchMode::MediaExpanded | NotchMode::LyricsSplit);
+    let pad_x = if is_detached {
+        (2.0 * scale).ceil().max(2.0) as i32
+    } else {
+        (RGN_PAD_X_DIP * scale).ceil().max(6.0) as i32
+    };
+    let pad_top = if is_detached {
+        (1.0 * scale).ceil() as i32
+    } else {
+        0
+    };
     let pad_bottom = (RGN_PAD_BOTTOM_DIP * scale).ceil().max(2.0) as i32;
 
-    let left = (pill.left.floor() as i32 - pad_x).clamp(0, max_w);
-    let right = (pill.right.ceil() as i32 + pad_x).clamp(left, max_w);
-    let bottom = (pill.bottom.ceil() as i32 + pad_bottom).clamp(0, max_h);
-    (left, 0, right, bottom)
+    let left = safe_clamp_i32(pill.left.floor() as i32 - pad_x, 0, max_w);
+    let top = if bridge_top_gap {
+        0
+    } else {
+        safe_clamp_i32(pill.top.floor() as i32 - pad_top, 0, max_h)
+    };
+    let right = safe_clamp_i32(pill.right.ceil() as i32 + pad_x, left, max_w);
+    let bottom = safe_clamp_i32(pill.bottom.ceil() as i32 + pad_bottom, top, max_h);
+    (left, top, right, bottom)
 }
 
 /// Applies a GDI window region to `hwnd` so transparent regions outside the active notch pill
@@ -1132,7 +1251,23 @@ fn sync_window_region(
     }
 
     let (left, top, right, bottom) = target;
-    let hrgn = unsafe { CreateRectRgn(left, top, right, bottom) };
+    let hrgn = if state.floating_pill
+        && !state.is_maximized_topbar
+        && !matches!(
+            state.mode,
+            NotchMode::Hidden | NotchMode::MediaExpanded | NotchMode::LyricsSplit
+        )
+        && right > left
+        && bottom > top
+    {
+        let r = (state.corner_radius.value.max(2.0) * dpi_scale)
+            .min((bottom - top) as f32 * 0.5)
+            .min((right - left) as f32 * 0.5);
+        let diam = ((r * 2.0).round() as i32).max(2);
+        unsafe { CreateRoundRectRgn(left, top, right + 1, bottom + 1, diam, diam) }
+    } else {
+        unsafe { CreateRectRgn(left, top, right, bottom) }
+    };
     if hrgn.is_invalid() {
         return;
     }
@@ -1199,7 +1334,9 @@ fn render_now_or_fault(hwnd: HWND, inner: &mut NotchWindowInner) -> bool {
         stop_anim_timer(hwnd, inner);
         stop_peek_reveal_timer(hwnd, inner);
         stop_lyrics_timer(hwnd, inner);
+        stop_auto_collapse_timer(hwnd, inner);
         let _ = unsafe { KillTimer(Some(hwnd), CLOCK_TIMER_ID) };
+        let _ = unsafe { KillTimer(Some(hwnd), BATTERY_TIMER_ID) };
         return true;
     }
     false
@@ -1251,6 +1388,8 @@ fn handle_wnd_proc_fault(hwnd: HWND) {
     let _ = unsafe { KillTimer(Some(hwnd), CLOCK_TIMER_ID) };
     let _ = unsafe { KillTimer(Some(hwnd), LYRICS_SYNC_TIMER_ID) };
     let _ = unsafe { KillTimer(Some(hwnd), SHRINK_GRACE_TIMER_ID) };
+    let _ = unsafe { KillTimer(Some(hwnd), BATTERY_TIMER_ID) };
+    let _ = unsafe { KillTimer(Some(hwnd), AUTO_COLLAPSE_TIMER_ID) };
     let _ = with_window_inner(hwnd, |rc| {
         if let Ok(mut inner) = rc.try_borrow_mut() {
             if let Some(mut fs_mon) = inner.fullscreen_monitor.take() {
@@ -1266,6 +1405,7 @@ fn handle_wnd_proc_fault(hwnd: HWND) {
             inner.state.faulted = true;
             inner.timer_interval_ms = None;
             inner.peek_reveal_pending = false;
+            inner.auto_collapse_pending = false;
             inner.lyrics_timer_active = false;
             inner.tracking_mouse = false;
             sync_inner_window_region(hwnd, &mut inner);
@@ -1278,8 +1418,184 @@ fn handle_wnd_proc_fault(hwnd: HWND) {
 }
 
 fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let reload_msg = reload_config_window_message();
+    if reload_msg != 0 && msg == reload_msg {
+        if let Some(new_cfg) = reload_notch_config_from_disk() {
+            let mut should_show = false;
+            let mut should_hide = false;
+            let mut reposition_to: Option<(i32, i32)> = None;
+
+            let _ = with_window_inner(hwnd, |rc| {
+                let Ok(mut inner_guard) = rc.try_borrow_mut() else {
+                    return;
+                };
+                let inner = &mut *inner_guard;
+                if inner.state.faulted {
+                    return;
+                }
+
+                let mon = resolve_target_monitor(new_cfg.monitor_index);
+                let (cur_w, _cur_h) = inner.renderer.canvas_size_px();
+                let monitor_changed = inner.config.monitor_index != new_cfg.monitor_index
+                    || inner.target_monitor != mon.hmonitor
+                    || (inner.dpi_scale - mon.dpi_scale).abs() > 0.001;
+                let floating_changed = inner.config.floating_pill != new_cfg.floating_pill;
+                let was_enabled = inner.config.enabled;
+
+                inner.config = new_cfg;
+                inner.state.floating_pill = inner.config.floating_pill;
+                if floating_changed {
+                    inner.last_rgn_rect = None;
+                }
+                inner.dpi_scale = mon.dpi_scale;
+                inner.target_monitor = mon.hmonitor;
+                inner.state.monitor_logical_width =
+                    ((mon.rect.right - mon.rect.left) as f32 / mon.dpi_scale).max(320.0);
+
+                if monitor_changed {
+                    let mon_width = (mon.rect.right - mon.rect.left).max(cur_w as i32);
+                    let pos_x = mon.rect.left + (mon_width - cur_w as i32) / 2;
+                    let pos_y = mon.rect.top;
+                    reposition_to = Some((pos_x, pos_y));
+                }
+
+                stop_auto_collapse_timer(hwnd, inner);
+
+                if !inner.config.enabled {
+                    if inner.focus_manager.is_active() {
+                        inner.focus_manager.exit_active_mode(true);
+                    }
+                    inner.current_occlusion = WindowOcclusion::None;
+                    stop_peek_reveal_timer(hwnd, inner);
+                    inner
+                        .state
+                        .set_hidden_with_behavior(HiddenBehavior::CompletelyHidden, &inner.config);
+                    sync_inner_window_region(hwnd, inner);
+                    stop_anim_timer(hwnd, inner);
+                    stop_lyrics_timer(hwnd, inner);
+                    let _ = unsafe { KillTimer(Some(hwnd), FULLSCREEN_DEBOUNCE_TIMER_ID) };
+                    let _ = unsafe { KillTimer(Some(hwnd), CLOCK_TIMER_ID) };
+                    let _ = unsafe { KillTimer(Some(hwnd), BATTERY_TIMER_ID) };
+                    should_hide = true;
+                } else {
+                    if !was_enabled {
+                        inner.state.battery = read_battery_snapshot();
+                        let _ = unsafe {
+                            SetTimer(Some(hwnd), CLOCK_TIMER_ID, CLOCK_TIMER_INTERVAL_MS, None)
+                        };
+                        let _ = unsafe {
+                            SetTimer(
+                                Some(hwnd),
+                                BATTERY_TIMER_ID,
+                                BATTERY_POLL_INTERVAL_MS,
+                                None,
+                            )
+                        };
+                    }
+
+                    let occlusion = detect_window_occlusion(
+                        inner.target_monitor,
+                        inner.config.compact_width,
+                        inner.config.compact_height,
+                        inner.dpi_scale,
+                        inner.current_occlusion == WindowOcclusion::Maximized,
+                    );
+                    inner.current_occlusion = occlusion;
+                    let hidden_behavior =
+                        resolve_occlusion_hidden_behavior(occlusion, &inner.config);
+                    inner.state.is_maximized_topbar =
+                        hidden_behavior == Some(HiddenBehavior::PeekBar);
+
+                    if let Some(behavior) = hidden_behavior {
+                        if inner.focus_manager.is_active() {
+                            inner.focus_manager.exit_active_mode(false);
+                        }
+                        if behavior == HiddenBehavior::CompletelyHidden {
+                            stop_peek_reveal_timer(hwnd, inner);
+                        } else {
+                            should_show = true;
+                        }
+                        inner.state.set_hidden_with_behavior(behavior, &inner.config);
+                    } else {
+                        stop_peek_reveal_timer(hwnd, inner);
+                        if !was_enabled || inner.state.mode == NotchMode::Hidden {
+                            let next = inner.state.resting_mode();
+                            inner.state.set_mode(next, &inner.config);
+                            should_show = true;
+                        } else {
+                            let mode = inner.state.mode;
+                            inner.state.set_mode(mode, &inner.config);
+                            should_show = true;
+                        }
+                    }
+
+                    inner.state.sync_compact_width(&inner.config);
+                    let offset_ms = inner.config.effective_lyrics_offset_ms();
+                    inner.state.sync_lyrics_line(Instant::now(), offset_ms);
+                    sync_inner_window_region(hwnd, inner);
+                    sync_anim_timer(hwnd, inner);
+                    sync_lyrics_timer(hwnd, inner);
+
+                    if !render_now_or_fault(hwnd, inner) && should_hide_hwnd_after_settle(inner) {
+                        should_hide = true;
+                        should_show = false;
+                    }
+                }
+            });
+
+            if let Some((pos_x, pos_y)) = reposition_to {
+                let _ = unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        pos_x,
+                        pos_y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOACTIVATE,
+                    )
+                };
+            }
+            if should_hide {
+                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+            } else if should_show {
+                let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+            }
+        }
+        return LRESULT(0);
+    }
+
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+
+        WM_POWERBROADCAST => {
+            if wparam.0 as u32 == PBT_APMPOWERSTATUSCHANGE {
+                let mut hide_hwnd = false;
+                let _ = with_window_inner(hwnd, |rc| {
+                    let Ok(mut inner_guard) = rc.try_borrow_mut() else {
+                        return;
+                    };
+                    let inner = &mut *inner_guard;
+                    if inner.state.faulted || !inner.config.enabled {
+                        return;
+                    }
+
+                    let changed = inner.state.update_battery(read_battery_snapshot());
+                    inner.state.sync_compact_width(&inner.config);
+                    sync_anim_timer(hwnd, inner);
+                    if changed
+                        && inner.state.mode != NotchMode::Hidden
+                        && inner.timer_interval_ms.is_none()
+                    {
+                        hide_hwnd = render_now_or_fault(hwnd, inner);
+                    }
+                });
+                if hide_hwnd {
+                    let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+                }
+            }
+            LRESULT(1)
+        }
 
         WM_MOUSEACTIVATE => {
             let active = with_window_inner(hwnd, |rc| {
@@ -1316,9 +1632,11 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                 inner.current_occlusion == WindowOcclusion::Maximized,
             );
                             inner.current_occlusion = occlusion;
-                            if let Some(behavior) =
-                                resolve_occlusion_hidden_behavior(occlusion, &inner.config)
-                            {
+                            let hidden_behavior =
+                                resolve_occlusion_hidden_behavior(occlusion, &inner.config);
+                            inner.state.is_maximized_topbar =
+                                hidden_behavior == Some(HiddenBehavior::PeekBar);
+                            if let Some(behavior) = hidden_behavior {
                                 inner.state.set_hidden_with_behavior(behavior, &inner.config);
                             } else {
                                 let next = inner.state.resting_mode();
@@ -1396,11 +1714,13 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     }
                 }
 
+                stop_auto_collapse_timer(hwnd, inner);
+
                 if inner.state.mode == NotchMode::Hidden {
                     // In PeekBar or InvisibleHoverable mode, arm the 250ms hover-to-reveal delay.
                     start_peek_reveal_timer(hwnd, inner);
                 } else if matches!(inner.state.mode, NotchMode::Compact | NotchMode::LyricsSingle) {
-                    if !inner.state.suppress_hover_expand_until_leave {
+                    if inner.config.expand_on_hover && !inner.state.suppress_hover_expand_until_leave {
                         inner.state.on_hover_enter(&inner.config);
                         sync_anim_timer(hwnd, inner);
                         sync_lyrics_timer(hwnd, inner);
@@ -1466,11 +1786,17 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     inner.state.mode,
                     NotchMode::MediaExpanded | NotchMode::LyricsSplit
                 ) {
-                    inner
-                        .state
-                        .on_mouse_leave(&inner.config, inner.current_occlusion);
-                    sync_anim_timer(hwnd, inner);
-                    sync_lyrics_timer(hwnd, inner);
+                    // `0` ms (`Instant`) collapses immediately; positive delays arm `AUTO_COLLAPSE_TIMER_ID`.
+                    if NotchState::collapse_delay_ms(&inner.config).is_none() {
+                        stop_auto_collapse_timer(hwnd, inner);
+                        inner
+                            .state
+                            .on_mouse_leave(&inner.config, inner.current_occlusion);
+                        sync_anim_timer(hwnd, inner);
+                        sync_lyrics_timer(hwnd, inner);
+                    } else {
+                        start_auto_collapse_timer(hwnd, inner);
+                    }
                 }
             });
             LRESULT(0)
@@ -1544,6 +1870,23 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     return;
                 }
 
+                // When `expand_on_hover == false`, left-clicking the compact/single-line pill opens it.
+                if !inner.config.expand_on_hover
+                    && matches!(inner.state.mode, NotchMode::Compact | NotchMode::LyricsSingle)
+                {
+                    let pill = inner
+                        .state
+                        .current_pill_rect(inner.width_px as f32, inner.dpi_scale);
+                    if pill.contains_px(client_x, client_y)
+                        && inner.state.on_compact_click(&inner.config)
+                    {
+                        stop_auto_collapse_timer(hwnd, inner);
+                        sync_anim_timer(hwnd, inner);
+                        sync_lyrics_timer(hwnd, inner);
+                        return;
+                    }
+                }
+
                 if let Some(button) = inner.state.hit_test_media_button(
                     inner.width_px as f32,
                     inner.dpi_scale,
@@ -1588,6 +1931,7 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                             }
                         }
                         MediaButton::LyricsMinimizeSingle => {
+                            stop_auto_collapse_timer(hwnd, inner);
                             inner.state.pin_lyrics_single(&inner.config);
                             let offset_ms = inner.config.effective_lyrics_offset_ms();
                             inner.state.sync_lyrics_line(Instant::now(), offset_ms);
@@ -1689,6 +2033,9 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     && inner.state.lyrics_pinned_single
                 {
                     inner.state.set_mode(NotchMode::LyricsSingle, &inner.config);
+                } else {
+                    // Smoothly widen/narrow `Compact` between 164px (idle) and 228px (media + battery).
+                    inner.state.sync_compact_width(&inner.config);
                 }
 
                 let offset_ms = inner.config.effective_lyrics_offset_ms();
@@ -1780,6 +2127,31 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                         return;
                     }
 
+                    // In click-to-expand mode (`expand_on_hover == false`), clicking another
+                    // foreground window collapses an open expanded tray immediately.
+                    if !inner.config.expand_on_hover
+                        && matches!(
+                            inner.state.mode,
+                            NotchMode::MediaExpanded | NotchMode::LyricsSplit
+                        )
+                    {
+                        let mut pt = POINT::default();
+                        let cursor_inside = unsafe { GetCursorPos(&mut pt) }.is_ok()
+                            && unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool()
+                            && inner
+                                .state
+                                .hover_hit_rect(inner.width_px as f32, inner.dpi_scale)
+                                .contains_px(pt.x, pt.y);
+                        if !cursor_inside {
+                            stop_auto_collapse_timer(hwnd, inner);
+                            inner
+                                .state
+                                .on_mouse_leave(&inner.config, inner.current_occlusion);
+                            sync_anim_timer(hwnd, inner);
+                            sync_lyrics_timer(hwnd, inner);
+                        }
+                    }
+
                     let prev_occlusion = inner.current_occlusion;
                     let occlusion = detect_window_occlusion(
                         inner.target_monitor,
@@ -1801,6 +2173,8 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     inner.current_occlusion = occlusion;
 
                     let next_hidden = resolve_occlusion_hidden_behavior(occlusion, &inner.config);
+                    inner.state.is_maximized_topbar =
+                        next_hidden == Some(HiddenBehavior::PeekBar);
 
                     match next_hidden {
                         Some(behavior) => {
@@ -1911,6 +2285,73 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                 return LRESULT(0);
             }
 
+            if wparam.0 == BATTERY_TIMER_ID {
+                let mut hide_hwnd = false;
+                let _ = with_window_inner(hwnd, |rc| {
+                    let Ok(mut inner_guard) = rc.try_borrow_mut() else {
+                        return;
+                    };
+                    let inner = &mut *inner_guard;
+                    if inner.state.faulted || !inner.config.enabled {
+                        let _ = unsafe { KillTimer(Some(hwnd), BATTERY_TIMER_ID) };
+                        return;
+                    }
+
+                    let changed = inner.state.update_battery(read_battery_snapshot());
+                    inner.state.sync_compact_width(&inner.config);
+                    sync_anim_timer(hwnd, inner);
+                    if changed
+                        && inner.state.mode != NotchMode::Hidden
+                        && inner.timer_interval_ms.is_none()
+                    {
+                        hide_hwnd = render_now_or_fault(hwnd, inner);
+                    }
+                });
+
+                if hide_hwnd {
+                    let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+                }
+                return LRESULT(0);
+            }
+
+            if wparam.0 == AUTO_COLLAPSE_TIMER_ID {
+                let _ = with_window_inner(hwnd, |rc| {
+                    let Ok(mut inner_guard) = rc.try_borrow_mut() else {
+                        return;
+                    };
+                    let inner = &mut *inner_guard;
+                    stop_auto_collapse_timer(hwnd, inner);
+                    if inner.state.faulted
+                        || !inner.config.enabled
+                        || inner.state.overview_active
+                        || !matches!(
+                            inner.state.mode,
+                            NotchMode::MediaExpanded | NotchMode::LyricsSplit
+                        )
+                    {
+                        return;
+                    }
+
+                    // Verify cursor is still outside the expanded pill (including top hover bridge) before collapsing.
+                    let mut pt = POINT::default();
+                    let still_inside = unsafe { GetCursorPos(&mut pt) }.is_ok()
+                        && unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool()
+                        && inner
+                            .state
+                            .hover_hit_rect(inner.width_px as f32, inner.dpi_scale)
+                            .contains_px(pt.x, pt.y);
+
+                    if !still_inside {
+                        inner
+                            .state
+                            .on_mouse_leave(&inner.config, inner.current_occlusion);
+                        sync_anim_timer(hwnd, inner);
+                        sync_lyrics_timer(hwnd, inner);
+                    }
+                });
+                return LRESULT(0);
+            }
+
             if wparam.0 == SHRINK_GRACE_TIMER_ID {
                 let _ = unsafe { KillTimer(Some(hwnd), SHRINK_GRACE_TIMER_ID) };
                 let _ = with_window_inner(hwnd, |rc| {
@@ -1933,7 +2374,7 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                         && unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool()
                         && inner
                             .state
-                            .current_pill_rect(inner.width_px as f32, inner.dpi_scale)
+                            .hover_hit_rect(inner.width_px as f32, inner.dpi_scale)
                             .contains_px(pt.x, pt.y);
 
                     if !still_inside {
@@ -2044,6 +2485,8 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
             let _ = unsafe { KillTimer(Some(hwnd), CLOCK_TIMER_ID) };
             let _ = unsafe { KillTimer(Some(hwnd), LYRICS_SYNC_TIMER_ID) };
             let _ = unsafe { KillTimer(Some(hwnd), SHRINK_GRACE_TIMER_ID) };
+            let _ = unsafe { KillTimer(Some(hwnd), BATTERY_TIMER_ID) };
+            let _ = unsafe { KillTimer(Some(hwnd), AUTO_COLLAPSE_TIMER_ID) };
             let _ = with_window_inner(hwnd, |rc| {
                 if let Ok(mut inner) = rc.try_borrow_mut() {
                     if let Some(mut fs_mon) = inner.fullscreen_monitor.take() {
@@ -2055,6 +2498,7 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     inner.auto_overview_hwnd = None;
                     inner.timer_interval_ms = None;
                     inner.peek_reveal_pending = false;
+                    inner.auto_collapse_pending = false;
                     inner.lyrics_timer_active = false;
                     inner.tracking_mouse = false;
                     inner.event_rx = None;

@@ -60,6 +60,7 @@ export function ShellPage({
 }: ShellPageProps) {
   const enableShellLabelId = useId();
   const dockEnableLabelId = useId();
+  const switcherScrimLabelId = useId();
   const stageAutoRestoreLabelId = useId();
 
   const shellInstalled = moduleStatus.shellInstalled;
@@ -292,7 +293,52 @@ export function ShellPage({
         </SettingCard>
       </section>
 
-      {/* Sub-section 2: Stage Manager */}
+      {/* Sub-section 2: App Switcher */}
+      <section
+        id="shell-switcher"
+        aria-disabled={controlsLocked}
+        className={[
+          "scroll-mt-5 space-y-2.5",
+          controlsLocked ? "opacity-60" : "",
+        ].join(" ")}
+      >
+        <SectionTitle
+          title="App Switcher"
+          badge={
+            shellInstalled && !shellRunning ? "Applies on launch" : undefined
+          }
+        />
+        <SettingCard>
+          <div className="flex items-start justify-between gap-4 px-4 py-3.5">
+            <div>
+              <div
+                id={switcherScrimLabelId}
+                className="text-[13.5px] font-medium text-[var(--text-primary)]"
+              >
+                Switcher Dark Fade / Backdrop
+              </div>
+              <p className="mt-1 text-[12px] leading-relaxed text-[var(--text-secondary)]">
+                Draws a subtle horizontal dark gradient backdrop behind the left
+                Alt+Tab app switcher strip for extra contrast. Turn off for a
+                fully transparent background behind the cards.
+              </p>
+            </div>
+            <div className="pt-0.5">
+              <ToggleSwitch
+                id="shell-switcher-scrim-switch"
+                labelledBy={switcherScrimLabelId}
+                checked={config.switcherScrimEnabled}
+                disabled={controlsLocked}
+                onChange={(next) =>
+                  onUpdate({ switcherScrimEnabled: next })
+                }
+              />
+            </div>
+          </div>
+        </SettingCard>
+      </section>
+
+      {/* Sub-section 3: Stage Manager */}
       <section
         id="shell-stage-manager"
         aria-disabled={controlsLocked}

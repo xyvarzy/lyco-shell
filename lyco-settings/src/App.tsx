@@ -58,8 +58,22 @@ export default function App() {
     shellEnabled: true,
     dockEnabled: true,
     dockTheme: "dark",
+    switcherScrimEnabled: true,
     pinnedAppsCount: 1,
     hiddenTaskbarPinsCount: 0,
+    notch: {
+      enabled: true,
+      autoHideFullscreen: true,
+      autoHideMaximized: true,
+      allowHoverOnFullscreen: false,
+      showBarOnFullscreen: false,
+      expandOnHover: true,
+      floatingPill: false,
+      autoCollapseDelayMs: 2000,
+      batteryDisplay: "icon_and_percent",
+      compactDateFormat: "day_month_short",
+      monitorIndex: 0,
+    },
   });
   const [moduleStatus, setModuleStatus] = useState<ModuleStatusPayload>({
     shellInstalled: false,
@@ -162,9 +176,41 @@ export default function App() {
         shellEnabled: patch.shellEnabled ?? prev.shellEnabled,
         dockEnabled: patch.dockEnabled ?? prev.dockEnabled,
         dockTheme: patch.dockTheme ?? prev.dockTheme,
+        switcherScrimEnabled:
+          patch.switcherScrimEnabled ?? prev.switcherScrimEnabled,
         hiddenTaskbarPinsCount: patch.clearHiddenTaskbarPins
           ? 0
           : prev.hiddenTaskbarPinsCount,
+        notch: patch.notch
+          ? {
+              ...prev.notch,
+              enabled: patch.notch.enabled ?? prev.notch.enabled,
+              autoHideFullscreen:
+                patch.notch.autoHideFullscreen ?? prev.notch.autoHideFullscreen,
+              autoHideMaximized:
+                patch.notch.autoHideMaximized ?? prev.notch.autoHideMaximized,
+              allowHoverOnFullscreen:
+                patch.notch.allowHoverOnFullscreen ??
+                prev.notch.allowHoverOnFullscreen,
+              showBarOnFullscreen:
+                (patch.notch.allowHoverOnFullscreen ??
+                  prev.notch.allowHoverOnFullscreen)
+                  ? (patch.notch.showBarOnFullscreen ??
+                      prev.notch.showBarOnFullscreen)
+                  : false,
+              expandOnHover:
+                patch.notch.expandOnHover ?? prev.notch.expandOnHover,
+              floatingPill:
+                patch.notch.floatingPill ?? prev.notch.floatingPill,
+              autoCollapseDelayMs:
+                patch.notch.autoCollapseDelayMs ??
+                prev.notch.autoCollapseDelayMs,
+              batteryDisplay:
+                patch.notch.batteryDisplay ?? prev.notch.batteryDisplay,
+              compactDateFormat:
+                patch.notch.compactDateFormat ?? prev.notch.compactDateFormat,
+            }
+          : prev.notch,
       }));
       setSyncState("saving");
       setErrorMessage(null);
@@ -278,21 +324,21 @@ export default function App() {
     }
 
     if (segmentId === "notch") {
-      if (moduleStatus.notchInstalled && moduleStatus.notchRunning) {
+      if (config.notch.enabled && moduleStatus.shellRunning) {
         return {
           color: "bg-emerald-500",
-          label: "lyco-notch installed and running",
+          label: "lyco-notch enabled and active",
         };
       }
-      if (moduleStatus.notchInstalled) {
+      if (config.notch.enabled) {
         return {
           color: "bg-amber-400",
-          label: "lyco-notch installed (stopped)",
+          label: "lyco-notch enabled (waiting for lyco-shell)",
         };
       }
       return {
         color: "bg-zinc-500/40",
-        label: "lyco-notch not installed",
+        label: "lyco-notch disabled",
       };
     }
 
@@ -356,8 +402,7 @@ export default function App() {
                 isSegmentActive && segment.sections.length > 0;
               const statusDot = getSidebarStatusDot(segment.id);
               const showSoonBadge =
-                segment.badge &&
-                !(segment.id === "notch" && moduleStatus.notchInstalled);
+                segment.badge && segment.id !== "notch";
 
               return (
                 <div key={segment.id} className="space-y-1">
@@ -522,9 +567,12 @@ export default function App() {
 
           {activeSegment === "notch" && (
             <NotchPage
+              config={config}
               moduleStatus={moduleStatus}
               launchingNotch={launchingNotch}
+              saving={syncState === "saving"}
               onLaunchNotch={() => void handleLaunchNotch()}
+              onUpdate={(patch) => void applyUpdate(patch)}
             />
           )}
         </main>

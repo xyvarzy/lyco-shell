@@ -19,10 +19,12 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectComposition::{IDCompositionTarget, IDCompositionVisual};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL,
-    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory,
+    IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -34,12 +36,15 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::w;
 
-use crate::notch::config::NotchConfig;
+use crate::notch::config::{BatteryDisplayMode, NotchConfig};
 use crate::notch::lyrics::LyricsStatus;
-use crate::notch::providers::DecodedBitmap;
+use crate::notch::providers::power::{
+    COLOR_CHARGING_RGB, COLOR_CRITICAL_RED_RGB, COLOR_SAVER_AMBER_RGB,
+};
+use crate::notch::providers::{BatterySnapshot, DecodedBitmap};
 use crate::notch::state::{
     ExpandedMediaLayout, HiddenBehavior, LyricsSplitLayout, MediaButton, NotchMode, NotchState,
-    PillRect, ease_out_cubic,
+    PillRect, TOP_STATUS_STRIP_HEIGHT_DIP, TOP_STATUS_STRIP_TOP_PAD_DIP, ease_out_cubic,
 };
 use crate::win32::gpu_context::SharedGpuContext;
 
@@ -70,6 +75,14 @@ struct CachedTextFormats {
     title: IDWriteTextFormat,
     artist: IDWriteTextFormat,
     clock: IDWriteTextFormat,
+    compact_date: IDWriteTextFormat,
+    compact_date_centered: IDWriteTextFormat,
+    compact_date_small: IDWriteTextFormat,
+    battery_compact: IDWriteTextFormat,
+    battery_compact_centered: IDWriteTextFormat,
+    status_clock: IDWriteTextFormat,
+    status_date: IDWriteTextFormat,
+    status_battery: IDWriteTextFormat,
     lyric_active: IDWriteTextFormat,
     lyric_dim: IDWriteTextFormat,
     lyric_single: IDWriteTextFormat,
@@ -297,7 +310,63 @@ impl NotchRenderer {
 
                 let stroke_px = (1.0 * scale).max(1.0);
                 let bottom_r_px = state.corner_radius.value.max(2.0) * scale;
-                if let Ok((fill_geo, border_geo)) =
+                if cfg.floating_pill && !state.is_maximized_topbar {
+                    // Detached Dynamic Island-style 4-corner rounded pill (`height * 0.5` in Compact,
+                    // smoothly animating to `~23 * dpi_scale` when expanded).
+                    let pill_r = bottom_r_px
+                        .min(pill.height() * 0.5)
+                        .min(pill.width() * 0.5);
+                    let rounded = D2D1_ROUNDED_RECT {
+                        rect: to_d2d_rect(pill),
+                        radiusX: pill_r,
+                        radiusY: pill_r,
+                    };
+                    unsafe {
+                        self.d2d_ctx.FillRoundedRectangle(&rounded, &self.fill_brush);
+                    }
+
+                    if let Ok(clip_geo) =
+                        unsafe { self.gpu.d2d_factory.CreateRoundedRectangleGeometry(&rounded) }
+                    {
+                        let layer_params = D2D1_LAYER_PARAMETERS1 {
+                            contentBounds: to_d2d_rect(pill),
+                            geometricMask: std::mem::ManuallyDrop::new(Some(clip_geo.into())),
+                            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                            maskTransform: Matrix3x2::identity(),
+                            opacity: 1.0,
+                            opacityBrush: std::mem::ManuallyDrop::new(None),
+                            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                        };
+                        unsafe { self.d2d_ctx.PushLayer(&layer_params, None) };
+                        self.draw_media_contents(state, cfg, pill, scale, body_opacity);
+                        unsafe { self.d2d_ctx.PopLayer() };
+                        let mut mask_drop = layer_params.geometricMask;
+                        unsafe { std::mem::ManuallyDrop::drop(&mut mask_drop) };
+                    } else {
+                        self.draw_media_contents(state, cfg, pill, scale, body_opacity);
+                    }
+
+                    let half_stroke = stroke_px * 0.5;
+                    let border_r = (pill_r - half_stroke).max(1.0);
+                    let border_rounded = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: pill.left + half_stroke,
+                            top: pill.top + half_stroke,
+                            right: (pill.right - half_stroke).max(pill.left + half_stroke),
+                            bottom: (pill.bottom - half_stroke).max(pill.top + half_stroke),
+                        },
+                        radiusX: border_r,
+                        radiusY: border_r,
+                    };
+                    unsafe {
+                        self.d2d_ctx.DrawRoundedRectangle(
+                            &border_rounded,
+                            &self.border_brush,
+                            stroke_px,
+                            None,
+                        );
+                    }
+                } else if let Ok((fill_geo, border_geo)) =
                     self.build_notch_geometries(pill, scale, bottom_r_px, stroke_px)
                 {
                     unsafe {
@@ -473,6 +542,54 @@ impl NotchRenderer {
             DWRITE_FONT_WEIGHT_BOLD,
             true,
         );
+        let compact_date_opt = create_aligned_text_format(
+            &self.dwrite_factory,
+            11.5 * dpi_scale,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+        );
+        let compact_date_centered_opt = create_aligned_text_format(
+            &self.dwrite_factory,
+            11.5 * dpi_scale,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        );
+        let compact_date_small_opt = create_aligned_text_format(
+            &self.dwrite_factory,
+            10.8 * dpi_scale,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        );
+        let battery_compact_opt = create_aligned_text_format(
+            &self.dwrite_factory,
+            11.5 * dpi_scale,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+        );
+        let battery_compact_centered_opt = create_aligned_text_format(
+            &self.dwrite_factory,
+            11.5 * dpi_scale,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        );
+        let status_clock_opt = create_trimmed_text_format(
+            &self.dwrite_factory,
+            12.8 * dpi_scale,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            false,
+        );
+        let status_date_opt = create_trimmed_text_format(
+            &self.dwrite_factory,
+            12.2 * dpi_scale,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            true,
+        );
+        let status_battery_opt = create_aligned_text_format(
+            &self.dwrite_factory,
+            12.2 * dpi_scale,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+        );
         let lyric_active_opt = create_trimmed_text_format(
             &self.dwrite_factory,
             16.5 * dpi_scale,
@@ -502,6 +619,14 @@ impl NotchRenderer {
             Some(title),
             Some(artist),
             Some(clock),
+            Some(compact_date),
+            Some(compact_date_centered),
+            Some(compact_date_small),
+            Some(battery_compact),
+            Some(battery_compact_centered),
+            Some(status_clock),
+            Some(status_date),
+            Some(status_battery),
             Some(lyric_active),
             Some(lyric_dim),
             Some(lyric_single),
@@ -510,6 +635,14 @@ impl NotchRenderer {
             title_opt,
             artist_opt,
             clock_opt,
+            compact_date_opt,
+            compact_date_centered_opt,
+            compact_date_small_opt,
+            battery_compact_opt,
+            battery_compact_centered_opt,
+            status_clock_opt,
+            status_date_opt,
+            status_battery_opt,
             lyric_active_opt,
             lyric_dim_opt,
             lyric_single_opt,
@@ -520,6 +653,14 @@ impl NotchRenderer {
                 title,
                 artist,
                 clock,
+                compact_date,
+                compact_date_centered,
+                compact_date_small,
+                battery_compact,
+                battery_compact_centered,
+                status_clock,
+                status_date,
+                status_battery,
                 lyric_active,
                 lyric_dim,
                 lyric_single,
@@ -529,7 +670,7 @@ impl NotchRenderer {
     }
 
     fn draw_peek_handle(&self, pill: PillRect, scale: f32, alpha: f32) {
-        let bar_h = pill.height().clamp(2.5 * scale, 4.5 * scale);
+        let bar_h = safe_clamp_f32(pill.height(), 2.5 * scale, 4.5 * scale);
         let top_y = (1.0 * scale).min((pill.height() - bar_h).max(0.0));
         let radius = bar_h * 0.5;
 
@@ -605,7 +746,7 @@ impl NotchRenderer {
                 if show_single {
                     self.draw_lyrics_single(state, pill, scale, compact_alpha);
                 } else {
-                    self.draw_compact_contents(state, pill, scale, compact_alpha);
+                    self.draw_compact_contents(state, cfg, pill, scale, compact_alpha);
                 }
             }
         }
@@ -622,9 +763,9 @@ impl NotchRenderer {
                     || (state.lyrics_enabled
                         && pill.width() > (cfg.expanded_width + 40.0) * scale);
                 if show_split {
-                    self.draw_lyrics_split(state, pill, scale, expanded_alpha);
+                    self.draw_lyrics_split(state, cfg, pill, scale, expanded_alpha);
                 } else {
-                    self.draw_expanded_media(state, pill, scale, expanded_alpha);
+                    self.draw_expanded_media(state, cfg, pill, scale, expanded_alpha);
                 }
             }
         }
@@ -640,6 +781,8 @@ impl NotchRenderer {
     ) {
         let bar_w = (2.2 * scale).max(1.5);
         let bar_gap = 2.0 * scale;
+        let total_w = bar_w * 4.0 + bar_gap * 3.0;
+        let start_x = pill.right - pad_x - total_w;
         const BAR_OFFSETS: [f32; 4] = [0.0, 1.35, 2.70, 4.15];
         const BAR_FREQ_MUL: [f32; 4] = [1.0, 1.25, 0.90, 1.15];
 
@@ -662,9 +805,6 @@ impl NotchRenderer {
 
         let [ar, ag, ab] = state.spectrum_accent_rgb;
         self.set_accent(ar, ag, ab, bar_alpha);
-
-        let total_w = bar_w * 4.0 + bar_gap * 3.0;
-        let start_x = pill.right - pad_x - total_w;
         let mid_y = pill.top + pill.height() * 0.5;
 
         for (idx, &h_dip) in heights_dip.iter().enumerate() {
@@ -687,51 +827,198 @@ impl NotchRenderer {
         }
     }
 
-    fn draw_compact_contents(&self, state: &NotchState, pill: PillRect, scale: f32, alpha: f32) {
-        let pad_x = 10.0 * scale;
+    fn draw_compact_spectrum_6_bars_at(
+        &self,
+        state: &NotchState,
+        pill: PillRect,
+        start_x: f32,
+        bar_w: f32,
+        bar_gap: f32,
+        scale: f32,
+        alpha: f32,
+    ) {
+        const BAR_OFFSETS: [f32; 6] = [0.0, 1.05, 2.15, 3.25, 4.35, 5.40];
+        const BAR_FREQ_MUL: [f32; 6] = [0.95, 1.25, 1.05, 1.35, 0.90, 1.15];
 
-        if state.media.has_session {
-            let art_size = (pill.height() - 14.0 * scale).clamp(14.0 * scale, 20.0 * scale);
-            let art_left = pill.left + pad_x;
-            let art_top = pill.top + (pill.height() - art_size) * 0.5;
-            let art_rect = PillRect {
-                left: art_left,
-                top: art_top,
-                right: art_left + art_size,
-                bottom: art_top + art_size,
+        let heights_dip: [f32; 6] = if state.media.is_playing {
+            let mut out = [2.6; 6];
+            for idx in 0..6 {
+                let wave = 0.5
+                    + 0.5 * (state.spectrum_phase * BAR_FREQ_MUL[idx] + BAR_OFFSETS[idx]).sin();
+                out[idx] = 3.2 + wave * 12.8;
+            }
+            out
+        } else {
+            // 6 clean horizontal dots vertically centered at `center_y` when paused/idle.
+            [2.4; 6]
+        };
+        let bar_alpha = if state.media.is_playing {
+            0.90 * alpha
+        } else {
+            0.40 * alpha
+        };
+
+        let [ar, ag, ab] = state.spectrum_accent_rgb;
+        self.set_accent(ar, ag, ab, bar_alpha);
+
+        let mid_y = pill.top + pill.height() * 0.5;
+
+        for (idx, &h_dip) in heights_dip.iter().enumerate() {
+            let bh = (h_dip * scale)
+                .min(pill.height() - 8.0 * scale)
+                .max(bar_w);
+            let bx = start_x + (idx as f32) * (bar_w + bar_gap);
+            let bar_rounded = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: bx,
+                    top: mid_y - bh * 0.5,
+                    right: bx + bar_w,
+                    bottom: mid_y + bh * 0.5,
+                },
+                radiusX: bar_w * 0.5,
+                radiusY: bar_w * 0.5,
             };
-
-            self.draw_album_art_box(art_rect, 5.0 * scale, scale, alpha);
-            self.draw_compact_spectrum_bars(state, pill, pad_x, scale, alpha);
+            unsafe {
+                self.d2d_ctx
+                    .FillRoundedRectangle(&bar_rounded, &self.accent_brush);
+            }
         }
+    }
 
-        // Centered 24-hour clock ("HH:MM") in Compact mode
-        if !state.clock_text.is_empty() {
-            if let Some(ref tf) = self.text_formats {
-                let side_inset = if state.media.has_session {
-                    34.0 * scale
-                } else {
-                    10.0 * scale
-                };
-                if pill.width() > side_inset * 2.0 + 16.0 * scale {
-                    let clock_rect = D2D_RECT_F {
-                        left: pill.left + side_inset,
+    fn draw_compact_contents(
+        &self,
+        state: &NotchState,
+        cfg: &NotchConfig,
+        pill: PillRect,
+        scale: f32,
+        alpha: f32,
+    ) {
+        let center_x = pill.left + pill.width() * 0.5;
+        let cy = pill.top + pill.height() * 0.5;
+
+        // Clock optical bounds (`15.0 * dpi_scale` Bold `"HH:MM"` is ~40 DIP wide).
+        let clock_half_w = 20.0 * scale;
+        let clock_left = center_x - clock_half_w;
+        let clock_right = center_x + clock_half_w;
+
+        let bat_mode = cfg.battery_display;
+        let inner_gap = 12.0 * scale;
+        let is_single_right_element =
+            matches!(bat_mode, BatteryDisplayMode::Icon | BatteryDisplayMode::Percent);
+        // Shared midpoint anchors for `Icon` and `Percent` so outer margin == inner gap
+        // and both modes sit at the exact same right-zone center in idle and media states.
+        let left_zone_cx = (pill.left + clock_left) * 0.5;
+        let right_zone_cx = (clock_right + pill.right) * 0.5;
+
+        // 1. Left zone: 6-bar spectrum (active media) OR short date (idle).
+        if state.media.has_session {
+            let (bar_w, bar_gap) = compact_spectrum_6_metrics(bat_mode, scale);
+            let spec_w = bar_w * 6.0 + bar_gap * 5.0;
+            let spec_start_x = if is_single_right_element {
+                (left_zone_cx - spec_w * 0.5).max(pill.left + 10.0 * scale)
+            } else {
+                (clock_left - inner_gap - spec_w).max(pill.left + 10.0 * scale)
+            };
+            self.draw_compact_spectrum_6_bars_at(
+                state,
+                pill,
+                spec_start_x,
+                bar_w,
+                bar_gap,
+                scale,
+                alpha,
+            );
+        } else if state.battery.present {
+            let short_date = state.compact_date_text(cfg.compact_date_format);
+            let (date_left, date_right) = if is_single_right_element {
+                (pill.left + 6.0 * scale, (clock_left - 4.0 * scale).max(pill.left + 6.0 * scale))
+            } else {
+                let r = clock_left - inner_gap;
+                ((pill.left + 8.0 * scale).min(r), r)
+            };
+            if !short_date.is_empty() && date_right - date_left >= 16.0 * scale {
+                if let Some(ref tf) = self.text_formats {
+                    let date_rect = D2D_RECT_F {
+                        left: date_left,
                         top: pill.top,
-                        right: pill.right - side_inset,
+                        right: date_right,
                         bottom: pill.bottom,
                     };
-                    let clock_utf16: Vec<u16> = state.clock_text.encode_utf16().collect();
-                    self.set_accent(CLOCK_R, CLOCK_G, CLOCK_B, alpha);
+                    let date_utf16: Vec<u16> = short_date.encode_utf16().collect();
+                    let date_fmt = match bat_mode {
+                        BatteryDisplayMode::Icon => &tf.compact_date_small,
+                        BatteryDisplayMode::Percent => &tf.compact_date_centered,
+                        BatteryDisplayMode::IconAndPercent => &tf.compact_date,
+                    };
+                    let date_alpha = if bat_mode == BatteryDisplayMode::Icon {
+                        0.72 * alpha
+                    } else {
+                        0.80 * alpha
+                    };
+                    self.set_accent(1.0, 1.0, 1.0, date_alpha);
                     unsafe {
                         self.d2d_ctx.DrawText(
-                            &clock_utf16,
-                            &tf.clock,
-                            &clock_rect,
+                            &date_utf16,
+                            date_fmt,
+                            &date_rect,
                             &self.accent_brush,
                             D2D1_DRAW_TEXT_OPTIONS_CLIP,
                             DWRITE_MEASURING_MODE_NATURAL,
                         );
                     }
+                }
+            }
+        }
+
+        // 2. Right zone: vertical battery anchored identically in BOTH idle and active media modes.
+        //    - `Icon` & `Percent`: centered at `right_zone_cx = (clock_right + pill.right) * 0.5`.
+        //    - `IconAndPercent`: anchored at `clock_right + inner_gap`.
+        if state.battery.present {
+            let bat_group_w = battery_indicator_width_px(state.battery, bat_mode, scale, true);
+            let min_bat_x = clock_right + 6.0 * scale;
+            let max_bat_x = (pill.right - 10.0 * scale - bat_group_w).max(min_bat_x);
+            let bat_x = if is_single_right_element {
+                safe_clamp_f32(right_zone_cx - bat_group_w * 0.5, min_bat_x, max_bat_x)
+            } else {
+                (clock_right + inner_gap).min(max_bat_x)
+            };
+            if pill.right - bat_x >= 8.0 * scale {
+                self.draw_battery_indicator(
+                    state.battery,
+                    bat_mode,
+                    bat_x,
+                    cy,
+                    scale,
+                    alpha,
+                    0.82 * alpha,
+                    true,
+                );
+            }
+        }
+
+        // 3. Center zone: bold 24-hour clock strictly centered at `center_x`.
+        if !state.clock_text.is_empty() {
+            if let Some(ref tf) = self.text_formats {
+                let sym_half = (clock_half_w + 4.0 * scale)
+                    .min(pill.width() * 0.5 - 8.0 * scale)
+                    .max(18.0 * scale);
+                let sym_clock_rect = D2D_RECT_F {
+                    left: center_x - sym_half,
+                    top: pill.top,
+                    right: center_x + sym_half,
+                    bottom: pill.bottom,
+                };
+                let clock_utf16: Vec<u16> = state.clock_text.encode_utf16().collect();
+                self.set_accent(CLOCK_R, CLOCK_G, CLOCK_B, alpha);
+                unsafe {
+                    self.d2d_ctx.DrawText(
+                        &clock_utf16,
+                        &tf.clock,
+                        &sym_clock_rect,
+                        &self.accent_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
                 }
             }
         }
@@ -741,7 +1028,7 @@ impl NotchRenderer {
         let pad_x = 10.0 * scale;
 
         if state.media.has_session {
-            let art_size = (pill.height() - 14.0 * scale).clamp(14.0 * scale, 20.0 * scale);
+            let art_size = safe_clamp_f32(pill.height() - 14.0 * scale, 14.0 * scale, 20.0 * scale);
             let art_left = pill.left + pad_x;
             let art_top = pill.top + (pill.height() - art_size) * 0.5;
             let art_rect = PillRect {
@@ -848,12 +1135,338 @@ impl NotchRenderer {
         }
     }
 
-    fn draw_expanded_media(&self, state: &NotchState, pill: PillRect, scale: f32, alpha: f32) {
+    fn draw_top_status_strip(
+        &self,
+        state: &NotchState,
+        _cfg: &NotchConfig,
+        pill: PillRect,
+        pad_x_dip: f32,
+        scale: f32,
+        alpha: f32,
+    ) {
+        let strip_top = pill.top + TOP_STATUS_STRIP_TOP_PAD_DIP * scale;
+        let strip_bottom = strip_top + TOP_STATUS_STRIP_HEIGHT_DIP * scale;
+        let strip_cy = (strip_top + strip_bottom) * 0.5;
+        let pad_x = pad_x_dip * scale;
+        let center_x = pill.left + pill.width() * 0.5;
+
+        // Expanded modes (`MediaExpanded` & `LyricsSplit`) ALWAYS show `Icon + Percent`
+        // regardless of `config.battery_display` (which only governs `Compact`).
+        let bat_x = if state.battery.present {
+            let bat_mode = BatteryDisplayMode::IconAndPercent;
+            let group_w = battery_indicator_width_px(state.battery, bat_mode, scale, false);
+            let x = (pill.right - pad_x - group_w).max(pill.left + pad_x + 56.0 * scale);
+            self.draw_battery_indicator(
+                state.battery,
+                bat_mode,
+                x,
+                strip_cy,
+                scale,
+                alpha,
+                0.85 * alpha,
+                false,
+            );
+            Some(x)
+        } else {
+            None
+        };
+
+        if let Some(ref tf) = self.text_formats {
+            // Left: clock (`HH:MM`)
+            if !state.clock_text.is_empty() {
+                let clock_rect = D2D_RECT_F {
+                    left: pill.left + pad_x,
+                    top: strip_top,
+                    right: (pill.left + pad_x + 54.0 * scale).min(pill.right - pad_x),
+                    bottom: strip_bottom,
+                };
+                let clock_utf16: Vec<u16> = state.clock_text.encode_utf16().collect();
+                self.set_accent(1.0, 1.0, 1.0, 0.90 * alpha);
+                unsafe {
+                    self.d2d_ctx.DrawText(
+                        &clock_utf16,
+                        &tf.status_clock,
+                        &clock_rect,
+                        &self.accent_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
+
+            // Center: formatted date (`WEDNESDAY, 23 Dec 2026`) strictly centered at `center_x`
+            if !state.date_text.is_empty() {
+                let left_bound = pill.left + pad_x + 48.0 * scale;
+                let right_bound = match bat_x {
+                    Some(bx) => bx - 8.0 * scale,
+                    None => pill.right - pad_x - 48.0 * scale,
+                };
+                let half_avail = (center_x - left_bound).min(right_bound - center_x);
+                if half_avail > 28.0 * scale {
+                    let date_rect = D2D_RECT_F {
+                        left: center_x - half_avail,
+                        top: strip_top,
+                        right: center_x + half_avail,
+                        bottom: strip_bottom,
+                    };
+                    let date_utf16: Vec<u16> = state.date_text.encode_utf16().collect();
+                    self.set_accent(1.0, 1.0, 1.0, 0.80 * alpha);
+                    unsafe {
+                        self.d2d_ctx.DrawText(
+                            &date_utf16,
+                            &tf.status_date,
+                            &date_rect,
+                            &self.accent_brush,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw_battery_indicator(
+        &self,
+        bat: BatterySnapshot,
+        mode: BatteryDisplayMode,
+        x: f32,
+        cy: f32,
+        scale: f32,
+        alpha: f32,
+        text_alpha: f32,
+        compact_size: bool,
+    ) {
+        if !bat.present {
+            return;
+        }
+
+        let show_icon = matches!(
+            mode,
+            BatteryDisplayMode::Icon | BatteryDisplayMode::IconAndPercent
+        );
+        let show_percent = matches!(
+            mode,
+            BatteryDisplayMode::IconAndPercent | BatteryDisplayMode::Percent
+        );
+
+        let mut cursor_x = x;
+
+        if show_icon {
+            let show_saver_badge = !bat.is_charging && bat.is_saver;
+            let body_w = if compact_size {
+                9.5 * scale
+            } else {
+                9.0 * scale
+            };
+            let body_h = if compact_size {
+                15.0 * scale
+            } else {
+                14.0 * scale
+            };
+            let nub_w = if compact_size {
+                4.5 * scale
+            } else {
+                4.2 * scale
+            };
+            let nub_h = if compact_size {
+                1.8 * scale
+            } else {
+                1.6 * scale
+            };
+            let nub_gap = 0.7 * scale;
+            let total_h = nub_h + nub_gap + body_h;
+            let top_y = cy - total_h * 0.5;
+            let body_top = top_y + nub_h + nub_gap;
+
+            let stroke = (1.1 * scale).max(1.0);
+            let corner_r = (2.4 * scale).min(body_w * 0.32);
+
+            let body_rect = D2D_RECT_F {
+                left: cursor_x,
+                top: body_top,
+                right: cursor_x + body_w,
+                bottom: body_top + body_h,
+            };
+            let capsule = D2D1_ROUNDED_RECT {
+                rect: body_rect,
+                radiusX: corner_r,
+                radiusY: corner_r,
+            };
+
+            // Inner fill bar grows from bottom to top proportional to `percent / 100.0` (min `2px`).
+            let inset = (1.6 * scale).max(1.3);
+            let max_fill_h = (body_h - inset * 2.0).max(2.0);
+            let fill_h =
+                safe_clamp_f32(max_fill_h * (bat.percent as f32 / 100.0), 2.0, max_fill_h);
+            let fill_r = (corner_r - inset * 0.5).max(0.8);
+            let fill_rect = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: body_rect.left + inset,
+                    top: body_rect.bottom - inset - fill_h,
+                    right: body_rect.right - inset,
+                    bottom: body_rect.bottom - inset,
+                },
+                radiusX: fill_r,
+                radiusY: fill_r,
+            };
+
+            let [fr, fg, fb] = bat.fill_rgb();
+            self.set_accent(fr, fg, fb, 0.95 * alpha);
+            unsafe {
+                self.d2d_ctx
+                    .FillRoundedRectangle(&fill_rect, &self.accent_brush);
+            }
+
+            // Capsule border & top positive terminal nub: amber when Battery Saver is active.
+            if show_saver_badge {
+                let [sr, sg, sb] = COLOR_SAVER_AMBER_RGB;
+                self.set_accent(sr, sg, sb, 0.95 * alpha);
+            } else {
+                self.set_accent(1.0, 1.0, 1.0, 0.62 * alpha);
+            }
+            unsafe {
+                self.d2d_ctx
+                    .DrawRoundedRectangle(&capsule, &self.accent_brush, stroke, None);
+            }
+
+            let body_cx = body_rect.left + body_w * 0.5;
+            let nub = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: body_cx - nub_w * 0.5,
+                    top: top_y,
+                    right: body_cx + nub_w * 0.5,
+                    bottom: top_y + nub_h,
+                },
+                radiusX: nub_h * 0.5,
+                radiusY: nub_h * 0.5,
+            };
+            unsafe {
+                self.d2d_ctx.FillRoundedRectangle(&nub, &self.accent_brush);
+            }
+
+            // Small vertical white lightning bolt centered inside the capsule when charging.
+            if bat.is_charging {
+                let body_cy = body_rect.top + body_h * 0.5;
+                let bolt_h = body_h * 0.56;
+                let bolt_w = body_w * 0.28;
+                let bolt_stroke = (1.25 * scale).max(1.0);
+                self.set_accent(1.0, 1.0, 1.0, 0.98 * alpha);
+                unsafe {
+                    self.d2d_ctx.DrawLine(
+                        Vector2 {
+                            x: body_cx + bolt_w * 0.35,
+                            y: body_cy - bolt_h * 0.5,
+                        },
+                        Vector2 {
+                            x: body_cx - bolt_w * 0.65,
+                            y: body_cy + 0.35 * scale,
+                        },
+                        &self.accent_brush,
+                        bolt_stroke,
+                        None,
+                    );
+                    self.d2d_ctx.DrawLine(
+                        Vector2 {
+                            x: body_cx - bolt_w * 0.65,
+                            y: body_cy + 0.35 * scale,
+                        },
+                        Vector2 {
+                            x: body_cx + bolt_w * 0.65,
+                            y: body_cy - 0.35 * scale,
+                        },
+                        &self.accent_brush,
+                        bolt_stroke,
+                        None,
+                    );
+                    self.d2d_ctx.DrawLine(
+                        Vector2 {
+                            x: body_cx + bolt_w * 0.65,
+                            y: body_cy - 0.35 * scale,
+                        },
+                        Vector2 {
+                            x: body_cx - bolt_w * 0.35,
+                            y: body_cy + bolt_h * 0.5,
+                        },
+                        &self.accent_brush,
+                        bolt_stroke,
+                        None,
+                    );
+                }
+            }
+
+            cursor_x = body_rect.right + 4.5 * scale;
+        }
+
+        // Percentage text (`"XX%"`), right-aligned so the `%` stays flush-right from `100%` to `9%`.
+        if show_percent {
+            if let Some(ref tf) = self.text_formats {
+                let text_w = battery_text_width_px(bat.percent, scale, compact_size);
+                let text_rect = D2D_RECT_F {
+                    left: cursor_x,
+                    top: cy - 8.0 * scale,
+                    right: cursor_x + text_w,
+                    bottom: cy + 8.0 * scale,
+                };
+                let pct_text = format!("{}%", bat.percent);
+                let utf16: Vec<u16> = pct_text.encode_utf16().collect();
+                if bat.is_critical_text() {
+                    let [rr, rg, rb] = COLOR_CRITICAL_RED_RGB;
+                    self.set_accent(rr, rg, rb, alpha);
+                } else if mode == BatteryDisplayMode::Percent && bat.is_charging {
+                    let [cr, cg, cb] = COLOR_CHARGING_RGB;
+                    self.set_accent(cr, cg, cb, 0.92 * alpha);
+                } else if mode == BatteryDisplayMode::Percent && bat.is_saver {
+                    let [sr, sg, sb] = COLOR_SAVER_AMBER_RGB;
+                    self.set_accent(sr, sg, sb, 0.92 * alpha);
+                } else {
+                    self.set_accent(1.0, 1.0, 1.0, text_alpha);
+                }
+                let fmt = if compact_size {
+                    if mode == BatteryDisplayMode::Percent {
+                        &tf.battery_compact_centered
+                    } else {
+                        &tf.battery_compact
+                    }
+                } else {
+                    &tf.status_battery
+                };
+                unsafe {
+                    self.d2d_ctx.DrawText(
+                        &utf16,
+                        fmt,
+                        &text_rect,
+                        &self.accent_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
+        }
+    }
+
+    fn draw_expanded_media(
+        &self,
+        state: &NotchState,
+        cfg: &NotchConfig,
+        pill: PillRect,
+        scale: f32,
+        alpha: f32,
+    ) {
+        self.draw_top_status_strip(state, cfg, pill, 28.0, scale, alpha);
         let layout = ExpandedMediaLayout::compute(pill, scale);
         self.draw_media_pane(state, layout, true, scale, alpha);
     }
 
-    fn draw_lyrics_split(&self, state: &NotchState, pill: PillRect, scale: f32, alpha: f32) {
+    fn draw_lyrics_split(
+        &self,
+        state: &NotchState,
+        cfg: &NotchConfig,
+        pill: PillRect,
+        scale: f32,
+        alpha: f32,
+    ) {
+        self.draw_top_status_strip(state, cfg, pill, 20.0, scale, alpha);
         let layout = LyricsSplitLayout::compute(pill, scale);
 
         // Left 50% pane: media controls with `LyricsToggle` kept visible in active state.
@@ -1603,9 +2216,65 @@ impl NotchRenderer {
     }
 }
 
+#[inline]
+fn safe_clamp_f32(value: f32, min: f32, max: f32) -> f32 {
+    if !min.is_finite() || !max.is_finite() {
+        return if value.is_finite() { value } else { 0.0 };
+    }
+    let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
+    if !value.is_finite() {
+        return lo;
+    }
+    if value < lo {
+        lo
+    } else if value > hi {
+        hi
+    } else {
+        value
+    }
+}
+
 fn smoothstep(t: f32) -> f32 {
     let x = t.clamp(0.0, 1.0);
     x * x * (3.0 - 2.0 * x)
+}
+
+/// Returns `(bar_w_px, bar_gap_px)` for the 6-bar compact equalizer spectrum,
+/// balanced against the active `BatteryDisplayMode` on the right side of the clock.
+fn compact_spectrum_6_metrics(mode: BatteryDisplayMode, scale: f32) -> (f32, f32) {
+    match mode {
+        BatteryDisplayMode::IconAndPercent => ((2.4 * scale).max(1.6), 3.0 * scale),
+        BatteryDisplayMode::Percent => ((2.2 * scale).max(1.5), 2.4 * scale),
+        BatteryDisplayMode::Icon => ((2.0 * scale).max(1.4), 2.2 * scale),
+    }
+}
+
+fn battery_text_width_px(percent: u8, scale: f32, compact_size: bool) -> f32 {
+    if percent >= 100 {
+        (if compact_size { 32.0 } else { 33.0 }) * scale
+    } else if percent >= 10 {
+        (if compact_size { 25.0 } else { 25.5 }) * scale
+    } else {
+        (if compact_size { 18.5 } else { 19.0 }) * scale
+    }
+}
+
+fn battery_indicator_width_px(
+    bat: BatterySnapshot,
+    mode: BatteryDisplayMode,
+    scale: f32,
+    compact_size: bool,
+) -> f32 {
+    if !bat.present {
+        return 0.0;
+    }
+    let capsule_w = (if compact_size { 9.5 } else { 9.0 }) * scale;
+    let text_w = battery_text_width_px(bat.percent, scale, compact_size);
+    match mode {
+        BatteryDisplayMode::Icon => capsule_w,
+        BatteryDisplayMode::IconAndPercent => capsule_w + 4.5 * scale + text_w,
+        BatteryDisplayMode::Percent => text_w,
+    }
 }
 
 fn to_d2d_rect(r: PillRect) -> D2D_RECT_F {
@@ -1623,6 +2292,20 @@ fn create_trimmed_text_format(
     weight: DWRITE_FONT_WEIGHT,
     centered: bool,
 ) -> Option<IDWriteTextFormat> {
+    let alignment = if centered {
+        DWRITE_TEXT_ALIGNMENT_CENTER
+    } else {
+        DWRITE_TEXT_ALIGNMENT_LEADING
+    };
+    create_aligned_text_format(factory, font_size_px, weight, alignment)
+}
+
+fn create_aligned_text_format(
+    factory: &IDWriteFactory,
+    font_size_px: f32,
+    weight: DWRITE_FONT_WEIGHT,
+    alignment: DWRITE_TEXT_ALIGNMENT,
+) -> Option<IDWriteTextFormat> {
     let format = unsafe {
         factory.CreateTextFormat(
             w!("Segoe UI"),
@@ -1638,9 +2321,7 @@ fn create_trimmed_text_format(
 
     let _ = unsafe { format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP) };
     let _ = unsafe { format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER) };
-    if centered {
-        let _ = unsafe { format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER) };
-    }
+    let _ = unsafe { format.SetTextAlignment(alignment) };
 
     if let Ok(ellipsis) = unsafe { factory.CreateEllipsisTrimmingSign(&format) } {
         let trimming = DWRITE_TRIMMING {
@@ -1791,4 +2472,41 @@ fn create_notch_path(
     }
 
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::battery_indicator_width_px;
+    use crate::notch::config::{BatteryDisplayMode, CompactDateFormat};
+    use crate::notch::providers::BatterySnapshot;
+    use crate::notch::state::format_compact_date_from_parts;
+
+    #[test]
+    fn compact_date_formatter_supports_short_and_numeric_variants() {
+        assert_eq!(
+            format_compact_date_from_parts(23, 12, CompactDateFormat::DayMonthShort),
+            "23 Dec"
+        );
+        assert_eq!(
+            format_compact_date_from_parts(23, 12, CompactDateFormat::DayMonthNumeric),
+            "23/12"
+        );
+        assert_eq!(
+            format_compact_date_from_parts(5, 1, CompactDateFormat::DayMonthNumeric),
+            "05/01"
+        );
+    }
+
+    #[test]
+    fn battery_indicator_width_tracks_display_mode() {
+        let bat = BatterySnapshot::from_raw(0, 1, 82, 0);
+        let w_icon = battery_indicator_width_px(bat, BatteryDisplayMode::Icon, 1.0, true);
+        let w_pct = battery_indicator_width_px(bat, BatteryDisplayMode::Percent, 1.0, true);
+        let w_both =
+            battery_indicator_width_px(bat, BatteryDisplayMode::IconAndPercent, 1.0, true);
+
+        assert!(w_icon > 0.0);
+        assert!(w_pct > 0.0);
+        assert!(w_both > w_icon && w_both > w_pct);
+    }
 }

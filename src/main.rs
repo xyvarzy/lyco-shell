@@ -1,5 +1,6 @@
 pub mod anim;
 pub mod config;
+pub mod notch;
 pub mod shell;
 pub mod win32;
 
@@ -40,7 +41,35 @@ fn main() -> ExitCode {
         }
     };
 
-    if let Err(err) = app.run() {
+    let (startup_cfg, _) = config::AppConfig::load_or_create();
+    let mut notch_ctrl = if startup_cfg.notch.enabled {
+        match win32::gpu_context::SharedGpuContext::new() {
+            Ok(gpu) => match notch::NotchController::new(notch::NotchInitContext {
+                gpu: Some(gpu),
+                config: startup_cfg.notch,
+            }) {
+                Ok(ctrl) => Some(ctrl),
+                Err(err) => {
+                    tracing::error!(error = %err, "Failed to initialize lyco-notch; continuing without notch");
+                    None
+                }
+            },
+            Err(err) => {
+                tracing::error!(error = %err, "Failed to create GPU context for lyco-notch; continuing without notch");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let run_result = app.run();
+
+    if let Some(ref mut ctrl) = notch_ctrl {
+        ctrl.shutdown();
+    }
+
+    if let Err(err) = run_result {
         tracing::error!(error = %err, "lyco-shell exited with runtime error");
         return ExitCode::FAILURE;
     }

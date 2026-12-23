@@ -12,8 +12,22 @@ const FALLBACK_CONFIG: ConfigPayload = {
   shellEnabled: true,
   dockEnabled: true,
   dockTheme: "dark",
+  switcherScrimEnabled: true,
   pinnedAppsCount: 1,
   hiddenTaskbarPinsCount: 0,
+  notch: {
+    enabled: true,
+    autoHideFullscreen: true,
+    autoHideMaximized: true,
+    allowHoverOnFullscreen: false,
+    showBarOnFullscreen: false,
+    expandOnHover: true,
+    floatingPill: false,
+    autoCollapseDelayMs: 2000,
+    batteryDisplay: "icon_and_percent",
+    compactDateFormat: "day_month_short",
+    monitorIndex: 0,
+  },
 };
 
 const FALLBACK_MODULE_STATUS: ModuleStatusPayload = {
@@ -46,9 +60,42 @@ export async function persistConfig(
       shellEnabled: input.shellEnabled ?? FALLBACK_CONFIG.shellEnabled,
       dockEnabled: input.dockEnabled ?? FALLBACK_CONFIG.dockEnabled,
       dockTheme: input.dockTheme ?? FALLBACK_CONFIG.dockTheme,
+      switcherScrimEnabled:
+        input.switcherScrimEnabled ?? FALLBACK_CONFIG.switcherScrimEnabled,
       hiddenTaskbarPinsCount: input.clearHiddenTaskbarPins
         ? 0
         : FALLBACK_CONFIG.hiddenTaskbarPinsCount,
+      notch: {
+        ...FALLBACK_CONFIG.notch,
+        enabled: input.notch?.enabled ?? FALLBACK_CONFIG.notch.enabled,
+        autoHideFullscreen:
+          input.notch?.autoHideFullscreen ??
+          FALLBACK_CONFIG.notch.autoHideFullscreen,
+        autoHideMaximized:
+          input.notch?.autoHideMaximized ??
+          FALLBACK_CONFIG.notch.autoHideMaximized,
+        allowHoverOnFullscreen:
+          input.notch?.allowHoverOnFullscreen ??
+          FALLBACK_CONFIG.notch.allowHoverOnFullscreen,
+        showBarOnFullscreen:
+          (input.notch?.allowHoverOnFullscreen ??
+            FALLBACK_CONFIG.notch.allowHoverOnFullscreen)
+            ? (input.notch?.showBarOnFullscreen ??
+                FALLBACK_CONFIG.notch.showBarOnFullscreen)
+            : false,
+        expandOnHover:
+          input.notch?.expandOnHover ?? FALLBACK_CONFIG.notch.expandOnHover,
+        floatingPill:
+          input.notch?.floatingPill ?? FALLBACK_CONFIG.notch.floatingPill,
+        autoCollapseDelayMs:
+          input.notch?.autoCollapseDelayMs ??
+          FALLBACK_CONFIG.notch.autoCollapseDelayMs,
+        batteryDisplay:
+          input.notch?.batteryDisplay ?? FALLBACK_CONFIG.notch.batteryDisplay,
+        compactDateFormat:
+          input.notch?.compactDateFormat ??
+          FALLBACK_CONFIG.notch.compactDateFormat,
+      },
     };
   }
   return invoke<ConfigPayload>("save_config", { input });

@@ -7,6 +7,7 @@ fn main() {
     println!("cargo:rerun-if-changed=lyco-shell.exe.manifest");
     println!("cargo:rerun-if-changed=assets/icons/lyco-shell.ico");
     println!("cargo:rerun-if-changed=assets/icons/lyco-tray.ico");
+    println!("cargo:rerun-if-env-changed=LYCO_DEV_NO_UIACCESS");
 
     let profile = env::var("PROFILE").unwrap_or_default();
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -22,7 +23,8 @@ fn main() {
     let tray_icon_path = manifest_dir.join("assets").join("icons").join("lyco-tray.ico");
     let manifest_path = manifest_dir.join("lyco-shell.exe.manifest");
 
-    let include_manifest = profile == "release" && manifest_path.is_file();
+    let dev_no_uiaccess = env::var("LYCO_DEV_NO_UIACCESS").as_deref() == Ok("1");
+    let include_manifest = !dev_no_uiaccess && profile == "release" && manifest_path.is_file();
     let include_icon = icon_path.is_file();
     let include_tray_icon = tray_icon_path.is_file();
 

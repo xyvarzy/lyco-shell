@@ -1,11 +1,13 @@
-import { useId, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import {
   AppWindow,
+  Check,
   CheckSquare,
   Eye,
   Maximize2,
   MousePointerClick,
   PanelTop,
+  RotateCcw,
   Square,
 } from "lucide-react";
 import {
@@ -15,6 +17,8 @@ import {
   ToggleSwitch,
 } from "../components/ui";
 import type {
+  BatteryDisplayMode,
+  CompactDateFormat,
   ConfigPayload,
   ModuleStatusPayload,
   SaveConfigInput,
@@ -35,15 +39,77 @@ const NOTCH_THEMES = [
 ] as const;
 
 const COLLAPSE_DELAYS = [
-  { value: "1s", label: "1s" },
-  { value: "2s", label: "2s" },
-  { value: "4s", label: "4s" },
+  { value: "0", label: "Instant" },
+  { value: "1000", label: "1s" },
+  { value: "2000", label: "2s" },
 ] as const;
+
+const BATTERY_DISPLAY_OPTIONS: readonly {
+  value: BatteryDisplayMode;
+  label: string;
+}[] = [
+  { value: "icon", label: "Icon" },
+  { value: "percent", label: "Percent" },
+  { value: "icon_and_percent", label: "Both" },
+];
+
+const COMPACT_DATE_OPTIONS: readonly {
+  value: CompactDateFormat;
+  label: string;
+}[] = [
+  { value: "day_month_short", label: "23 Dec" },
+  { value: "day_month_numeric", label: "23/12" },
+];
+
+interface NotchDraft {
+  enabled: boolean;
+  autoHideMaximized: boolean;
+  autoHideFullscreen: boolean;
+  allowHoverOnFullscreen: boolean;
+  showBarOnFullscreen: boolean;
+  expandOnHover: boolean;
+  floatingPill: boolean;
+  autoCollapseDelayMs: number;
+  batteryDisplay: BatteryDisplayMode;
+  compactDateFormat: CompactDateFormat;
+}
+
+function notchDraftFromConfig(notch: ConfigPayload["notch"]): NotchDraft {
+  const allowHover = notch.allowHoverOnFullscreen ?? false;
+  return {
+    enabled: notch.enabled,
+    autoHideMaximized: notch.autoHideMaximized ?? true,
+    autoHideFullscreen: notch.autoHideFullscreen,
+    allowHoverOnFullscreen: allowHover,
+    showBarOnFullscreen: allowHover ? (notch.showBarOnFullscreen ?? false) : false,
+    expandOnHover: notch.expandOnHover ?? true,
+    floatingPill: notch.floatingPill ?? false,
+    autoCollapseDelayMs: notch.autoCollapseDelayMs ?? 2000,
+    batteryDisplay: notch.batteryDisplay ?? "icon_and_percent",
+    compactDateFormat: notch.compactDateFormat ?? "day_month_short",
+  };
+}
+
+function draftsEqual(a: NotchDraft, b: NotchDraft): boolean {
+  return (
+    a.enabled === b.enabled &&
+    a.autoHideMaximized === b.autoHideMaximized &&
+    a.autoHideFullscreen === b.autoHideFullscreen &&
+    a.allowHoverOnFullscreen === b.allowHoverOnFullscreen &&
+    a.showBarOnFullscreen === b.showBarOnFullscreen &&
+    a.expandOnHover === b.expandOnHover &&
+    a.floatingPill === b.floatingPill &&
+    a.autoCollapseDelayMs === b.autoCollapseDelayMs &&
+    a.batteryDisplay === b.batteryDisplay &&
+    a.compactDateFormat === b.compactDateFormat
+  );
+}
 
 interface NotchPageProps {
   config: ConfigPayload;
   moduleStatus: ModuleStatusPayload;
   launchingNotch: boolean;
+  saving?: boolean;
   onLaunchNotch: () => void;
   onUpdate: (patch: SaveConfigInput) => void;
 }
@@ -51,6 +117,7 @@ interface NotchPageProps {
 export function NotchPage({
   config,
   moduleStatus,
+  saving = false,
   onUpdate,
 }: NotchPageProps) {
   const enableNotchLabelId = useId();
@@ -73,54 +140,126 @@ export function NotchPage({
   const [surfaceTheme, setSurfaceTheme] =
     useState<(typeof NOTCH_THEMES)[number]["value"]>("pitch");
   const [borderRim, setBorderRim] = useState(true);
-  const [hoverExpand, setHoverExpand] = useState(true);
-  const [floatingPill, setFloatingPill] = useState(false);
-  const [collapseDelay, setCollapseDelay] =
-    useState<(typeof COLLAPSE_DELAYS)[number]["value"]>("2s");
   const [todoEnabled, setTodoEnabled] = useState(true);
   const [todoBadge, setTodoBadge] = useState(false);
 
-  const notchEnabled = config.notch.enabled;
-  const autoHideMaximized = config.notch.autoHideMaximized ?? true;
-  const autoHideFullscreen = config.notch.autoHideFullscreen;
-  const allowHoverOnFullscreen = config.notch.allowHoverOnFullscreen ?? false;
+  const savedDraft = useMemo(
+    () => notchDraftFromConfig(config.notch),
+    [config.notch],
+  );
+  const [draft, setDraft] = useState<NotchDraft>(savedDraft);
+
+  // Sync draft whenever `config.notch` is refreshed from disk or after Apply succeeds.
+  useEffect(() => {
+    setDraft(savedDraft);
+  }, [savedDraft]);
+
+  const isDirty = !draftsEqual(draft, savedDraft);
+
+  const patchDraft = (patch: Partial<NotchDraft>) => {
+    setDraft((prev) => {
+      const next = { ...prev, ...patch };
+      if (!next.allowHoverOnFullscreen) {
+        next.showBarOnFullscreen = false;
+      }
+      return next;
+    });
+  };
+
+  const handleApply = () => {
+    if (!isDirty || saving) return;
+    onUpdate({ notch: draft });
+  };
+
+  const handleReset = () => {
+    if (!isDirty || saving) return;
+    setDraft(savedDraft);
+  };
+
+  const notchEnabled = draft.enabled;
+  const autoHideMaximized = draft.autoHideMaximized;
+  const autoHideFullscreen = draft.autoHideFullscreen;
+  const allowHoverOnFullscreen = draft.allowHoverOnFullscreen;
   const showBarOnFullscreen = allowHoverOnFullscreen
-    ? (config.notch.showBarOnFullscreen ?? false)
+    ? draft.showBarOnFullscreen
     : false;
+  const expandOnHover = draft.expandOnHover;
+  const floatingPill = draft.floatingPill;
+  const collapseDelay: (typeof COLLAPSE_DELAYS)[number]["value"] =
+    draft.autoCollapseDelayMs <= 0
+      ? "0"
+      : draft.autoCollapseDelayMs <= 1500
+        ? "1000"
+        : "2000";
+  const batteryDisplay = draft.batteryDisplay;
+  const compactDateFormat = draft.compactDateFormat;
   const showBarControlDisabled =
     !notchEnabled || !autoHideFullscreen || !allowHoverOnFullscreen;
-  const notchActive = notchEnabled && moduleStatus.shellRunning;
+  const notchActive = savedDraft.enabled && moduleStatus.shellRunning;
   const previewLocked = true;
 
   return (
     <div className="space-y-6 pb-8">
-      <div>
-        <div className="flex items-center gap-2.5">
-          <h1 className="text-[18px] font-semibold tracking-tight text-[var(--text-primary)]">
-            Notch (Dynamic Island)
-          </h1>
-          {notchActive ? (
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-500">
-              <span
-                aria-hidden="true"
-                className="h-1.5 w-1.5 rounded-full bg-emerald-500"
-              />
-              Active
-            </span>
-          ) : notchEnabled ? (
-            <span className="rounded-full border border-[var(--border-card)] bg-[var(--bg-badge)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
-              Enabled (Shell Stopped)
-            </span>
-          ) : (
-            <span className="rounded-full border border-[var(--border-card)] bg-[var(--bg-badge)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
-              Disabled
-            </span>
-          )}
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <div className="flex items-center gap-2.5">
+            <h1 className="text-[18px] font-semibold tracking-tight text-[var(--text-primary)]">
+              Notch (Dynamic Island)
+            </h1>
+            {notchActive ? (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-500">
+                <span
+                  aria-hidden="true"
+                  className="h-1.5 w-1.5 rounded-full bg-emerald-500"
+                />
+                Active
+              </span>
+            ) : savedDraft.enabled ? (
+              <span className="rounded-full border border-[var(--border-card)] bg-[var(--bg-badge)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
+                Enabled (Shell Stopped)
+              </span>
+            ) : (
+              <span className="rounded-full border border-[var(--border-card)] bg-[var(--bg-badge)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
+                Disabled
+              </span>
+            )}
+          </div>
+          <p className="mt-0.5 text-[12.5px] text-[var(--text-secondary)]">
+            Top-edge DirectComposition media &amp; interactive capsule integrated
+            inside <code className="font-mono">lyco-shell</code>.
+          </p>
         </div>
-        <p className="mt-0.5 text-[12.5px] text-[var(--text-secondary)]">
-          Top-edge DirectComposition media &amp; interactive capsule integrated
-          inside <code className="font-mono">lyco-shell</code>.
-        </p>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={!isDirty || saving}
+            onClick={handleReset}
+            className={[
+              "inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-[12px] font-medium transition-colors duration-100",
+              isDirty && !saving
+                ? "cursor-pointer border-[var(--border-card)] bg-[var(--bg-card)] text-[var(--text-primary)] hover:bg-[var(--bg-nav-hover)]"
+                : "cursor-not-allowed border-[var(--border-subtle)] bg-transparent text-[var(--text-muted)] opacity-50",
+            ].join(" ")}
+          >
+            <RotateCcw size={12.5} aria-hidden="true" />
+            Reset
+          </button>
+          <button
+            type="button"
+            disabled={!isDirty || saving}
+            onClick={handleApply}
+            className={[
+              "inline-flex h-8 items-center gap-1.5 rounded-lg px-3.5 text-[12px] font-semibold transition-all duration-100",
+              isDirty && !saving
+                ? "cursor-pointer bg-emerald-500 text-zinc-950 shadow-sm hover:bg-emerald-400"
+                : "cursor-not-allowed border border-[var(--border-subtle)] bg-[var(--bg-badge)] text-[var(--text-muted)] opacity-60",
+            ].join(" ")}
+          >
+            <Check size={13} strokeWidth={2.4} aria-hidden="true" />
+            {saving ? "Applying…" : "Apply"}
+          </button>
+        </div>
       </div>
 
       {/* Live MVP Card: Notch (Dynamic Island) */}
@@ -151,7 +290,7 @@ export function NotchPage({
               id="enable-notch-switch"
               labelledBy={enableNotchLabelId}
               checked={notchEnabled}
-              onChange={(next) => onUpdate({ notch: { enabled: next } })}
+              onChange={(next) => patchDraft({ enabled: next })}
             />
           </div>
         </div>
@@ -183,9 +322,7 @@ export function NotchPage({
               labelledBy={autoHideMaxLabelId}
               checked={autoHideMaximized}
               disabled={!notchEnabled}
-              onChange={(next) =>
-                onUpdate({ notch: { autoHideMaximized: next } })
-              }
+              onChange={(next) => patchDraft({ autoHideMaximized: next })}
             />
           </div>
         </div>
@@ -217,9 +354,7 @@ export function NotchPage({
               labelledBy={autoHideFsTopLabelId}
               checked={autoHideFullscreen}
               disabled={!notchEnabled}
-              onChange={(next) =>
-                onUpdate({ notch: { autoHideFullscreen: next } })
-              }
+              onChange={(next) => patchDraft({ autoHideFullscreen: next })}
             />
           </div>
         </div>
@@ -257,14 +392,14 @@ export function NotchPage({
               checked={allowHoverOnFullscreen}
               disabled={!notchEnabled || !autoHideFullscreen}
               onChange={(next) =>
-                onUpdate({
-                  notch: next
+                patchDraft(
+                  next
                     ? { allowHoverOnFullscreen: true }
                     : {
                         allowHoverOnFullscreen: false,
                         showBarOnFullscreen: false,
                       },
-                })
+                )
               }
             />
           </div>
@@ -303,9 +438,7 @@ export function NotchPage({
               labelledBy={showBarFsLabelId}
               checked={showBarOnFullscreen}
               disabled={showBarControlDisabled}
-              onChange={(next) =>
-                onUpdate({ notch: { showBarOnFullscreen: next } })
-              }
+              onChange={(next) => patchDraft({ showBarOnFullscreen: next })}
             />
           </div>
         </div>
@@ -437,13 +570,11 @@ export function NotchPage({
               labelledBy={hideFullscreenLabelId}
               checked={autoHideFullscreen}
               disabled={!notchEnabled}
-              onChange={(next) =>
-                onUpdate({ notch: { autoHideFullscreen: next } })
-              }
+              onChange={(next) => patchDraft({ autoHideFullscreen: next })}
             />
           </div>
 
-          <div className="flex items-center justify-between gap-4 px-4 py-3.5 opacity-60">
+          <div className="flex items-center justify-between gap-4 border-t border-[var(--border-subtle)] px-4 py-3.5">
             <div>
               <div
                 id={hoverExpandLabelId}
@@ -453,19 +584,19 @@ export function NotchPage({
               </div>
               <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
                 Smoothly expand the tray widget when the cursor rests on the top
-                notch capsule.
+                notch capsule. Turn off to open on click instead.
               </p>
             </div>
             <ToggleSwitch
               id="notch-hover-expand-switch"
               labelledBy={hoverExpandLabelId}
-              checked={hoverExpand}
-              disabled={previewLocked}
-              onChange={setHoverExpand}
+              checked={expandOnHover}
+              disabled={!notchEnabled}
+              onChange={(next) => patchDraft({ expandOnHover: next })}
             />
           </div>
 
-          <div className="flex items-center justify-between gap-4 px-4 py-3.5 opacity-60">
+          <div className="flex items-center justify-between gap-4 border-t border-[var(--border-subtle)] px-4 py-3.5">
             <div>
               <div
                 id={floatingPillLabelId}
@@ -482,12 +613,12 @@ export function NotchPage({
               id="notch-floating-pill-switch"
               labelledBy={floatingPillLabelId}
               checked={floatingPill}
-              disabled={previewLocked}
-              onChange={setFloatingPill}
+              disabled={!notchEnabled}
+              onChange={(next) => patchDraft({ floatingPill: next })}
             />
           </div>
 
-          <div className="flex items-center justify-between gap-4 px-4 py-3.5 opacity-60">
+          <div className="flex items-center justify-between gap-4 border-t border-[var(--border-subtle)] px-4 py-3.5">
             <div>
               <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
                 Auto-collapse delay
@@ -496,13 +627,57 @@ export function NotchPage({
                 Delay before returning to compact mode after pointer leaves.
               </p>
             </div>
-            <div className="w-[168px] shrink-0">
+            <div className="w-[196px] shrink-0">
               <SegmentedControl
                 ariaLabel="Auto-collapse delay"
                 options={COLLAPSE_DELAYS}
                 value={collapseDelay}
-                disabled={previewLocked}
-                onChange={setCollapseDelay}
+                disabled={!notchEnabled}
+                onChange={(next) =>
+                  patchDraft({ autoCollapseDelayMs: Number(next) })
+                }
+              />
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-4 border-t border-[var(--border-subtle)] px-4 py-3.5">
+            <div>
+              <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                Battery display
+              </div>
+              <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
+                Choose how battery status is shown in compact mode and the hover
+                status strip.
+              </p>
+            </div>
+            <div className="w-[216px] shrink-0">
+              <SegmentedControl
+                ariaLabel="Battery display"
+                options={BATTERY_DISPLAY_OPTIONS}
+                value={batteryDisplay}
+                disabled={!notchEnabled}
+                onChange={(next) => patchDraft({ batteryDisplay: next })}
+              />
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-4 border-t border-[var(--border-subtle)] px-4 py-3.5">
+            <div>
+              <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                Idle date format
+              </div>
+              <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
+                Short date format shown on the left side of the idle compact
+                capsule.
+              </p>
+            </div>
+            <div className="w-[168px] shrink-0">
+              <SegmentedControl
+                ariaLabel="Idle date format"
+                options={COMPACT_DATE_OPTIONS}
+                value={compactDateFormat}
+                disabled={!notchEnabled}
+                onChange={(next) => patchDraft({ compactDateFormat: next })}
               />
             </div>
           </div>
@@ -581,6 +756,35 @@ export function NotchPage({
           </div>
         </SettingCard>
       </section>
+
+      {/* Sticky Bottom Apply Bar when unsaved changes exist */}
+      {isDirty && (
+        <div className="sticky bottom-3 z-20 flex items-center justify-between gap-4 rounded-xl border border-emerald-500/30 bg-[var(--bg-card)]/95 px-4 py-2.5 shadow-lg backdrop-blur-md">
+          <span className="text-[12.5px] font-medium text-[var(--text-primary)]">
+            You have unsaved Notch changes.
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={saving}
+              onClick={handleReset}
+              className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-card)] bg-[var(--bg-canvas)] px-3 text-[12px] font-medium text-[var(--text-primary)] transition-colors duration-100 hover:bg-[var(--bg-nav-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <RotateCcw size={12.5} aria-hidden="true" />
+              Reset
+            </button>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={handleApply}
+              className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 text-[12px] font-semibold text-zinc-950 shadow-sm transition-colors duration-100 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <Check size={13} strokeWidth={2.4} aria-hidden="true" />
+              {saving ? "Applying…" : "Apply"}
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

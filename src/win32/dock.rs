@@ -2580,6 +2580,10 @@ impl FloatingDock {
         self.dock_enabled
     }
 
+    pub const fn switcher_scrim_enabled(&self) -> bool {
+        self.config.switcher_scrim_enabled
+    }
+
     /// Saves `self.config` to `self.config_path` and records the resulting file `mtime`
     /// so the 500ms live-reload watcher ignores internal writes (preventing self-trigger loops).
     fn save_config(&mut self) -> Result<(), String> {
@@ -2626,10 +2630,16 @@ impl FloatingDock {
 
         let dock_enabled_changed = new_cfg.dock_enabled != self.dock_enabled;
         let dock_theme_changed = new_cfg.dock_theme != self.theme;
+        let switcher_scrim_changed =
+            new_cfg.switcher_scrim_enabled != self.config.switcher_scrim_enabled;
         let pins_changed = new_cfg.pinned_apps != self.config.pinned_apps
             || new_cfg.hidden_taskbar_pins != self.config.hidden_taskbar_pins;
 
-        if !dock_enabled_changed && !dock_theme_changed && !pins_changed {
+        if !dock_enabled_changed
+            && !dock_theme_changed
+            && !switcher_scrim_changed
+            && !pins_changed
+        {
             self.config = new_cfg;
             return DockAction::None;
         }
@@ -2638,6 +2648,7 @@ impl FloatingDock {
             path = %self.config_path.display(),
             dock_enabled_changed,
             dock_theme_changed,
+            switcher_scrim_changed,
             pins_changed,
             "Detected external config.toml change; applying live reload"
         );

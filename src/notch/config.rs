@@ -52,9 +52,44 @@ const fn default_lyrics_offset_ms() -> i64 {
     -300
 }
 
+const fn default_expand_on_hover() -> bool {
+    true
+}
+
+const fn default_floating_pill() -> bool {
+    false
+}
+
+const fn default_auto_collapse_delay_ms() -> u64 {
+    2000
+}
+
 /// Safe clamp bounds for `NotchConfig::lyrics_offset_ms`.
 pub const LYRICS_OFFSET_MIN_MS: i64 = -5000;
 pub const LYRICS_OFFSET_MAX_MS: i64 = 5000;
+
+/// Safe clamp bounds for `NotchConfig::auto_collapse_delay_ms` (`0` = Instant).
+pub const AUTO_COLLAPSE_MIN_MS: u64 = 0;
+pub const AUTO_COLLAPSE_MAX_MS: u64 = 15_000;
+
+/// Controls how the battery indicator is rendered in `Compact` and the hover status strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatteryDisplayMode {
+    Icon,
+    #[default]
+    IconAndPercent,
+    Percent,
+}
+
+/// Controls the short date format displayed on the left side of `Compact` idle mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactDateFormat {
+    #[default]
+    DayMonthShort,
+    DayMonthNumeric,
+}
 
 /// Persistent configuration for the `lyco-notch` module under `[notch]` in `config.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -88,6 +123,22 @@ pub struct NotchConfig {
     /// negative delays lyrics (default `-300`), positive advances them. Clamped to `-5000..=5000`.
     #[serde(default = "default_lyrics_offset_ms")]
     pub lyrics_offset_ms: i64,
+    /// Battery indicator presentation (`"icon"`, `"icon_and_percent"`, or `"percent"`).
+    #[serde(default)]
+    pub battery_display: BatteryDisplayMode,
+    /// Short date format on the left side of `Compact` idle (`"day_month_short"` or `"day_month_numeric"`).
+    #[serde(default)]
+    pub compact_date_format: CompactDateFormat,
+    /// When `true` (default), hovering the compact pill expands it automatically;
+    /// when `false`, left-clicking the compact pill opens it instead.
+    #[serde(default = "default_expand_on_hover")]
+    pub expand_on_hover: bool,
+    /// When `true`, detaches the capsule below the top bezel as a full 4-corner rounded pill.
+    #[serde(default = "default_floating_pill")]
+    pub floating_pill: bool,
+    /// Delay (ms) before collapsing back to compact mode after the pointer leaves (`0` = Instant, `1000`, `2000`).
+    #[serde(default = "default_auto_collapse_delay_ms")]
+    pub auto_collapse_delay_ms: u64,
 }
 
 impl Default for NotchConfig {
@@ -106,6 +157,11 @@ impl Default for NotchConfig {
             spotlight_width: default_spotlight_width(),
             spotlight_height: default_spotlight_height(),
             lyrics_offset_ms: default_lyrics_offset_ms(),
+            battery_display: BatteryDisplayMode::default(),
+            compact_date_format: CompactDateFormat::default(),
+            expand_on_hover: default_expand_on_hover(),
+            floating_pill: default_floating_pill(),
+            auto_collapse_delay_ms: default_auto_collapse_delay_ms(),
         }
     }
 }
@@ -127,11 +183,22 @@ impl NotchConfig {
             self.lyrics_offset_ms
         }
     }
+
+    /// Returns `auto_collapse_delay_ms` safely clamped to `0..=15000` ms (`0` = Instant).
+    pub const fn effective_auto_collapse_delay_ms(&self) -> u64 {
+        if self.auto_collapse_delay_ms < AUTO_COLLAPSE_MIN_MS {
+            AUTO_COLLAPSE_MIN_MS
+        } else if self.auto_collapse_delay_ms > AUTO_COLLAPSE_MAX_MS {
+            AUTO_COLLAPSE_MAX_MS
+        } else {
+            self.auto_collapse_delay_ms
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::NotchConfig;
+    use super::{BatteryDisplayMode, CompactDateFormat, NotchConfig};
     use crate::config::AppConfig;
 
     #[test]
@@ -153,6 +220,67 @@ mod tests {
         assert_eq!(cfg.spotlight_height, 380.0);
         assert_eq!(cfg.lyrics_offset_ms, -300);
         assert_eq!(cfg.effective_lyrics_offset_ms(), -300);
+        assert_eq!(cfg.battery_display, BatteryDisplayMode::IconAndPercent);
+        assert_eq!(cfg.compact_date_format, CompactDateFormat::DayMonthShort);
+        assert!(cfg.expand_on_hover);
+        assert!(!cfg.floating_pill);
+        assert_eq!(cfg.auto_collapse_delay_ms, 2000);
+        assert_eq!(cfg.effective_auto_collapse_delay_ms(), 2000);
+        Ok(())
+    }
+
+    #[test]
+    fn floating_and_behavior_fields_deserialize_custom_values() -> Result<(), String> {
+        let cfg: NotchConfig = toml::from_str(
+            r#"
+expand_on_hover = false
+floating_pill = true
+auto_collapse_delay_ms = 4000
+"#,
+        )
+        .map_err(|err| err.to_string())?;
+        assert!(!cfg.expand_on_hover);
+        assert!(cfg.floating_pill);
+        assert_eq!(cfg.auto_collapse_delay_ms, 4000);
+        assert_eq!(cfg.effective_auto_collapse_delay_ms(), 4000);
+
+        let instant: NotchConfig = toml::from_str("auto_collapse_delay_ms = 0")
+            .map_err(|err| err.to_string())?;
+        assert_eq!(instant.effective_auto_collapse_delay_ms(), 0);
+
+        let over_max: NotchConfig = toml::from_str("auto_collapse_delay_ms = 99999")
+            .map_err(|err| err.to_string())?;
+        assert_eq!(over_max.effective_auto_collapse_delay_ms(), 15_000);
+        Ok(())
+    }
+
+    #[test]
+    fn battery_display_and_compact_date_format_deserialize_snake_case() -> Result<(), String> {
+        let cfg_icon: NotchConfig = toml::from_str(
+            r#"
+battery_display = "icon"
+compact_date_format = "day_month_numeric"
+"#,
+        )
+        .map_err(|err| err.to_string())?;
+        assert_eq!(cfg_icon.battery_display, BatteryDisplayMode::Icon);
+        assert_eq!(
+            cfg_icon.compact_date_format,
+            CompactDateFormat::DayMonthNumeric
+        );
+
+        let cfg_pct: NotchConfig = toml::from_str(
+            r#"
+battery_display = "percent"
+compact_date_format = "day_month_short"
+"#,
+        )
+        .map_err(|err| err.to_string())?;
+        assert_eq!(cfg_pct.battery_display, BatteryDisplayMode::Percent);
+        assert_eq!(
+            cfg_pct.compact_date_format,
+            CompactDateFormat::DayMonthShort
+        );
         Ok(())
     }
 

@@ -1,8 +1,11 @@
+pub mod power;
 pub mod smtc;
 
 use std::time::Instant;
 
 use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+
+pub use power::{BatterySnapshot, BatteryVisualTone, read_battery_snapshot};
 
 /// Custom Win32 message posted by background providers (`lyco-smtc`) to wake `NotchWindow`
 /// when new events are queued in the bounded `NotchEvent` channel.
