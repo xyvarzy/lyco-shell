@@ -1,4 +1,8 @@
-export type DockTheme = "dark" | "light" | "acrylic" | "translucent";
+export type DockTheme = "dark" | "light" | "frosted" | "acrylic" | "translucent";
+
+export type DockSize = "small" | "medium" | "large";
+
+export type DockMagnification = 0 | 25 | 50 | 75 | 100;
 
 export type SettingsTheme = "dark" | "light";
 
@@ -41,6 +45,8 @@ export interface ConfigPayload {
   shellEnabled: boolean;
   dockEnabled: boolean;
   dockTheme: DockTheme;
+  dockMagnification: DockMagnification;
+  dockSize: DockSize;
   switcherScrimEnabled: boolean;
   pinnedAppsCount: number;
   hiddenTaskbarPinsCount: number;
@@ -64,6 +70,8 @@ export interface SaveConfigInput {
   shellEnabled?: boolean;
   dockEnabled?: boolean;
   dockTheme?: DockTheme;
+  dockMagnification?: DockMagnification;
+  dockSize?: DockSize;
   switcherScrimEnabled?: boolean;
   clearHiddenTaskbarPins?: boolean;
   notch?: NotchSaveInput;

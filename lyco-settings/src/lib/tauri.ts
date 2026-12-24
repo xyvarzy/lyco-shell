@@ -12,6 +12,8 @@ const FALLBACK_CONFIG: ConfigPayload = {
   shellEnabled: true,
   dockEnabled: true,
   dockTheme: "dark",
+  dockMagnification: 50,
+  dockSize: "small",
   switcherScrimEnabled: true,
   pinnedAppsCount: 1,
   hiddenTaskbarPinsCount: 0,
@@ -60,6 +62,9 @@ export async function persistConfig(
       shellEnabled: input.shellEnabled ?? FALLBACK_CONFIG.shellEnabled,
       dockEnabled: input.dockEnabled ?? FALLBACK_CONFIG.dockEnabled,
       dockTheme: input.dockTheme ?? FALLBACK_CONFIG.dockTheme,
+      dockMagnification:
+        input.dockMagnification ?? FALLBACK_CONFIG.dockMagnification,
+      dockSize: input.dockSize ?? FALLBACK_CONFIG.dockSize,
       switcherScrimEnabled:
         input.switcherScrimEnabled ?? FALLBACK_CONFIG.switcherScrimEnabled,
       hiddenTaskbarPinsCount: input.clearHiddenTaskbarPins

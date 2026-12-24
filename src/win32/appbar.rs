@@ -7,7 +7,8 @@ use windows::Win32::UI::Shell::{
     ABE_BOTTOM, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA, SHAppBarMessage,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    GetClassNameW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    IsZoomed,
 };
 
 /// Visibility policy for the bottom-edge dock (`ABE_BOTTOM`).
@@ -157,6 +158,16 @@ pub fn is_window_maximized_or_fullscreen(
         return false;
     }
 
+    // Never treat any window belonging to `lyco-shell` itself (overlay, scrim, notch, dock)
+    // as a maximized/fullscreen app obstructing the dock.
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid != 0 && pid == std::process::id() {
+        return false;
+    }
+
     let mut rect = RECT::default();
     if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err()
         || rect.right <= rect.left
@@ -242,6 +253,16 @@ pub fn is_window_overlapping_dock(
     }
 
     if is_ignored_desktop_or_tray_class(hwnd) {
+        return false;
+    }
+
+    // Never treat any window belonging to `lyco-shell` itself (overlay, scrim, notch, dock)
+    // as a maximized/fullscreen app obstructing the dock.
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid != 0 && pid == std::process::id() {
         return false;
     }
 

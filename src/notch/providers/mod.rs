@@ -32,6 +32,7 @@ pub struct MediaSnapshot {
     pub has_session: bool,
     pub can_next: bool,
     pub can_previous: bool,
+    pub can_seek: bool,
     pub thumbnail: Option<DecodedBitmap>,
     /// Extracted bright RGB accent sampled once on thumbnail decode for spectrum bars.
     pub accent_rgb: Option<[u8; 3]>,
@@ -80,5 +81,6 @@ pub enum MediaCommand {
     PlayPause,
     Next,
     Previous,
+    SeekTo(u64),
     Shutdown,
 }

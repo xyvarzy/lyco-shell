@@ -1,14 +1,27 @@
 import {
+  AlertCircle,
   CheckCircle2,
   FileCode2,
   Gamepad2,
   LifeBuoy,
+  Power,
   RefreshCw,
   RotateCcw,
   SunMoon,
 } from "lucide-react";
-import { SectionTitle, SegmentedControl, SettingCard } from "../components/ui";
-import type { ConfigPayload, SaveConfigInput, SettingsTheme } from "../types";
+import { useId } from "react";
+import {
+  SectionTitle,
+  SegmentedControl,
+  SettingCard,
+  ToggleSwitch,
+} from "../components/ui";
+import type {
+  ConfigPayload,
+  ModuleStatusPayload,
+  SaveConfigInput,
+  SettingsTheme,
+} from "../types";
 
 const APPEARANCE_OPTIONS = [
   { value: "dark", label: "Dark" },
@@ -17,19 +30,35 @@ const APPEARANCE_OPTIONS = [
 
 interface GeneralPageProps {
   config: ConfigPayload;
+  moduleStatus: ModuleStatusPayload;
+  shellTransition: "starting" | "stopping" | null;
   settingsTheme: SettingsTheme;
   onChangeSettingsTheme: (theme: SettingsTheme) => void;
+  onToggleShell: (next: boolean) => void;
   onReload: () => void;
   onUpdate: (patch: SaveConfigInput) => void;
 }
 
 export function GeneralPage({
   config,
+  moduleStatus,
+  shellTransition,
   settingsTheme,
   onChangeSettingsTheme,
+  onToggleShell,
   onReload,
   onUpdate,
 }: GeneralPageProps) {
+  const enableShellLabelId = useId();
+  const shellInstalled = moduleStatus.shellInstalled;
+  const shellRunning = moduleStatus.shellRunning;
+  const shellChecked =
+    shellTransition === "starting"
+      ? true
+      : shellTransition === "stopping"
+        ? false
+        : shellRunning;
+
   return (
     <div className="space-y-5 pb-4">
       <div>
@@ -37,8 +66,99 @@ export function GeneralPage({
           General
         </h1>
         <p className="mt-0.5 text-[12.5px] text-[var(--text-secondary)]">
-          Appearance preferences, configuration status, and safety safeguards.
+          Master runtime switch, appearance preferences, and safety safeguards.
         </p>
+      </div>
+
+      {/* Master Switch: Enable Shell */}
+      <div className="space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <SectionTitle title="Runtime" />
+          {!shellInstalled ? (
+            <span className="rounded-full border border-[var(--border-banner-warn)] bg-[var(--bg-banner-warn)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-banner-warn)]">
+              Not Installed
+            </span>
+          ) : shellRunning ? (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-500">
+              <span
+                aria-hidden="true"
+                className="h-1.5 w-1.5 rounded-full bg-emerald-500"
+              />
+              Running
+            </span>
+          ) : (
+            <span className="rounded-full border border-[var(--border-card)] bg-[var(--bg-badge)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
+              Stopped
+            </span>
+          )}
+        </div>
+
+        {!shellInstalled && (
+          <div
+            role="status"
+            className="flex items-start gap-2.5 rounded-[10px] border border-[var(--border-banner-warn)] bg-[var(--bg-banner-warn)] px-3.5 py-3 text-[12px] text-[var(--text-banner-warn)]"
+          >
+            <AlertCircle
+              size={15}
+              className="mt-0.5 shrink-0"
+              aria-hidden="true"
+            />
+            <div>
+              <span className="font-medium">lyco-shell.exe not detected.</span>{" "}
+              Place <code className="font-mono">lyco-shell.exe</code> beside{" "}
+              <code className="font-mono">lyco-settings.exe</code> or in{" "}
+              <code className="font-mono">C:\Program Files\lyco-shell\</code>{" "}
+              to enable the runtime.
+            </div>
+          </div>
+        )}
+
+        <SettingCard className={!shellInstalled ? "opacity-60" : ""}>
+          <div className="flex items-start justify-between gap-4 px-4 py-3.5">
+            <div className="flex items-start gap-3">
+              <Power
+                size={16}
+                className="mt-0.5 shrink-0 text-[var(--text-secondary)]"
+                aria-hidden="true"
+              />
+              <div className="min-w-0">
+                <div
+                  id={enableShellLabelId}
+                  className="text-[13.5px] font-medium text-[var(--text-primary)]"
+                >
+                  Enable Shell
+                </div>
+                <p className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
+                  {!shellInstalled
+                    ? "Install lyco-shell.exe first to launch the desktop shell runtime. Disabling this master switch also disables Dock and Notch."
+                    : shellTransition === "stopping"
+                      ? "Signaling lyco-shell to exit gracefully, restore the Windows Taskbar, and stop Dock & Notch…"
+                      : shellTransition === "starting"
+                        ? "Saving shell_enabled and launching lyco-shell.exe…"
+                        : "Master switch for the lyco-shell background process. Disabling this will also turn off both Dock and Notch and restore the native Windows Taskbar."}
+                </p>
+                {moduleStatus.shellPath && (
+                  <p
+                    title={moduleStatus.shellPath}
+                    className="mt-1 truncate font-mono text-[11px] text-[var(--text-muted)]"
+                  >
+                    {moduleStatus.shellPath}
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <div className="pt-0.5">
+              <ToggleSwitch
+                id="enable-shell-switch"
+                labelledBy={enableShellLabelId}
+                checked={shellChecked}
+                disabled={!shellInstalled || shellTransition !== null}
+                onChange={onToggleShell}
+              />
+            </div>
+          </div>
+        </SettingCard>
       </div>
 
       {/* Appearance (Dark / Light) */}

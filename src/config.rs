@@ -24,6 +24,8 @@ pub enum DockTheme {
     Dark,
     /// Semi-opaque light monochrome (`#F2F2F5`, ~85% alpha) with dark high-contrast accents.
     Light,
+    /// Real Win32 frosted backdrop blur (`SetWindowCompositionAttribute`) clipped to the pill.
+    Frosted,
     /// Liquid Glass / frosted glass with translucent tint and crisp top specular rim highlight.
     Acrylic,
     /// Fully transparent background (0% alpha; renders only app icons, dividers, and active dots).
@@ -34,7 +36,8 @@ impl DockTheme {
     pub const fn cycle(self) -> Self {
         match self {
             Self::Dark => Self::Light,
-            Self::Light => Self::Acrylic,
+            Self::Light => Self::Frosted,
+            Self::Frosted => Self::Acrylic,
             Self::Acrylic => Self::Translucent,
             Self::Translucent => Self::Dark,
         }
@@ -44,14 +47,91 @@ impl DockTheme {
         match self {
             Self::Dark => "Dark",
             Self::Light => "Light",
+            Self::Frosted => "Frosted",
             Self::Acrylic => "Acrylic",
             Self::Translucent => "Translucent",
         }
     }
 }
 
+/// Size preset for the Floating Bottom Dock (`Small` = current baseline `1.0x`,
+/// `Medium` ≈ `+14%`, `Large` ≈ `+28%`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DockSize {
+    #[default]
+    Small,
+    Medium,
+    Large,
+}
+
+impl DockSize {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Small => "small",
+            Self::Medium => "medium",
+            Self::Large => "large",
+        }
+    }
+}
+
+/// Snaps any configured dock magnification percentage to the nearest supported discrete step:
+/// `0`, `25`, `50`, `75`, or `100`.
+pub const fn normalize_dock_magnification(raw: u8) -> u8 {
+    if raw < 13 {
+        0
+    } else if raw < 38 {
+        25
+    } else if raw < 63 {
+        50
+    } else if raw < 88 {
+        75
+    } else {
+        100
+    }
+}
+
+const fn default_dock_magnification() -> u8 {
+    50
+}
+
 const fn default_true() -> bool {
     true
+}
+
+fn default_spotlight_hotkey() -> String {
+    "alt+space".to_owned()
+}
+
+const fn default_spotlight_max_results() -> usize {
+    8
+}
+
+/// Persistent configuration for the built-in Spotlight Launcher (`[spotlight]` in `config.toml`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SpotlightConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_spotlight_hotkey")]
+    pub hotkey: String,
+    #[serde(default = "default_spotlight_max_results")]
+    pub max_results: usize,
+    #[serde(default)]
+    pub search_paths: Vec<String>,
+    #[serde(default)]
+    pub include_hidden: bool,
+}
+
+impl Default for SpotlightConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            hotkey: default_spotlight_hotkey(),
+            max_results: default_spotlight_max_results(),
+            search_paths: Vec::new(),
+            include_hidden: false,
+        }
+    }
 }
 
 /// Persistent configuration for `lyco-shell` stored in `config.toml`.
@@ -69,6 +149,12 @@ pub struct AppConfig {
     /// Visual theme of the Floating Bottom Dock (`"dark" | "light" | "acrylic" | "translucent"`).
     #[serde(default)]
     pub dock_theme: DockTheme,
+    /// Discrete hover magnification strength (`0`, `25`, `50`, `75`, or `100` percent).
+    #[serde(default = "default_dock_magnification")]
+    pub dock_magnification: u8,
+    /// Visual size preset of the Floating Bottom Dock (`"small" | "medium" | "large"`).
+    #[serde(default)]
+    pub dock_size: DockSize,
     /// Whether the horizontal DarkFade gradient scrim is drawn behind the left Alt+Tab switcher strip.
     #[serde(default = "default_true")]
     pub switcher_scrim_enabled: bool,
@@ -80,6 +166,8 @@ pub struct AppConfig {
     pub hidden_taskbar_pins: Vec<String>,
     #[serde(default)]
     pub notch: NotchConfig,
+    #[serde(default)]
+    pub spotlight: SpotlightConfig,
 }
 
 /// Single pinned application entry displayed on the Floating Bottom Dock.
@@ -148,6 +236,8 @@ impl Default for AppConfig {
             shell_enabled: true,
             dock_enabled: true,
             dock_theme: DockTheme::Dark,
+            dock_magnification: default_dock_magnification(),
+            dock_size: DockSize::Small,
             switcher_scrim_enabled: true,
             pinned_apps: vec![PinnedApp {
                 name: "File Explorer".to_owned(),
@@ -158,6 +248,7 @@ impl Default for AppConfig {
             }],
             hidden_taskbar_pins: Vec::new(),
             notch: NotchConfig::default(),
+            spotlight: SpotlightConfig::default(),
         }
     }
 }
@@ -560,10 +651,11 @@ mod tests {
             toml::from_str("dock_enabled = false\n").expect("deserialize dock_enabled=false");
         assert!(!disabled.dock_enabled);
 
-        // All 4 theme variants deserialize from lowercase TOML strings.
+        // All 5 theme variants deserialize from lowercase TOML strings.
         for (raw, expected) in [
             ("dark", DockTheme::Dark),
             ("light", DockTheme::Light),
+            ("frosted", DockTheme::Frosted),
             ("acrylic", DockTheme::Acrylic),
             ("translucent", DockTheme::Translucent),
         ] {

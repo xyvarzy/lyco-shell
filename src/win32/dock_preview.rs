@@ -47,7 +47,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_SETCURSOR, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
-use windows::core::{Interface, PCWSTR, w};
+use windows::core::{PCWSTR, w};
 
 use crate::config::DockTheme;
 use crate::win32::thumbnail::DwmThumbnail;
@@ -949,6 +949,18 @@ impl PreviewRenderer {
                         self.d2d_context
                             .FillRoundedRectangle(&container_rr, &self.brush);
                         self.brush.SetColor(&rgba_u8(0x18, 0x18, 0x1E, 0.15));
+                        self.d2d_context.DrawRoundedRectangle(
+                            &border_rr,
+                            &self.brush,
+                            1.0,
+                            None::<&ID2D1StrokeStyle>,
+                        );
+                    }
+                    DockTheme::Frosted => {
+                        self.brush.SetColor(&rgba_u8(0x18, 0x18, 0x1B, 0.78));
+                        self.d2d_context
+                            .FillRoundedRectangle(&container_rr, &self.brush);
+                        self.brush.SetColor(&rgba_u8(0xFF, 0xFF, 0xFF, 0.16));
                         self.d2d_context.DrawRoundedRectangle(
                             &border_rr,
                             &self.brush,

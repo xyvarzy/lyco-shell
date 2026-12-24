@@ -337,6 +337,32 @@ fn bind_current_session(
     })
 }
 
+/// Seeks the active SMTC session to `position_ms` (relative to `StartTime`) via
+/// `TryChangePlaybackPositionAsync`, converting `ms * 10_000` into 100ns WinRT ticks.
+pub fn seek_to_ms(
+    session: &GlobalSystemMediaTransportControlsSession,
+    position_ms: u64,
+) -> bool {
+    let start_ticks = session
+        .GetTimelineProperties()
+        .ok()
+        .and_then(|t| t.StartTime().ok())
+        .map(|ts| ts.duration.max(0))
+        .unwrap_or(0);
+    let offset_ticks = (position_ms.saturating_mul(10_000)).min(i64::MAX as u64) as i64;
+    let target_ticks = start_ticks.saturating_add(offset_ticks);
+    match session
+        .TryChangePlaybackPositionAsync(target_ticks)
+        .and_then(|op| op.join())
+    {
+        Ok(changed) => changed,
+        Err(err) => {
+            tracing::debug!(position_ms, error = %err, "SMTC seek_to_ms failed");
+            false
+        }
+    }
+}
+
 fn execute_media_command(
     session: &GlobalSystemMediaTransportControlsSession,
     cmd: MediaCommand,
@@ -345,6 +371,10 @@ fn execute_media_command(
         MediaCommand::PlayPause => session.TryTogglePlayPauseAsync().and_then(|op| op.join()),
         MediaCommand::Next => session.TrySkipNextAsync().and_then(|op| op.join()),
         MediaCommand::Previous => session.TrySkipPreviousAsync().and_then(|op| op.join()),
+        MediaCommand::SeekTo(position_ms) => {
+            let _ = seek_to_ms(session, position_ms);
+            return;
+        }
         MediaCommand::Shutdown => return,
     };
     if let Err(err) = res {
@@ -357,6 +387,7 @@ struct PlaybackFlags {
     is_playing: bool,
     can_next: bool,
     can_previous: bool,
+    can_seek: bool,
 }
 
 impl Default for PlaybackFlags {
@@ -365,6 +396,7 @@ impl Default for PlaybackFlags {
             is_playing: false,
             can_next: true,
             can_previous: true,
+            can_seek: true,
         }
     }
 }
@@ -377,17 +409,19 @@ fn query_playback_flags(session: &GlobalSystemMediaTransportControlsSession) -> 
         .PlaybackStatus()
         .map(|status| status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
         .unwrap_or(false);
-    let (can_next, can_previous) = match info.Controls() {
+    let (can_next, can_previous, can_seek) = match info.Controls() {
         Ok(controls) => (
             controls.IsNextEnabled().unwrap_or(true),
             controls.IsPreviousEnabled().unwrap_or(true),
+            controls.IsPlaybackPositionEnabled().unwrap_or(true),
         ),
-        Err(_) => (true, true),
+        Err(_) => (true, true, true),
     };
     PlaybackFlags {
         is_playing,
         can_next,
         can_previous,
+        can_seek,
     }
 }
 
@@ -397,15 +431,27 @@ fn query_timeline_ms(
     let Ok(timeline) = session.GetTimelineProperties() else {
         return (0, 0, None);
     };
-    let pos_ms = timeline
-        .Position()
-        .map(|ts| (ts.duration.max(0) / 10_000) as u64)
+    let start_ticks = timeline
+        .StartTime()
+        .map(|ts| ts.duration.max(0))
         .unwrap_or(0);
-    let end_ms = timeline
+    let end_ticks = timeline
         .EndTime()
-        .map(|ts| (ts.duration.max(0) / 10_000) as u64)
+        .map(|ts| ts.duration.max(0))
         .unwrap_or(0);
-    (pos_ms, end_ms, Some(Instant::now()))
+    let pos_ticks = timeline
+        .Position()
+        .map(|ts| ts.duration.max(0))
+        .unwrap_or(0);
+
+    let duration_ms = ((end_ticks.saturating_sub(start_ticks)).max(0) / 10_000) as u64;
+    let raw_pos_ms = ((pos_ticks.saturating_sub(start_ticks)).max(0) / 10_000) as u64;
+    let pos_ms = if duration_ms > 0 {
+        raw_pos_ms.min(duration_ms)
+    } else {
+        raw_pos_ms
+    };
+    (pos_ms, duration_ms, Some(Instant::now()))
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -454,6 +500,7 @@ fn emit_snapshot(
                 has_session: true,
                 can_next: flags.can_next,
                 can_previous: flags.can_previous,
+                can_seek: flags.can_seek && duration_ms > 0,
                 thumbnail: None,
                 accent_rgb: None,
                 position_ms,
@@ -480,6 +527,7 @@ fn emit_snapshot(
                 has_session: true,
                 can_next: flags.can_next,
                 can_previous: flags.can_previous,
+                can_seek: flags.can_seek && duration_ms > 0,
                 thumbnail: None,
                 accent_rgb: None,
                 position_ms,
@@ -492,6 +540,7 @@ fn emit_snapshot(
                 has_session: true,
                 can_next: flags.can_next,
                 can_previous: flags.can_previous,
+                can_seek: flags.can_seek && duration_ms > 0,
                 position_ms,
                 duration_ms,
                 timeline_updated_at,
@@ -560,6 +609,7 @@ fn emit_snapshot(
         has_session: true,
         can_next: flags.can_next,
         can_previous: flags.can_previous,
+        can_seek: flags.can_seek && duration_ms > 0,
         thumbnail,
         accent_rgb,
         position_ms,

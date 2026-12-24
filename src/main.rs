@@ -2,6 +2,7 @@ pub mod anim;
 pub mod config;
 pub mod notch;
 pub mod shell;
+pub mod spotlight;
 pub mod win32;
 
 use std::backtrace::Backtrace;
@@ -47,6 +48,7 @@ fn main() -> ExitCode {
             Ok(gpu) => match notch::NotchController::new(notch::NotchInitContext {
                 gpu: Some(gpu),
                 config: startup_cfg.notch,
+                spotlight: startup_cfg.spotlight,
             }) {
                 Ok(ctrl) => Some(ctrl),
                 Err(err) => {

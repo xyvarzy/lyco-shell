@@ -34,7 +34,7 @@ use crate::win32::appbar::{
     AppBarGuard, VisibilityMode, is_cursor_in_bottom_hotzone, is_window_overlapping_dock,
 };
 use crate::win32::desktops::{self, VirtualDesktopState};
-use crate::win32::dock::{self, DOCK_APPBAR_HEIGHT_PX, DockAction, FloatingDock};
+use crate::win32::dock::{self, DockAction, FloatingDock};
 use crate::win32::gpu_context::SharedGpuContext;
 use crate::win32::tray::{self, SystemTray, TrayAction, TrayEvent};
 use crate::win32::enum_windows::{
@@ -3034,17 +3034,18 @@ impl ShellApp {
             .unwrap_or_else(|_| self.window.placement().monitor_rect);
 
         if mode == VisibilityMode::AlwaysVisible {
+            let appbar_h = self.dock.appbar_height_px();
             let registered = self.appbar_guard.register(
                 self.window.hwnd(),
                 WM_APPBAR_CALLBACK,
                 monitor_rect,
-                DOCK_APPBAR_HEIGHT_PX,
+                appbar_h,
             );
             self.stop_dock_vis_poll_timer();
             tracing::info!(
                 ?mode,
                 registered,
-                height_px = DOCK_APPBAR_HEIGHT_PX,
+                height_px = appbar_h,
                 "Updated bottom-edge dock visibility mode"
             );
         } else {
@@ -3063,7 +3064,7 @@ impl ShellApp {
     fn update_strip_safe_bottom_margin(&mut self) {
         let margin_dip = if self.visibility_mode == VisibilityMode::AlwaysVisible {
             let scale = self.renderer.dpi_scale().max(0.5);
-            LIST_PADDING_Y_DIP + (DOCK_APPBAR_HEIGHT_PX as f32) / scale
+            LIST_PADDING_Y_DIP + (self.dock.appbar_height_px() as f32) / scale
         } else {
             LIST_PADDING_Y_DIP
         };
@@ -3115,7 +3116,7 @@ impl ShellApp {
             is_cursor_in_bottom_hotzone(pt, mon, DOCK_HOTZONE_TRIGGER_PX, None)
         });
         let in_dock_area = cursor.is_some_and(|pt| {
-            is_cursor_in_bottom_hotzone(pt, mon, DOCK_APPBAR_HEIGHT_PX, None)
+            is_cursor_in_bottom_hotzone(pt, mon, self.dock.appbar_height_px(), None)
         });
         let now = Instant::now();
 
@@ -3307,6 +3308,7 @@ impl ShellApp {
                 }
                 TickOutcome::SettledHidden => {
                     self.finish_vsync_segment("settled_hidden", &mut last_frame_time);
+                    crate::notch::window::notify_shell_overlay_mode(false, false);
                     self.window.hide();
                     self.dual_swap = None;
                     self.pop_in = None;
@@ -3583,6 +3585,21 @@ impl ShellApp {
                             let _ = self.sync_work_area_while_hidden();
                         }
                     }
+                    DockAction::ConfigDockSizeChanged => {
+                        if self.visibility_mode == VisibilityMode::AlwaysVisible {
+                            let mon_rect = OverlayPlacement::for_primary_work_area()
+                                .map(|p| p.monitor_rect)
+                                .unwrap_or_else(|_| self.window.placement().monitor_rect);
+                            let _ = self
+                                .appbar_guard
+                                .update_pos(mon_rect, self.dock.appbar_height_px());
+                        }
+                        if self.controller.state() == OverlayState::Hidden {
+                            let _ = self.sync_work_area_while_hidden();
+                        }
+                        self.update_strip_safe_bottom_margin();
+                        self.update_dock_visibility();
+                    }
                     DockAction::ConfigRequestQuit => {
                         tracing::info!(
                             "Cooperative graceful shutdown triggered by config.toml (shell_enabled = false)"
@@ -3617,15 +3634,22 @@ impl ShellApp {
                             .unwrap_or_else(|_| self.window.placement().monitor_rect);
                         let _ = self
                             .appbar_guard
-                            .update_pos(mon_rect, DOCK_APPBAR_HEIGHT_PX);
+                            .update_pos(mon_rect, self.dock.appbar_height_px());
                     }
                     if self.controller.state() == OverlayState::Hidden {
                         let _ = self.sync_work_area_while_hidden();
                     }
                 }
                 AppBarEvent::FullscreenApp(is_fs) => {
-                    self.fullscreen_active = is_fs;
-                    self.update_dock_visibility();
+                    let alt_tab_overlay_active = self.controller.state() != OverlayState::Hidden
+                        && !self.controller.state().is_overview_mode();
+                    if is_fs && alt_tab_overlay_active {
+                        // Ignore false `ABN_FULLSCREENAPP(1)` fired by Windows Shell when
+                        // `lyco-shell`'s own Alt+Tab overlay is shown so the Dock stays visible.
+                    } else {
+                        self.fullscreen_active = is_fs;
+                        self.update_dock_visibility();
+                    }
                 }
                 AppBarEvent::WorkAreaChanged => {
                     if self.controller.state() == OverlayState::Hidden {
@@ -4863,6 +4887,7 @@ impl ShellApp {
         // bottom when the bottom-edge dock AppBar (`AlwaysVisible`) shrinks `rcWork`.
         self.sync_full_monitor_for_overview()?;
         self.dock.set_overview_active(true);
+        crate::notch::window::notify_shell_overlay_mode(true, false);
         self.renderer.refresh_wallpaper_cache();
 
         self.dual_swap = None;
@@ -5902,6 +5927,7 @@ impl ShellApp {
             self.controller.focus_index(),
             false,
         )?;
+        crate::notch::window::notify_shell_overlay_mode(false, true);
         self.window.show_no_activate();
         Ok(())
     }

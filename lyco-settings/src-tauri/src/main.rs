@@ -27,6 +27,7 @@ pub enum DockTheme {
     #[default]
     Dark,
     Light,
+    Frosted,
     Acrylic,
     Translucent,
 }
@@ -36,9 +37,48 @@ impl DockTheme {
         match self {
             Self::Dark => "dark",
             Self::Light => "light",
+            Self::Frosted => "frosted",
             Self::Acrylic => "acrylic",
             Self::Translucent => "translucent",
         }
+    }
+}
+
+/// Visual size preset for `lyco-shell`'s Floating Bottom Dock, matching `src/config.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DockSize {
+    #[default]
+    Small,
+    Medium,
+    Large,
+}
+
+impl DockSize {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Small => "small",
+            Self::Medium => "medium",
+            Self::Large => "large",
+        }
+    }
+}
+
+const fn default_dock_magnification() -> u8 {
+    50
+}
+
+pub const fn normalize_dock_magnification(raw: u8) -> u8 {
+    if raw < 13 {
+        0
+    } else if raw < 38 {
+        25
+    } else if raw < 63 {
+        50
+    } else if raw < 88 {
+        75
+    } else {
+        100
     }
 }
 
@@ -168,6 +208,10 @@ struct StoredConfig {
     dock_enabled: bool,
     #[serde(default)]
     dock_theme: DockTheme,
+    #[serde(default = "default_dock_magnification")]
+    dock_magnification: u8,
+    #[serde(default)]
+    dock_size: DockSize,
     #[serde(default = "default_true")]
     switcher_scrim_enabled: bool,
     #[serde(default = "default_pinned_apps")]
@@ -186,6 +230,8 @@ impl Default for StoredConfig {
             shell_enabled: true,
             dock_enabled: true,
             dock_theme: DockTheme::Dark,
+            dock_magnification: default_dock_magnification(),
+            dock_size: DockSize::Small,
             switcher_scrim_enabled: true,
             pinned_apps: default_pinned_apps(),
             hidden_taskbar_pins: Vec::new(),
@@ -220,6 +266,8 @@ pub struct ConfigPayload {
     pub shell_enabled: bool,
     pub dock_enabled: bool,
     pub dock_theme: DockTheme,
+    pub dock_magnification: u8,
+    pub dock_size: DockSize,
     pub switcher_scrim_enabled: bool,
     pub pinned_apps_count: usize,
     pub hidden_taskbar_pins_count: usize,
@@ -248,6 +296,8 @@ pub struct SaveConfigInput {
     pub shell_enabled: Option<bool>,
     pub dock_enabled: Option<bool>,
     pub dock_theme: Option<DockTheme>,
+    pub dock_magnification: Option<u8>,
+    pub dock_size: Option<DockSize>,
     pub switcher_scrim_enabled: Option<bool>,
     pub clear_hidden_taskbar_pins: Option<bool>,
     pub notch: Option<NotchSaveInput>,
@@ -464,6 +514,8 @@ fn build_payload(cfg: &StoredConfig, path: &Path, file_exists: bool) -> ConfigPa
         shell_enabled: cfg.shell_enabled,
         dock_enabled: cfg.dock_enabled,
         dock_theme: cfg.dock_theme,
+        dock_magnification: normalize_dock_magnification(cfg.dock_magnification),
+        dock_size: cfg.dock_size,
         switcher_scrim_enabled: cfg.switcher_scrim_enabled,
         pinned_apps_count: cfg.pinned_apps.len(),
         hidden_taskbar_pins_count: cfg.hidden_taskbar_pins.len(),
@@ -608,6 +660,13 @@ fn save_config(
     }
     if let Some(theme) = input.dock_theme {
         doc["dock_theme"] = Item::Value(Value::from(theme.as_str()));
+    }
+    if let Some(mag) = input.dock_magnification {
+        let normalized = normalize_dock_magnification(mag) as i64;
+        doc["dock_magnification"] = Item::Value(Value::from(normalized));
+    }
+    if let Some(size) = input.dock_size {
+        doc["dock_size"] = Item::Value(Value::from(size.as_str()));
     }
     if let Some(scrim_enabled) = input.switcher_scrim_enabled {
         doc["switcher_scrim_enabled"] = Item::Value(Value::from(scrim_enabled));

@@ -58,6 +58,8 @@ export default function App() {
     shellEnabled: true,
     dockEnabled: true,
     dockTheme: "dark",
+    dockMagnification: 50,
+    dockSize: "small",
     switcherScrimEnabled: true,
     pinnedAppsCount: 1,
     hiddenTaskbarPinsCount: 0,
@@ -176,6 +178,8 @@ export default function App() {
         shellEnabled: patch.shellEnabled ?? prev.shellEnabled,
         dockEnabled: patch.dockEnabled ?? prev.dockEnabled,
         dockTheme: patch.dockTheme ?? prev.dockTheme,
+        dockMagnification: patch.dockMagnification ?? prev.dockMagnification,
+        dockSize: patch.dockSize ?? prev.dockSize,
         switcherScrimEnabled:
           patch.switcherScrimEnabled ?? prev.switcherScrimEnabled,
         hiddenTaskbarPinsCount: patch.clearHiddenTaskbarPins
@@ -548,8 +552,11 @@ export default function App() {
           {activeSegment === "general" && (
             <GeneralPage
               config={config}
+              moduleStatus={moduleStatus}
+              shellTransition={shellTransition}
               settingsTheme={settingsTheme}
               onChangeSettingsTheme={setSettingsTheme}
+              onToggleShell={(next) => void handleToggleShell(next)}
               onReload={() => void refreshAll()}
               onUpdate={(patch) => void applyUpdate(patch)}
             />
@@ -559,8 +566,7 @@ export default function App() {
             <ShellPage
               config={config}
               moduleStatus={moduleStatus}
-              shellTransition={shellTransition}
-              onToggleShell={(next) => void handleToggleShell(next)}
+              saving={syncState === "saving"}
               onUpdate={(patch) => void applyUpdate(patch)}
             />
           )}

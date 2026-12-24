@@ -5,11 +5,13 @@ pub mod lyrics;
 pub mod providers;
 pub mod renderer;
 pub mod state;
+pub mod tasks;
 pub mod window;
 
 use std::rc::Rc;
 use std::sync::mpsc;
 
+use crate::config::SpotlightConfig;
 use crate::win32::gpu_context::SharedGpuContext;
 
 pub use config::NotchConfig;
@@ -33,12 +35,14 @@ const EVENT_CHANNEL_CAPACITY: usize = 64;
 pub struct NotchInitContext {
     pub gpu: Option<Rc<SharedGpuContext>>,
     pub config: NotchConfig,
+    pub spotlight: SpotlightConfig,
 }
 
 /// Top-level lifecycle controller for the `lyco-notch` module.
 pub struct NotchController {
     gpu: Option<Rc<SharedGpuContext>>,
     config: NotchConfig,
+    spotlight_config: SpotlightConfig,
     state: NotchState,
     smtc_worker: Option<SmtcWorkerHandle>,
     lyrics_worker: Option<LyricsWorkerHandle>,
@@ -54,6 +58,7 @@ impl NotchController {
             return Ok(Self {
                 gpu: ctx.gpu,
                 config: ctx.config,
+                spotlight_config: ctx.spotlight,
                 state,
                 smtc_worker: None,
                 lyrics_worker: None,
@@ -66,6 +71,7 @@ impl NotchController {
             return Ok(Self {
                 gpu: None,
                 config: ctx.config,
+                spotlight_config: ctx.spotlight,
                 state,
                 smtc_worker: None,
                 lyrics_worker: None,
@@ -74,13 +80,18 @@ impl NotchController {
             });
         };
 
-        let mut win = NotchWindow::new(Rc::clone(&gpu), ctx.config.clone())?;
+        let mut win = NotchWindow::new(
+            Rc::clone(&gpu),
+            ctx.config.clone(),
+            ctx.spotlight.clone(),
+        )?;
         let smtc_worker = attach_smtc_provider(&mut win);
         let lyrics_worker = attach_lyrics_provider(&mut win);
 
         Ok(Self {
             gpu: Some(gpu),
             config: ctx.config,
+            spotlight_config: ctx.spotlight,
             state,
             smtc_worker,
             lyrics_worker,
@@ -165,7 +176,11 @@ impl NotchController {
                 old_win.destroy();
             }
             if let Some(ref gpu) = self.gpu {
-                match NotchWindow::new(Rc::clone(gpu), self.config.clone()) {
+                match NotchWindow::new(
+                    Rc::clone(gpu),
+                    self.config.clone(),
+                    self.spotlight_config.clone(),
+                ) {
                     Ok(mut win) => {
                         self.smtc_worker = attach_smtc_provider(&mut win);
                         self.lyrics_worker = attach_lyrics_provider(&mut win);
@@ -254,6 +269,7 @@ mod tests {
         let ctrl_disabled = NotchController::new(NotchInitContext {
             gpu: None,
             config: disabled_cfg,
+            spotlight: crate::config::SpotlightConfig::default(),
         })?;
         assert!(!ctrl_disabled.is_active());
         assert!(ctrl_disabled.window.is_none());
@@ -262,6 +278,7 @@ mod tests {
         let mut ctrl_no_gpu = NotchController::new(NotchInitContext {
             gpu: None,
             config: NotchConfig::default(),
+            spotlight: crate::config::SpotlightConfig::default(),
         })?;
         assert!(!ctrl_no_gpu.is_active());
         assert!(ctrl_no_gpu.window.is_none());

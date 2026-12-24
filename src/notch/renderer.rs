@@ -1,5 +1,8 @@
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::mem::size_of;
 use std::rc::Rc;
+use std::time::Instant;
 
 use windows::Foundation::Numerics::{Matrix3x2, Vector2};
 use windows::Win32::Foundation::{FALSE, HWND};
@@ -11,10 +14,12 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES1,
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
-    D2D1_BITMAP_PROPERTIES1, D2D1_BRUSH_PROPERTIES, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_BITMAP_PROPERTIES1, D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_DASH,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
-    D2D1_ROUNDED_RECT, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1PathGeometry, ID2D1SolidColorBrush,
+    D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, ID2D1Bitmap1,
+    ID2D1DeviceContext, ID2D1Factory, ID2D1PathGeometry, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectComposition::{IDCompositionTarget, IDCompositionVisual};
 use windows::Win32::Graphics::DirectWrite::{
@@ -22,9 +27,9 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory,
-    IDWriteFactory, IDWriteTextFormat,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -34,7 +39,15 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
     IDXGISurface, IDXGISwapChain1,
 };
-use windows::core::w;
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom,
+};
+use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
+use windows::Win32::UI::WindowsAndMessaging::DestroyIcon;
+use windows::core::{PCWSTR, w};
 
 use crate::notch::config::{BatteryDisplayMode, NotchConfig};
 use crate::notch::lyrics::LyricsStatus;
@@ -43,9 +56,18 @@ use crate::notch::providers::power::{
 };
 use crate::notch::providers::{BatterySnapshot, DecodedBitmap};
 use crate::notch::state::{
-    ExpandedMediaLayout, HiddenBehavior, LyricsSplitLayout, MediaButton, NotchMode, NotchState,
-    PillRect, TOP_STATUS_STRIP_HEIGHT_DIP, TOP_STATUS_STRIP_TOP_PAD_DIP, ease_out_cubic,
+    ExpandedMediaLayout, HiddenBehavior, LyricsSplitLayout, MediaButton, NotchMode, NotchSlide,
+    NotchState,
+    PillRect, SPOTLIGHT_INPUT_HEIGHT_DIP, SPOTLIGHT_MAX_VISIBLE_ROWS, SPOTLIGHT_RESULTS_PAD_DIP,
+    SPOTLIGHT_ROW_HEIGHT_DIP, SlideNavHit, SlideNavLayout, TIMER_ADJUST_DELTAS_SECS, TIMER_PRESETS_SECS,
+    TOP_STATUS_STRIP_HEIGHT_DIP, TOP_STATUS_STRIP_TOP_PAD_DIP, TasksPaneLayout, TimerHit,
+    TimerPaneLayout, NotepadPaneLayout, ClipboardPaneLayout, compute_seek_ratio, ease_out_cubic,
+    format_duration_ms,
 };
+use crate::notch::tasks::{
+    CalendarViewMode, TASK_COLOR_PALETTE, format_ymd, month_label, parse_hex_rgb, today_ymd,
+};
+use crate::spotlight::indexer::EntryKind;
 use crate::win32::gpu_context::SharedGpuContext;
 
 /// Quarter-circle cubic Bezier kappa approximation (`4 * (sqrt(2) - 1) / 3`).
@@ -87,6 +109,14 @@ struct CachedTextFormats {
     lyric_dim: IDWriteTextFormat,
     lyric_single: IDWriteTextFormat,
     lyric_status: IDWriteTextFormat,
+    spotlight_query: IDWriteTextFormat,
+    spotlight_title: IDWriteTextFormat,
+    spotlight_subtitle: IDWriteTextFormat,
+    spotlight_badge: IDWriteTextFormat,
+    seek_time_left: IDWriteTextFormat,
+    seek_time_right: IDWriteTextFormat,
+    tasks_kpi: IDWriteTextFormat,
+    timer_display: IDWriteTextFormat,
 }
 
 /// Isolated Direct2D / DirectWrite / DXGI / DirectComposition render stack dedicated to `lyco-notch`.
@@ -95,8 +125,12 @@ struct CachedTextFormats {
 pub struct NotchRenderer {
     cached_art: Option<CachedAlbumArt>,
     cached_art_revision: u64,
+    spotlight_icons: HashMap<String, Option<ID2D1Bitmap1>>,
+    wic_factory: Option<IWICImagingFactory>,
     text_formats: Option<CachedTextFormats>,
     dwrite_factory: IDWriteFactory,
+    round_stroke_style: Option<ID2D1StrokeStyle>,
+    dash_stroke_style: Option<ID2D1StrokeStyle>,
     accent_brush: ID2D1SolidColorBrush,
     fill_brush: ID2D1SolidColorBrush,
     border_brush: ID2D1SolidColorBrush,
@@ -226,11 +260,38 @@ impl NotchRenderer {
         unsafe { gpu.dcomp_device.Commit() }
             .map_err(|err| format!("Initial IDCompositionDevice::Commit failed: {err}"))?;
 
+        let wic_factory: Option<IWICImagingFactory> =
+            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.ok();
+        let round_stroke_props = D2D1_STROKE_STYLE_PROPERTIES {
+            startCap: D2D1_CAP_STYLE_ROUND,
+            endCap: D2D1_CAP_STYLE_ROUND,
+            lineJoin: D2D1_LINE_JOIN_ROUND,
+            ..Default::default()
+        };
+        let round_stroke_style =
+            unsafe { ID2D1Factory::CreateStrokeStyle(&gpu.d2d_factory, &round_stroke_props, None) }
+                .ok();
+        // Thin low-contrast dashes used by the File Shelf empty-state outline.
+        // `miterLimit` must stay >= 1.0 so `CreateStrokeStyle` accepts the descriptor.
+        let dash_stroke_props = D2D1_STROKE_STYLE_PROPERTIES {
+            lineJoin: D2D1_LINE_JOIN_ROUND,
+            miterLimit: 10.0,
+            dashStyle: D2D1_DASH_STYLE_DASH,
+            ..Default::default()
+        };
+        let dash_stroke_style =
+            unsafe { ID2D1Factory::CreateStrokeStyle(&gpu.d2d_factory, &dash_stroke_props, None) }
+                .ok();
+
         Ok(Self {
             cached_art: None,
             cached_art_revision: 0,
+            spotlight_icons: HashMap::new(),
+            wic_factory,
             text_formats: None,
             dwrite_factory,
+            round_stroke_style,
+            dash_stroke_style,
             accent_brush,
             fill_brush,
             border_brush,
@@ -249,6 +310,12 @@ impl NotchRenderer {
         (self.width_px, self.height_px)
     }
 
+    /// Renders one frame of the notch.
+    ///
+    /// `dpi_scale` must be the **effective** layout scale from
+    /// [`crate::notch::state::ui_scale`] (`raw monitor DPI * UI_SCALE`) — the exact value
+    /// `NotchWindow` feeds into its hit-tests — so typography, icons, padding and the pill
+    /// itself scale proportionally while staying pixel-synchronised with input handling.
     pub fn render(
         &mut self,
         state: &NotchState,
@@ -262,6 +329,7 @@ impl NotchRenderer {
         };
 
         self.sync_album_art_cache(state);
+        self.sync_spotlight_icons(state);
         self.ensure_text_formats(scale);
 
         let opacity = state.opacity.value.clamp(0.0, 1.0);
@@ -310,7 +378,10 @@ impl NotchRenderer {
 
                 let stroke_px = (1.0 * scale).max(1.0);
                 let bottom_r_px = state.corner_radius.value.max(2.0) * scale;
-                if cfg.floating_pill && !state.is_maximized_topbar {
+                let use_detached_pill = (cfg.floating_pill && !state.is_maximized_topbar)
+                    || state.mode == NotchMode::Spotlight
+                    || state.offset_y.value > 0.5;
+                if use_detached_pill {
                     // Detached Dynamic Island-style 4-corner rounded pill (`height * 0.5` in Compact,
                     // smoothly animating to `~23 * dpi_scale` when expanded).
                     let pill_r = bottom_r_px
@@ -614,6 +685,54 @@ impl NotchRenderer {
             DWRITE_FONT_WEIGHT_NORMAL,
             true,
         );
+        let spotlight_query_opt = create_trimmed_text_format(
+            &self.dwrite_factory,
+            17.5 * dpi_scale,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            false,
+        );
+        let spotlight_title_opt = create_trimmed_text_format(
+            &self.dwrite_factory,
+            13.2 * dpi_scale,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            false,
+        );
+        let spotlight_subtitle_opt = create_trimmed_text_format(
+            &self.dwrite_factory,
+            10.8 * dpi_scale,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            false,
+        );
+        let spotlight_badge_opt = create_trimmed_text_format(
+            &self.dwrite_factory,
+            10.8 * dpi_scale,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            true,
+        );
+        let seek_time_left_opt = create_aligned_text_format(
+            &self.dwrite_factory,
+            10.2 * dpi_scale,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        );
+        let seek_time_right_opt = create_aligned_text_format(
+            &self.dwrite_factory,
+            10.2 * dpi_scale,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+        );
+        let tasks_kpi_opt = create_trimmed_text_format(
+            &self.dwrite_factory,
+            28.0 * dpi_scale,
+            DWRITE_FONT_WEIGHT_BOLD,
+            false,
+        );
+        let timer_display_opt = create_trimmed_text_format(
+            &self.dwrite_factory,
+            40.0 * dpi_scale,
+            DWRITE_FONT_WEIGHT_BOLD,
+            true,
+        );
 
         if let (
             Some(title),
@@ -631,6 +750,14 @@ impl NotchRenderer {
             Some(lyric_dim),
             Some(lyric_single),
             Some(lyric_status),
+            Some(spotlight_query),
+            Some(spotlight_title),
+            Some(spotlight_subtitle),
+            Some(spotlight_badge),
+            Some(seek_time_left),
+            Some(seek_time_right),
+            Some(tasks_kpi),
+            Some(timer_display),
         ) = (
             title_opt,
             artist_opt,
@@ -647,6 +774,14 @@ impl NotchRenderer {
             lyric_dim_opt,
             lyric_single_opt,
             lyric_status_opt,
+            spotlight_query_opt,
+            spotlight_title_opt,
+            spotlight_subtitle_opt,
+            spotlight_badge_opt,
+            seek_time_left_opt,
+            seek_time_right_opt,
+            tasks_kpi_opt,
+            timer_display_opt,
         ) {
             self.text_formats = Some(CachedTextFormats {
                 dpi_scale_bits: bits,
@@ -665,6 +800,14 @@ impl NotchRenderer {
                 lyric_dim,
                 lyric_single,
                 lyric_status,
+                spotlight_query,
+                spotlight_title,
+                spotlight_subtitle,
+                spotlight_badge,
+                seek_time_left,
+                seek_time_right,
+                tasks_kpi,
+                timer_display,
             });
         }
     }
@@ -716,6 +859,18 @@ impl NotchRenderer {
         scale: f32,
         opacity: f32,
     ) {
+        if state.mode == NotchMode::Spotlight {
+            let morph_t = safe_clamp_f32(
+                (pill.width() - cfg.compact_width * scale) / (160.0 * scale).max(1.0),
+                0.0,
+                1.0,
+            );
+            let spotlight_alpha = opacity * smoothstep(morph_t);
+            if spotlight_alpha > 0.01 {
+                self.draw_spotlight_contents(state, pill, scale, spotlight_alpha);
+            }
+            return;
+        }
         let compact_h = cfg.compact_height * scale;
         let expanded_h = cfg.expanded_height * scale;
         let denom = (expanded_h - compact_h).max(1.0);
@@ -759,13 +914,330 @@ impl NotchRenderer {
         if expanded_fade > 0.01 {
             let expanded_alpha = opacity * smoothstep(expanded_fade);
             if expanded_alpha > 0.01 {
-                let show_split = state.mode == NotchMode::LyricsSplit
-                    || (state.lyrics_enabled
-                        && pill.width() > (cfg.expanded_width + 40.0) * scale);
-                if show_split {
-                    self.draw_lyrics_split(state, cfg, pill, scale, expanded_alpha);
-                } else {
-                    self.draw_expanded_media(state, cfg, pill, scale, expanded_alpha);
+                // Unified expanded renderer handles smooth `lyrics_progress` (`0.0 <-> 1.0`)
+                // sliding between `MediaExpanded` and `LyricsSplit`, as well as `Media <-> Tasks`.
+                self.draw_expanded_media(state, cfg, pill, scale, expanded_alpha);
+            }
+        }
+    }
+
+    fn sync_spotlight_icons(&mut self, state: &NotchState) {
+        if state.mode != NotchMode::Spotlight || state.spotlight_results.is_empty() {
+            return;
+        }
+        if self.spotlight_icons.len() > 256 {
+            self.spotlight_icons.clear();
+        }
+        let paths: Vec<String> = state
+            .spotlight_results
+            .iter()
+            .take(SPOTLIGHT_MAX_VISIBLE_ROWS)
+            .filter(|r| !matches!(r.entry.kind, EntryKind::Calc | EntryKind::Command))
+            .map(|r| r.entry.path.clone())
+            .filter(|p| !self.spotlight_icons.contains_key(p))
+            .collect();
+        for path in paths {
+            let bmp = self.extract_shell_icon_bitmap(&path);
+            self.spotlight_icons.insert(path, bmp);
+        }
+    }
+
+    fn extract_shell_icon_bitmap(&self, path: &str) -> Option<ID2D1Bitmap1> {
+        let wic = self.wic_factory.as_ref()?;
+        let mut wide: Vec<u16> = path.encode_utf16().collect();
+        wide.push(0);
+
+        let mut shfi = SHFILEINFOW::default();
+        let ret = unsafe {
+            SHGetFileInfoW(
+                PCWSTR(wide.as_ptr()),
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                Some(&mut shfi),
+                size_of::<SHFILEINFOW>() as u32,
+                SHGFI_ICON | SHGFI_LARGEICON,
+            )
+        };
+        if ret == 0 || shfi.hIcon.is_invalid() {
+            return None;
+        }
+
+        unsafe {
+            let wic_bmp = wic.CreateBitmapFromHICON(shfi.hIcon).ok();
+            let _ = DestroyIcon(shfi.hIcon);
+            let wic_bmp = wic_bmp?;
+            let converter = wic.CreateFormatConverter().ok()?;
+            converter
+                .Initialize(
+                    &wic_bmp,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    WICBitmapPaletteTypeCustom,
+                )
+                .ok()?;
+            self.d2d_ctx
+                .CreateBitmapFromWicBitmap(&converter, None)
+                .ok()
+        }
+    }
+
+    fn draw_spotlight_contents(
+        &self,
+        state: &NotchState,
+        pill: PillRect,
+        scale: f32,
+        alpha: f32,
+    ) {
+        let Some(formats) = self.text_formats.as_ref() else {
+            return;
+        };
+
+        let input_h = SPOTLIGHT_INPUT_HEIGHT_DIP * scale;
+        let lens_cx = pill.left + 24.0 * scale;
+        let lens_cy = pill.top + input_h * 0.5 - 1.0 * scale;
+        let lens_r = 6.5 * scale;
+        let stroke = (1.7 * scale).max(1.0);
+
+        self.set_accent(0.75, 0.77, 0.84, 0.80 * alpha);
+        unsafe {
+            self.d2d_ctx.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 {
+                        x: lens_cx,
+                        y: lens_cy,
+                    },
+                    radiusX: lens_r,
+                    radiusY: lens_r,
+                },
+                &self.accent_brush,
+                stroke,
+                None,
+            );
+            self.d2d_ctx.DrawLine(
+                Vector2 {
+                    x: lens_cx + 4.8 * scale,
+                    y: lens_cy + 4.8 * scale,
+                },
+                Vector2 {
+                    x: lens_cx + 9.6 * scale,
+                    y: lens_cy + 9.6 * scale,
+                },
+                &self.accent_brush,
+                stroke,
+                None,
+            );
+        }
+
+        let input_rect = D2D_RECT_F {
+            left: pill.left + 44.0 * scale,
+            top: pill.top + 4.0 * scale,
+            right: (pill.right - 16.0 * scale).max(pill.left + 48.0 * scale),
+            bottom: pill.top + input_h - 4.0 * scale,
+        };
+
+        if state.spotlight_query.is_empty() {
+            self.set_accent(0.78, 0.80, 0.86, 0.48 * alpha);
+            let placeholder: Vec<u16> = "Search apps, files, math, or ? web..."
+                .encode_utf16()
+                .collect();
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &placeholder,
+                    &formats.spotlight_query,
+                    &input_rect,
+                    &self.accent_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+            if state.spotlight_caret_visible {
+                self.set_accent(0.38, 0.68, 1.0, 0.95 * alpha);
+                unsafe {
+                    self.d2d_ctx.DrawLine(
+                        Vector2 {
+                            x: input_rect.left,
+                            y: pill.top + 14.0 * scale,
+                        },
+                        Vector2 {
+                            x: input_rect.left,
+                            y: pill.top + input_h - 14.0 * scale,
+                        },
+                        &self.accent_brush,
+                        (1.6 * scale).max(1.0),
+                        None,
+                    );
+                }
+            }
+        } else {
+            let display = if state.spotlight_caret_visible {
+                format!("{}|", state.spotlight_query)
+            } else {
+                state.spotlight_query.clone()
+            };
+            let wide: Vec<u16> = display.encode_utf16().collect();
+            self.set_accent(0.97, 0.97, 0.99, alpha);
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &wide,
+                    &formats.spotlight_query,
+                    &input_rect,
+                    &self.accent_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+
+        let visible_rows = state.spotlight_results.len().min(SPOTLIGHT_MAX_VISIBLE_ROWS);
+        if visible_rows == 0 {
+            return;
+        }
+
+        let divider_y = pill.top + input_h;
+        self.set_accent(1.0, 1.0, 1.0, 0.08 * alpha);
+        unsafe {
+            self.d2d_ctx.DrawLine(
+                Vector2 {
+                    x: pill.left + 14.0 * scale,
+                    y: divider_y,
+                },
+                Vector2 {
+                    x: (pill.right - 14.0 * scale).max(pill.left + 14.0 * scale),
+                    y: divider_y,
+                },
+                &self.accent_brush,
+                (1.0 * scale).max(1.0),
+                None,
+            );
+        }
+
+        let rows_start_y = divider_y + SPOTLIGHT_RESULTS_PAD_DIP * scale;
+        let row_h = SPOTLIGHT_ROW_HEIGHT_DIP * scale;
+        let icon_size = 26.0 * scale;
+
+        for (idx, item) in state.spotlight_results.iter().take(visible_rows).enumerate() {
+            let row_top = rows_start_y + (idx as f32) * row_h;
+            let row_rect = D2D_RECT_F {
+                left: pill.left + 10.0 * scale,
+                top: row_top,
+                right: (pill.right - 10.0 * scale).max(pill.left + 20.0 * scale),
+                bottom: row_top + row_h - 4.0 * scale,
+            };
+
+            if idx == state.spotlight_selected_index {
+                self.set_accent(1.0, 1.0, 1.0, 0.14 * alpha);
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: row_rect,
+                    radiusX: 8.0 * scale,
+                    radiusY: 8.0 * scale,
+                };
+                unsafe {
+                    self.d2d_ctx.FillRoundedRectangle(&rr, &self.accent_brush);
+                }
+            } else if state.spotlight_hovered_index == Some(idx) {
+                self.set_accent(1.0, 1.0, 1.0, 0.06 * alpha);
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: row_rect,
+                    radiusX: 8.0 * scale,
+                    radiusY: 8.0 * scale,
+                };
+                unsafe {
+                    self.d2d_ctx.FillRoundedRectangle(&rr, &self.accent_brush);
+                }
+            }
+
+            let icon_left = row_rect.left + 8.0 * scale;
+            let icon_top = row_rect.top + ((row_rect.bottom - row_rect.top) - icon_size) * 0.5;
+            let icon_rect = D2D_RECT_F {
+                left: icon_left,
+                top: icon_top,
+                right: icon_left + icon_size,
+                bottom: icon_top + icon_size,
+            };
+
+            if let Some(Some(bmp)) = self.spotlight_icons.get(&item.entry.path) {
+                unsafe {
+                    self.d2d_ctx.DrawBitmap(
+                        bmp,
+                        Some(&icon_rect),
+                        alpha,
+                        D2D1_INTERPOLATION_MODE_LINEAR,
+                        None,
+                        None,
+                    );
+                }
+            } else {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: icon_rect,
+                    radiusX: 6.0 * scale,
+                    radiusY: 6.0 * scale,
+                };
+                self.set_accent(1.0, 1.0, 1.0, 0.11 * alpha);
+                unsafe {
+                    self.d2d_ctx.FillRoundedRectangle(&rr, &self.accent_brush);
+                }
+                let glyph = match item.entry.kind {
+                    EntryKind::Calc => "=",
+                    EntryKind::Command => ">_",
+                    EntryKind::Folder => "[]",
+                    EntryKind::App => "A",
+                    EntryKind::File => "F",
+                };
+                let glyph_w: Vec<u16> = glyph.encode_utf16().collect();
+                self.set_accent(0.42, 0.72, 1.0, 0.95 * alpha);
+                unsafe {
+                    self.d2d_ctx.DrawText(
+                        &glyph_w,
+                        &formats.spotlight_badge,
+                        &icon_rect,
+                        &self.accent_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
+
+            let text_left = icon_rect.right + 10.0 * scale;
+            let text_right = (row_rect.right - 12.0 * scale).max(text_left + 10.0 * scale);
+            let title_rect = D2D_RECT_F {
+                left: text_left,
+                top: row_rect.top + 3.0 * scale,
+                right: text_right,
+                bottom: row_rect.top + 21.0 * scale,
+            };
+            let sub_rect = D2D_RECT_F {
+                left: text_left,
+                top: row_rect.top + 20.0 * scale,
+                right: text_right,
+                bottom: row_rect.bottom - 2.0 * scale,
+            };
+
+            let title_w: Vec<u16> = item.entry.title.encode_utf16().collect();
+            self.set_accent(0.96, 0.96, 0.98, alpha);
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &title_w,
+                    &formats.spotlight_title,
+                    &title_rect,
+                    &self.accent_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+
+            if !item.subtitle.is_empty() {
+                let sub_w: Vec<u16> = item.subtitle.encode_utf16().collect();
+                self.set_accent(0.72, 0.74, 0.80, 0.80 * alpha);
+                unsafe {
+                    self.d2d_ctx.DrawText(
+                        &sub_w,
+                        &formats.spotlight_subtitle,
+                        &sub_rect,
+                        &self.accent_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
                 }
             }
         }
@@ -1453,26 +1925,2108 @@ impl NotchRenderer {
         scale: f32,
         alpha: f32,
     ) {
-        self.draw_top_status_strip(state, cfg, pill, 28.0, scale, alpha);
-        let layout = ExpandedMediaLayout::compute(pill, scale);
-        self.draw_media_pane(state, layout, true, scale, alpha);
+        let panel_w = pill.width().max(1.0);
+        let max_slide = (NotchSlide::COUNT - 1) as f32;
+        let slide_pos = safe_clamp_f32(state.slide_offset, 0.0, max_slide);
+        let lyrics_t = safe_clamp_f32(state.lyrics_progress, 0.0, 1.0);
+        let media_vis = safe_clamp_f32(1.0 - slide_pos, 0.0, 1.0);
+
+        // Unified top status strip shared identically by every carousel slide:
+        // Left = current time, Center = current date, Right = battery icon + percentage.
+        let strip_pad = 28.0 - 8.0 * lyrics_t * media_vis;
+        self.draw_top_status_strip(state, cfg, pill, strip_pad, scale, alpha);
+
+        // Each page slides horizontally by `(slide_pos - page_index) * panel_w`; only pages
+        // within one panel width of the current position are drawn (smooth carousel transition).
+        for (idx, slide) in NotchSlide::ALL.iter().enumerate() {
+            let d = slide_pos - idx as f32;
+            if d.abs() >= 0.995 {
+                continue;
+            }
+            let shift_x = d * panel_w;
+            let slide_pill = PillRect {
+                left: pill.left - shift_x,
+                top: pill.top,
+                right: pill.right - shift_x,
+                bottom: pill.bottom,
+            };
+            let slide_alpha = alpha * safe_clamp_f32(1.0 - d.abs() * 0.85, 0.0, 1.0);
+            match slide {
+                NotchSlide::Media => {
+                    let split_layout =
+                        LyricsSplitLayout::compute_with_progress(slide_pill, scale, lyrics_t);
+                    self.draw_media_pane(state, split_layout.media, true, scale, slide_alpha);
+                    if lyrics_t > 0.02 {
+                        let lyrics_alpha = slide_alpha * smoothstep(lyrics_t);
+                        self.draw_lyrics_right_pane(state, split_layout, scale, lyrics_alpha);
+                    }
+                }
+                NotchSlide::Tasks => self.draw_tasks_slide(state, slide_pill, scale, slide_alpha),
+                NotchSlide::Timer => self.draw_timer_slide(state, slide_pill, scale, slide_alpha),
+                NotchSlide::Notepad => {
+                    self.draw_notepad_slide(state, slide_pill, scale, slide_alpha);
+                }
+                NotchSlide::Clipboard => {
+                    self.draw_clipboard_slide(state, slide_pill, scale, slide_alpha);
+                }
+            }
+        }
+
+        self.draw_slide_nav_controls(state, pill, scale, alpha);
     }
 
-    fn draw_lyrics_split(
+    fn draw_slide_nav_controls(
         &self,
         state: &NotchState,
-        cfg: &NotchConfig,
         pill: PillRect,
         scale: f32,
         alpha: f32,
     ) {
-        self.draw_top_status_strip(state, cfg, pill, 20.0, scale, alpha);
-        let layout = LyricsSplitLayout::compute(pill, scale);
+        let nav = SlideNavLayout::compute(pill, scale);
+        let stroke = (1.6 * scale).max(1.0);
 
-        // Left 50% pane: media controls with `LyricsToggle` kept visible in active state.
-        self.draw_media_pane(state, layout.media, true, scale, alpha);
+        // Left arrow `‹` (Prev)
+        let prev_hover = state.hovered_slide_nav == Some(SlideNavHit::Prev);
+        if prev_hover {
+            let bg = D2D1_ROUNDED_RECT {
+                rect: to_d2d_rect(nav.prev_rect),
+                radiusX: 7.0 * scale,
+                radiusY: 7.0 * scale,
+            };
+            self.set_accent(1.0, 1.0, 1.0, 0.14 * alpha);
+            unsafe {
+                self.d2d_ctx.FillRoundedRectangle(&bg, &self.accent_brush);
+            }
+        }
+        let pcx = (nav.prev_rect.left + nav.prev_rect.right) * 0.5;
+        let pcy = (nav.prev_rect.top + nav.prev_rect.bottom) * 0.5;
+        let ch_dx = 3.2 * scale;
+        let ch_dy = 5.0 * scale;
+        self.set_accent(1.0, 1.0, 1.0, (if prev_hover { 0.95 } else { 0.45 }) * alpha);
+        unsafe {
+            self.d2d_ctx.DrawLine(
+                Vector2 { x: pcx + ch_dx * 0.5, y: pcy - ch_dy },
+                Vector2 { x: pcx - ch_dx * 0.5, y: pcy },
+                &self.accent_brush,
+                stroke,
+                None,
+            );
+            self.d2d_ctx.DrawLine(
+                Vector2 { x: pcx - ch_dx * 0.5, y: pcy },
+                Vector2 { x: pcx + ch_dx * 0.5, y: pcy + ch_dy },
+                &self.accent_brush,
+                stroke,
+                None,
+            );
+        }
 
-        // Exact 50% center subtle vertical divider (`alpha ~0.12`).
+        // Right arrow `›` (Next)
+        let next_hover = state.hovered_slide_nav == Some(SlideNavHit::Next);
+        if next_hover {
+            let bg = D2D1_ROUNDED_RECT {
+                rect: to_d2d_rect(nav.next_rect),
+                radiusX: 7.0 * scale,
+                radiusY: 7.0 * scale,
+            };
+            self.set_accent(1.0, 1.0, 1.0, 0.14 * alpha);
+            unsafe {
+                self.d2d_ctx.FillRoundedRectangle(&bg, &self.accent_brush);
+            }
+        }
+        let ncx = (nav.next_rect.left + nav.next_rect.right) * 0.5;
+        let ncy = (nav.next_rect.top + nav.next_rect.bottom) * 0.5;
+        self.set_accent(1.0, 1.0, 1.0, (if next_hover { 0.95 } else { 0.45 }) * alpha);
+        unsafe {
+            self.d2d_ctx.DrawLine(
+                Vector2 { x: ncx - ch_dx * 0.5, y: ncy - ch_dy },
+                Vector2 { x: ncx + ch_dx * 0.5, y: ncy },
+                &self.accent_brush,
+                stroke,
+                None,
+            );
+            self.d2d_ctx.DrawLine(
+                Vector2 { x: ncx + ch_dx * 0.5, y: ncy },
+                Vector2 { x: ncx - ch_dx * 0.5, y: ncy + ch_dy },
+                &self.accent_brush,
+                stroke,
+                None,
+            );
+        }
+
+        // Bottom-center icon navigation row: active page renders full white with a small
+        // accent dot below; inactive pages stay dim and brighten on hover.
+        let max_slide = (NotchSlide::COUNT - 1) as f32;
+        let slide_pos = safe_clamp_f32(state.slide_offset, 0.0, max_slide);
+        let icon_stroke = (1.3 * scale).max(1.0);
+        for (i, slide) in NotchSlide::ALL.iter().enumerate() {
+            let rect = nav.icon_rects[i];
+            let cx = (rect.left + rect.right) * 0.5;
+            let icon_cy = nav.accent_dot_cy - 8.5 * scale;
+            let activeness = safe_clamp_f32(1.0 - (slide_pos - i as f32).abs(), 0.0, 1.0);
+            let hovered = state.hovered_slide_nav == Some(SlideNavHit::Dot(*slide));
+            let icon_alpha = if hovered {
+                (0.80 + 0.20 * activeness) * alpha
+            } else {
+                (0.38 + 0.62 * activeness) * alpha
+            };
+            self.draw_slide_icon(*slide, cx, icon_cy, scale, icon_stroke, icon_alpha);
+
+            if activeness > 0.02 {
+                let dot_r = 1.6 * scale;
+                self.set_accent(1.0, 1.0, 1.0, activeness * alpha);
+                let dot = D2D1_ELLIPSE {
+                    point: Vector2 {
+                        x: cx,
+                        y: nav.accent_dot_cy,
+                    },
+                    radiusX: dot_r,
+                    radiusY: dot_r,
+                };
+                unsafe {
+                    self.d2d_ctx.FillEllipse(&dot, &self.accent_brush);
+                }
+            }
+        }
+    }
+
+    /// Thin-line monochrome vector glyphs for the bottom page navigation row.
+    fn draw_slide_icon(
+        &self,
+        slide: NotchSlide,
+        cx: f32,
+        cy: f32,
+        scale: f32,
+        stroke: f32,
+        alpha: f32,
+    ) {
+        let s = scale;
+        self.set_accent(1.0, 1.0, 1.0, alpha);
+        let line = |x0: f32, y0: f32, x1: f32, y1: f32| unsafe {
+            self.d2d_ctx.DrawLine(
+                Vector2 { x: x0, y: y0 },
+                Vector2 { x: x1, y: y1 },
+                &self.accent_brush,
+                stroke,
+                None,
+            );
+        };
+        match slide {
+            NotchSlide::Media => {
+                // Music note: hollow head + stem + flag.
+                let head = D2D1_ELLIPSE {
+                    point: Vector2 {
+                        x: cx - 2.2 * s,
+                        y: cy + 3.0 * s,
+                    },
+                    radiusX: 2.2 * s,
+                    radiusY: 2.2 * s,
+                };
+                unsafe {
+                    self.d2d_ctx.DrawEllipse(&head, &self.accent_brush, stroke, None);
+                }
+                line(cx, cy + 3.0 * s, cx, cy - 4.2 * s);
+                line(cx, cy - 4.2 * s, cx + 3.2 * s, cy - 2.6 * s);
+            }
+            NotchSlide::Tasks => {
+                // Checklist: 3 small boxes with trailing lines.
+                for row in 0..3 {
+                    let y = cy + (row as f32 - 1.0) * 3.6 * s;
+                    let box_rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: cx - 5.2 * s,
+                            top: y - 1.5 * s,
+                            right: cx - 2.2 * s,
+                            bottom: y + 1.5 * s,
+                        },
+                        radiusX: 0.8 * s,
+                        radiusY: 0.8 * s,
+                    };
+                    unsafe {
+                        self.d2d_ctx
+                            .DrawRoundedRectangle(&box_rr, &self.accent_brush, stroke, None);
+                    }
+                    line(cx - 0.6 * s, y, cx + 5.2 * s, y);
+                }
+            }
+            NotchSlide::Timer => {
+                // Stopwatch: dial + crown stem + hand.
+                let dial = D2D1_ELLIPSE {
+                    point: Vector2 {
+                        x: cx,
+                        y: cy + 0.8 * s,
+                    },
+                    radiusX: 4.4 * s,
+                    radiusY: 4.4 * s,
+                };
+                unsafe {
+                    self.d2d_ctx.DrawEllipse(&dial, &self.accent_brush, stroke, None);
+                }
+                line(cx, cy - 5.4 * s, cx, cy - 3.6 * s);
+                line(cx, cy + 0.8 * s, cx + 2.2 * s, cy - 1.2 * s);
+            }
+            NotchSlide::Notepad => {
+                // Note page: rounded outline + two text lines.
+                let page = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx - 4.2 * s,
+                        top: cy - 5.2 * s,
+                        right: cx + 4.2 * s,
+                        bottom: cy + 5.2 * s,
+                    },
+                    radiusX: 1.2 * s,
+                    radiusY: 1.2 * s,
+                };
+                unsafe {
+                    self.d2d_ctx
+                        .DrawRoundedRectangle(&page, &self.accent_brush, stroke, None);
+                }
+                line(cx - 2.2 * s, cy - 1.6 * s, cx + 2.2 * s, cy - 1.6 * s);
+                line(cx - 2.2 * s, cy + 1.4 * s, cx + 1.2 * s, cy + 1.4 * s);
+            }
+            NotchSlide::Clipboard => {
+                // Clipboard: board outline + solid top clip.
+                let board = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx - 4.4 * s,
+                        top: cy - 4.6 * s,
+                        right: cx + 4.4 * s,
+                        bottom: cy + 5.4 * s,
+                    },
+                    radiusX: 1.2 * s,
+                    radiusY: 1.2 * s,
+                };
+                let clip = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx - 2.0 * s,
+                        top: cy - 5.8 * s,
+                        right: cx + 2.0 * s,
+                        bottom: cy - 3.4 * s,
+                    },
+                    radiusX: 0.8 * s,
+                    radiusY: 0.8 * s,
+                };
+                unsafe {
+                    self.d2d_ctx
+                        .DrawRoundedRectangle(&board, &self.accent_brush, stroke, None);
+                    self.d2d_ctx.FillRoundedRectangle(&clip, &self.accent_brush);
+                }
+            }
+        }
+    }
+
+    fn draw_timer_slide(&self, state: &NotchState, pill: PillRect, scale: f32, alpha: f32) {
+        let Some(ref tf) = self.text_formats else {
+            return;
+        };
+        let layout = TimerPaneLayout::compute(pill, scale);
+        let text_opts = D2D1_DRAW_TEXT_OPTIONS_CLIP;
+
+        let pulse = if state.timer_finished {
+            let elapsed = state
+                .timer_finished_at
+                .map(|at| at.elapsed().as_secs_f32())
+                .unwrap_or(0.0);
+            0.5 + 0.5 * (elapsed * std::f32::consts::PI * 2.5).cos()
+        } else {
+            0.0
+        };
+
+        // Subtle pulsing accent border when the countdown finishes.
+        if state.timer_finished {
+            let alert_rect = D2D1_ROUNDED_RECT {
+                rect: to_d2d_rect(PillRect {
+                    left: pill.left + 10.0 * scale,
+                    top: pill.top + 8.0 * scale,
+                    right: pill.right - 10.0 * scale,
+                    bottom: pill.bottom - 8.0 * scale,
+                }),
+                radiusX: 16.0 * scale,
+                radiusY: 16.0 * scale,
+            };
+            self.set_accent(1.0, 0.36, 0.30, (0.28 + 0.52 * pulse) * alpha);
+            unsafe {
+                self.d2d_ctx.DrawRoundedRectangle(
+                    &alert_rect,
+                    &self.accent_brush,
+                    (1.6 * scale).max(1.0),
+                    None,
+                );
+            }
+        }
+
+        // Big clean `MM:SS` (or `H:MM:SS`) countdown.
+        let time_w: Vec<u16> = state.timer_display_text().encode_utf16().collect();
+        if state.timer_finished {
+            self.set_accent(1.0, 0.44 + 0.36 * pulse, 0.38 + 0.32 * pulse, (0.55 + 0.45 * pulse) * alpha);
+        } else {
+            self.set_accent(1.0, 1.0, 1.0, 0.96 * alpha);
+        }
+        unsafe {
+            self.d2d_ctx.DrawText(
+                &time_w,
+                &tf.timer_display,
+                &to_d2d_rect(layout.display_rect),
+                &self.accent_brush,
+                text_opts,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+
+        // Thin elapsed-progress line under the display.
+        let track = D2D1_ROUNDED_RECT {
+            rect: to_d2d_rect(layout.progress_rect),
+            radiusX: 1.0 * scale,
+            radiusY: 1.0 * scale,
+        };
+        self.set_accent(1.0, 1.0, 1.0, 0.12 * alpha);
+        unsafe {
+            self.d2d_ctx.FillRoundedRectangle(&track, &self.accent_brush);
+        }
+        if state.timer_finished {
+            self.set_accent(1.0, 0.36, 0.30, (0.45 + 0.50 * pulse) * alpha);
+            unsafe {
+                self.d2d_ctx.FillRoundedRectangle(&track, &self.accent_brush);
+            }
+        } else if state.timer_total_secs > 0 {
+            let remaining = state.timer_remaining_now();
+            let frac = safe_clamp_f32(
+                1.0 - remaining as f32 / state.timer_total_secs as f32,
+                0.0,
+                1.0,
+            );
+            if frac > 0.001 {
+                let mut filled = to_d2d_rect(layout.progress_rect);
+                filled.right = filled.left + (filled.right - filled.left) * frac;
+                let fill_rr = D2D1_ROUNDED_RECT {
+                    rect: filled,
+                    radiusX: 1.0 * scale,
+                    radiusY: 1.0 * scale,
+                };
+                if state.timer_running {
+                    // Soft warm amber while counting down.
+                    self.set_accent(0.96, 0.72, 0.34, 0.88 * alpha);
+                } else {
+                    self.set_accent(1.0, 1.0, 1.0, 0.82 * alpha);
+                }
+                unsafe {
+                    self.d2d_ctx.FillRoundedRectangle(&fill_rr, &self.accent_brush);
+                }
+            }
+        }
+
+        // Symmetrical adjuster row: `-5m  -1m  -30s  ·  +30s  +1m  +5m` (typographic-first, no borders).
+        let can_adjust = !state.timer_running;
+        for (i, rect) in layout.adjust_rects.iter().enumerate() {
+            let delta = TIMER_ADJUST_DELTAS_SECS.get(i).copied().unwrap_or(30);
+            let hovered = can_adjust && state.hovered_timer_btn == Some(TimerHit::Adjust(delta));
+            if hovered {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: to_d2d_rect(*rect),
+                    radiusX: 6.0 * scale,
+                    radiusY: 6.0 * scale,
+                };
+                self.set_accent(1.0, 1.0, 1.0, 0.06 * alpha);
+                unsafe {
+                    self.d2d_ctx.FillRoundedRectangle(&rr, &self.accent_brush);
+                }
+            }
+            let sign = if delta < 0 { "-" } else { "+" };
+            let mag = delta.unsigned_abs();
+            let label_str = if mag >= 60 {
+                format!("{sign}{}m", mag / 60)
+            } else {
+                format!("{sign}{mag}s")
+            };
+            let label: Vec<u16> = label_str.encode_utf16().collect();
+            let text_a = if !can_adjust {
+                0.22
+            } else if hovered {
+                0.96
+            } else {
+                0.56
+            };
+            self.set_accent(1.0, 1.0, 1.0, text_a * alpha);
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &label,
+                    &tf.compact_date_centered,
+                    &to_d2d_rect(*rect),
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+        // Subtle center dot `·` between decrement and increment groups.
+        let div_cy = (layout.adjust_divider_top + layout.adjust_divider_bottom) * 0.5;
+        let dot_r = 1.5 * scale;
+        self.set_accent(1.0, 1.0, 1.0, (if can_adjust { 0.24 } else { 0.10 }) * alpha);
+        unsafe {
+            self.d2d_ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 {
+                        x: layout.adjust_divider_x,
+                        y: div_cy,
+                    },
+                    radiusX: dot_r,
+                    radiusY: dot_r,
+                },
+                &self.accent_brush,
+            );
+        }
+
+        // Light preset row: `5m  15m  25m` (no pill background; active uses crisp text + short underline).
+        for (i, rect) in layout.preset_rects.iter().enumerate() {
+            let secs = TIMER_PRESETS_SECS.get(i).copied().unwrap_or(300);
+            let selected = state.timer_total_secs == secs;
+            let hovered = state.hovered_timer_btn == Some(TimerHit::Preset(secs));
+            let label: Vec<u16> = format!("{}m", secs / 60).encode_utf16().collect();
+            let text_a = if selected {
+                0.95
+            } else if hovered {
+                0.78
+            } else {
+                0.42
+            };
+            self.set_accent(1.0, 1.0, 1.0, text_a * alpha);
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &label,
+                    &tf.compact_date_centered,
+                    &to_d2d_rect(*rect),
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+            if selected {
+                let pcx = (rect.left + rect.right) * 0.5;
+                let line_half_w = 8.0 * scale;
+                let line_y = rect.bottom - 1.5 * scale;
+                let ul = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: pcx - line_half_w,
+                        top: line_y - 0.7 * scale,
+                        right: pcx + line_half_w,
+                        bottom: line_y + 0.7 * scale,
+                    },
+                    radiusX: 0.7 * scale,
+                    radiusY: 0.7 * scale,
+                };
+                self.set_accent(1.0, 1.0, 1.0, 0.85 * alpha);
+                unsafe {
+                    self.d2d_ctx.FillRoundedRectangle(&ul, &self.accent_brush);
+                }
+            }
+        }
+
+        // Primary action button (left): the only solid white pill (`Start`/`Pause`/`Resume`).
+        let remaining_now = state.timer_remaining_now();
+        let is_paused = !state.timer_running
+            && !state.timer_finished
+            && remaining_now > 0
+            && remaining_now < state.timer_total_secs;
+        let can_start = state.timer_running || state.timer_finished || remaining_now > 0;
+        let start_hover = can_start && state.hovered_timer_btn == Some(TimerHit::StartPause);
+        let start_rr = D2D1_ROUNDED_RECT {
+            rect: to_d2d_rect(layout.start_pause_rect),
+            radiusX: 14.0 * scale,
+            radiusY: 14.0 * scale,
+        };
+        let (start_label, start_text_rgb, start_bg_a) = if state.timer_running {
+            ("Pause", 0.04, if start_hover { 1.0 } else { 0.92 })
+        } else if is_paused {
+            ("Resume", 0.04, if start_hover { 1.0 } else { 0.92 })
+        } else if state.timer_finished {
+            ("Restart", 0.95, if start_hover { 0.08 } else { 0.0 })
+        } else if remaining_now == 0 {
+            ("Start", 0.55, 0.08)
+        } else {
+            ("Start", 0.04, if start_hover { 1.0 } else { 0.92 })
+        };
+        if start_bg_a > 0.001 {
+            self.set_accent(1.0, 1.0, 1.0, start_bg_a * alpha);
+            unsafe {
+                self.d2d_ctx.FillRoundedRectangle(&start_rr, &self.accent_brush);
+            }
+        }
+        let start_w: Vec<u16> = start_label.encode_utf16().collect();
+        self.set_accent(start_text_rgb, start_text_rgb, start_text_rgb, alpha);
+        unsafe {
+            self.d2d_ctx.DrawText(
+                &start_w,
+                &tf.compact_date_centered,
+                &to_d2d_rect(layout.start_pause_rect),
+                &self.accent_brush,
+                text_opts,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+
+        // Right button (red accent): plain soft-red text `Reset` normally, solid red `Stop` when ringing.
+        let reset_hover = state.hovered_timer_btn == Some(TimerHit::Reset);
+        let reset_rr = D2D1_ROUNDED_RECT {
+            rect: to_d2d_rect(layout.reset_rect),
+            radiusX: 14.0 * scale,
+            radiusY: 14.0 * scale,
+        };
+        if state.timer_finished {
+            self.set_accent(
+                0.92,
+                0.24,
+                0.22,
+                (if reset_hover { 1.0 } else { 0.88 }) * alpha,
+            );
+            unsafe {
+                self.d2d_ctx.FillRoundedRectangle(&reset_rr, &self.accent_brush);
+            }
+            let stop_w: Vec<u16> = "Stop".encode_utf16().collect();
+            self.set_accent(1.0, 1.0, 1.0, 0.98 * alpha);
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &stop_w,
+                    &tf.compact_date_centered,
+                    &to_d2d_rect(layout.reset_rect),
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        } else {
+            if reset_hover {
+                self.set_accent(0.92, 0.30, 0.28, 0.10 * alpha);
+                unsafe {
+                    self.d2d_ctx.FillRoundedRectangle(&reset_rr, &self.accent_brush);
+                }
+            }
+            let reset_w: Vec<u16> = "Reset".encode_utf16().collect();
+            self.set_accent(
+                0.96,
+                0.50,
+                0.46,
+                (if reset_hover { 0.96 } else { 0.72 }) * alpha,
+            );
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &reset_w,
+                    &tf.compact_date_centered,
+                    &to_d2d_rect(layout.reset_rect),
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+    }
+
+    fn draw_notepad_slide(&self, state: &NotchState, pill: PillRect, scale: f32, alpha: f32) {
+        let Some(ref tf) = self.text_formats else {
+            return;
+        };
+        let layout = NotepadPaneLayout::compute(pill, scale);
+        let text_opts = D2D1_DRAW_TEXT_OPTIONS_CLIP;
+
+        let title_w: Vec<u16> = "Notes".encode_utf16().collect();
+        self.set_accent(0.97, 0.98, 0.99, alpha);
+        unsafe {
+            self.d2d_ctx.DrawText(
+                &title_w,
+                &tf.title,
+                &to_d2d_rect(layout.title_rect),
+                &self.accent_brush,
+                text_opts,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+        if state.notepad_editing {
+            let hint_w: Vec<u16> = "Esc to finish".encode_utf16().collect();
+            let hint_rect = D2D_RECT_F {
+                left: layout.title_rect.right - 110.0 * scale,
+                top: layout.title_rect.top,
+                right: layout.title_rect.right,
+                bottom: layout.title_rect.bottom,
+            };
+            self.set_accent(0.52, 0.66, 0.86, 0.78 * alpha);
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &hint_w,
+                    &tf.spotlight_subtitle,
+                    &hint_rect,
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+
+        // Dark body card (matches the TodoList card treatment) with subtle slate-blue focus ring.
+        let body_rr = D2D1_ROUNDED_RECT {
+            rect: to_d2d_rect(layout.body_rect),
+            radiusX: 12.0 * scale,
+            radiusY: 12.0 * scale,
+        };
+        let body_fill = if state.notepad_body_hovered || state.notepad_editing {
+            0.075
+        } else {
+            0.055
+        };
+        self.set_accent(1.0, 1.0, 1.0, body_fill * alpha);
+        unsafe {
+            self.d2d_ctx.FillRoundedRectangle(&body_rr, &self.accent_brush);
+        }
+        if state.notepad_editing {
+            self.set_accent(0.52, 0.66, 0.86, 0.42 * alpha);
+        } else {
+            self.set_accent(1.0, 1.0, 1.0, body_fill * alpha);
+        }
+        unsafe {
+            self.d2d_ctx.DrawRoundedRectangle(
+                &body_rr,
+                &self.accent_brush,
+                (1.0 * scale).max(1.0),
+                None,
+            );
+        }
+
+        let pad = 12.0 * scale;
+        let line_h = 17.0 * scale;
+        let text_left = layout.body_rect.left + pad;
+        let text_w = (layout.body_rect.width() - pad * 2.0).max(8.0 * scale);
+        let max_lines =
+            (((layout.body_rect.height() - pad * 2.0) / line_h).floor() as usize).max(1);
+        let lines: Vec<&str> = state.notepad_text.split('\n').collect();
+        let start = lines.len().saturating_sub(max_lines);
+        let visible = &lines[start..];
+
+        if state.notepad_text.is_empty() && !state.notepad_editing {
+            let hint: Vec<u16> = "Click to type…".encode_utf16().collect();
+            self.set_accent(1.0, 1.0, 1.0, 0.35 * alpha);
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &hint,
+                    &tf.artist,
+                    &to_d2d_rect(layout.body_rect),
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+
+        for (i, line) in visible.iter().enumerate() {
+            let y0 = layout.body_rect.top + pad + i as f32 * line_h;
+            let line_rect = D2D_RECT_F {
+                left: text_left,
+                top: y0,
+                right: text_left + text_w,
+                bottom: y0 + line_h,
+            };
+            let wide: Vec<u16> = line.encode_utf16().collect();
+            self.set_accent(1.0, 1.0, 1.0, 0.88 * alpha);
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &wide,
+                    &tf.artist,
+                    &line_rect,
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+
+        // Steady caret at the end of the last visible line while editing.
+        if state.notepad_editing {
+            let last_i = visible.len().saturating_sub(1);
+            let last_line = visible.last().copied().unwrap_or("");
+            let y0 = layout.body_rect.top + pad + last_i as f32 * line_h;
+            let mut caret_x = text_left;
+            let wide: Vec<u16> = last_line.encode_utf16().collect();
+            if let Ok(text_layout) = unsafe {
+                self.dwrite_factory.CreateTextLayout(
+                    &wide,
+                    &tf.artist,
+                    text_w,
+                    line_h,
+                )
+            } {
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                if unsafe { text_layout.GetMetrics(&mut metrics) }.is_ok() {
+                    caret_x += metrics.widthIncludingTrailingWhitespace.min(text_w);
+                }
+            }
+            self.set_accent(1.0, 1.0, 1.0, 0.90 * alpha);
+            unsafe {
+                self.d2d_ctx.DrawLine(
+                    Vector2 {
+                        x: caret_x + 1.0 * scale,
+                        y: y0 + 2.0 * scale,
+                    },
+                    Vector2 {
+                        x: caret_x + 1.0 * scale,
+                        y: y0 + line_h - 2.0 * scale,
+                    },
+                    &self.accent_brush,
+                    (1.2 * scale).max(1.0),
+                    None,
+                );
+            }
+        }
+    }
+
+    fn draw_clipboard_slide(&self, state: &NotchState, pill: PillRect, scale: f32, alpha: f32) {
+        let Some(ref tf) = self.text_formats else {
+            return;
+        };
+        let layout = ClipboardPaneLayout::compute(pill, state, scale);
+        let text_opts = D2D1_DRAW_TEXT_OPTIONS_CLIP;
+
+        let title_w: Vec<u16> = "Clipboard".encode_utf16().collect();
+        self.set_accent(0.97, 0.98, 0.99, alpha);
+        unsafe {
+            self.d2d_ctx.DrawText(
+                &title_w,
+                &tf.title,
+                &to_d2d_rect(layout.title_rect),
+                &self.accent_brush,
+                text_opts,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+
+        // Clear-history outline button.
+        let clear_rr = D2D1_ROUNDED_RECT {
+            rect: to_d2d_rect(layout.clear_rect),
+            radiusX: 7.0 * scale,
+            radiusY: 7.0 * scale,
+        };
+        self.set_accent(1.0, 1.0, 1.0, 0.30 * alpha);
+        unsafe {
+            self.d2d_ctx
+                .DrawRoundedRectangle(&clear_rr, &self.accent_brush, (1.0 * scale).max(1.0), None);
+        }
+        let clear_w: Vec<u16> = "Clear".encode_utf16().collect();
+        self.set_accent(1.0, 1.0, 1.0, 0.65 * alpha);
+        unsafe {
+            self.d2d_ctx.DrawText(
+                &clear_w,
+                &tf.compact_date_centered,
+                &to_d2d_rect(layout.clear_rect),
+                &self.accent_brush,
+                text_opts,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+
+        let shelf_label: Vec<u16> = "File Shelf".encode_utf16().collect();
+        self.set_accent(1.0, 1.0, 1.0, 0.62 * alpha);
+        unsafe {
+            self.d2d_ctx.DrawText(
+                &shelf_label,
+                &tf.artist,
+                &to_d2d_rect(layout.file_shelf_label_rect),
+                &self.accent_brush,
+                text_opts,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+        if let Some((message, at)) = &state.file_shelf_feedback {
+            if at.elapsed().as_millis() < 2200 {
+                let feedback: Vec<u16> = message.encode_utf16().collect();
+                let feedback_rect = D2D_RECT_F {
+                    left: layout.file_shelf_label_rect.left + 90.0 * scale,
+                    top: layout.file_shelf_label_rect.top,
+                    right: layout.file_shelf_label_rect.right,
+                    bottom: layout.file_shelf_label_rect.bottom,
+                };
+                self.set_accent(1.0, 1.0, 1.0, 0.5 * alpha);
+                unsafe {
+                    self.d2d_ctx.DrawText(
+                        &feedback,
+                        &tf.artist,
+                        &feedback_rect,
+                        &self.accent_brush,
+                        text_opts,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
+        }
+        let drag_active = state.drag_hover_active;
+
+        // Header drag hint pinned to the right edge of the shelf label: a small tray glyph
+        // plus a dim caption so the shelf body stays free for the file rows. It only shows
+        // once the shelf holds files; an empty shelf advertises the drop zone in its own card.
+        if !state.file_shelf.is_empty() {
+            let header_hint_text: Vec<u16> = if drag_active {
+                "Drop to add to shelf"
+            } else {
+                "Drag & drop"
+            }
+            .encode_utf16()
+            .collect();
+            let header_hint_icon = 10.0 * scale;
+            let header_hint_gap = 5.0 * scale;
+            let header_rect = layout.file_shelf_label_rect;
+            let header_hint_max_w =
+                (header_rect.width() - header_hint_icon - header_hint_gap).max(0.0);
+            let header_hint_text_w = self
+                .measure_text_width_px(
+                    &header_hint_text,
+                    &tf.compact_date,
+                    header_hint_max_w.max(1.0),
+                    header_rect.height().max(1.0),
+                )
+                // Coarse per-character estimate keeps the hint visible if creation fails.
+                .unwrap_or_else(|| header_hint_text.len() as f32 * 5.6 * scale)
+                .clamp(0.0, header_hint_max_w);
+            let header_hint_left = (header_rect.right
+                - (header_hint_icon + header_hint_gap + header_hint_text_w))
+                .max(header_rect.left);
+            if drag_active {
+                self.set_accent(0.46, 0.72, 1.0, 0.92 * alpha);
+            } else {
+                self.set_accent(1.0, 1.0, 1.0, 0.42 * alpha);
+            }
+            self.draw_drop_tray_icon(
+                Vector2 {
+                    x: header_hint_left + header_hint_icon * 0.5,
+                    y: (header_rect.top + header_rect.bottom) * 0.5,
+                },
+                header_hint_icon,
+                (1.15 * scale).max(1.0),
+            );
+            if header_hint_text_w > 0.0 {
+                let header_hint_rect = D2D_RECT_F {
+                    left: header_hint_left + header_hint_icon + header_hint_gap,
+                    top: header_rect.top,
+                    right: header_rect.right,
+                    bottom: header_rect.bottom,
+                };
+                unsafe {
+                    self.d2d_ctx.DrawText(
+                        &header_hint_text,
+                        &tf.compact_date,
+                        &header_hint_rect,
+                        &self.accent_brush,
+                        text_opts,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
+        }
+
+        if drag_active && !state.file_shelf.is_empty() {
+            // Soft blue outline around the populated shelf while a drop is imminent.
+            let shelf_bottom = layout
+                .file_row_rects
+                .last()
+                .map(|(_, rect)| rect.bottom)
+                .unwrap_or(layout.file_shelf_label_rect.bottom);
+            let highlight = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: layout.file_shelf_label_rect.left - 3.0 * scale,
+                    top: layout.file_shelf_label_rect.top - 2.0 * scale,
+                    right: layout.file_shelf_label_rect.right + 3.0 * scale,
+                    bottom: shelf_bottom + 2.0 * scale,
+                },
+                radiusX: 7.0 * scale,
+                radiusY: 7.0 * scale,
+            };
+            self.set_accent(0.46, 0.72, 1.0, 0.70 * alpha);
+            unsafe {
+                self.d2d_ctx.DrawRoundedRectangle(
+                    &highlight,
+                    &self.accent_brush,
+                    (1.0 * scale).max(1.0),
+                    None,
+                );
+            }
+        }
+
+        // File Shelf empty state: dashed low-contrast card holding the vector drop glyph and
+        // a centred caption; both switch to soft blue while files hover the notch.
+        if state.file_shelf.is_empty() {
+            let empty = layout.file_shelf_empty_rect;
+            let empty_rounded = D2D1_ROUNDED_RECT {
+                rect: to_d2d_rect(empty),
+                radiusX: 10.0 * scale,
+                radiusY: 10.0 * scale,
+            };
+            if drag_active {
+                self.set_accent(0.46, 0.72, 1.0, 0.10 * alpha);
+                unsafe {
+                    self.d2d_ctx
+                        .FillRoundedRectangle(&empty_rounded, &self.accent_brush);
+                }
+                self.set_accent(0.46, 0.72, 1.0, 0.80 * alpha);
+            } else {
+                self.set_accent(1.0, 1.0, 1.0, 0.16 * alpha);
+            }
+            unsafe {
+                self.d2d_ctx.DrawRoundedRectangle(
+                    &empty_rounded,
+                    &self.accent_brush,
+                    (1.0 * scale).max(1.0),
+                    self.dash_stroke_style.as_ref(),
+                );
+            }
+
+            let empty_icon = 16.0 * scale;
+            let empty_icon_y = empty.top + 15.0 * scale;
+            if drag_active {
+                self.set_accent(0.58, 0.80, 1.0, 0.95 * alpha);
+            } else {
+                self.set_accent(1.0, 1.0, 1.0, 0.44 * alpha);
+            }
+            self.draw_drop_tray_icon(
+                Vector2 {
+                    x: (empty.left + empty.right) * 0.5,
+                    y: empty_icon_y,
+                },
+                empty_icon,
+                (1.4 * scale).max(1.0),
+            );
+
+            let empty_caption: Vec<u16> = if drag_active {
+                "Drop to add to shelf"
+            } else {
+                "Drag & drop files"
+            }
+            .encode_utf16()
+            .collect();
+            let empty_caption_rect = D2D_RECT_F {
+                left: empty.left + 6.0 * scale,
+                top: empty_icon_y + empty_icon * 0.5 + 2.0 * scale,
+                right: empty.right - 6.0 * scale,
+                bottom: empty.bottom - 3.0 * scale,
+            };
+            if drag_active {
+                self.set_accent(0.58, 0.80, 1.0, 0.92 * alpha);
+            } else {
+                self.set_accent(1.0, 1.0, 1.0, 0.38 * alpha);
+            }
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &empty_caption,
+                    &tf.compact_date_centered,
+                    &empty_caption_rect,
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+
+        for ((idx, rect), (_, remove_rect)) in layout
+            .file_row_rects
+            .iter()
+            .zip(layout.file_remove_rects.iter())
+        {
+            let Some(item) = state.file_shelf.get(*idx) else {
+                continue;
+            };
+            let hovered = state.file_shelf_hovered == Some(*idx);
+            let row_rr = D2D1_ROUNDED_RECT {
+                rect: to_d2d_rect(*rect),
+                radiusX: 6.0 * scale,
+                radiusY: 6.0 * scale,
+            };
+            self.set_accent(1.0, 1.0, 1.0, (if hovered { 0.12 } else { 0.055 }) * alpha);
+            unsafe { self.d2d_ctx.FillRoundedRectangle(&row_rr, &self.accent_brush) };
+
+            let exists = item.path.exists();
+            let mut label = if item.is_folder {
+                format!("[Folder] {}", item.name)
+            } else {
+                item.name.clone()
+            };
+            if !exists {
+                label.push_str("  (missing)");
+            } else if let Some(size) = item.size_bytes {
+                label.push_str(&format!("  {} B", size));
+            }
+            let label_w: Vec<u16> = label.encode_utf16().collect();
+            let label_rect = D2D_RECT_F {
+                left: rect.left + 9.0 * scale,
+                top: rect.top,
+                right: remove_rect.left - 4.0 * scale,
+                bottom: rect.bottom,
+            };
+            self.set_accent(1.0, 1.0, 1.0, (if exists { 0.84 } else { 0.42 }) * alpha);
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &label_w,
+                    &tf.artist,
+                    &label_rect,
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+
+            let remove_w: Vec<u16> = "x".encode_utf16().collect();
+            let remove_text_rect = D2D_RECT_F {
+                left: remove_rect.left,
+                top: remove_rect.top,
+                right: remove_rect.right,
+                bottom: remove_rect.bottom,
+            };
+            self.set_accent(1.0, 1.0, 1.0, 0.62 * alpha);
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &remove_w,
+                    &tf.compact_date_centered,
+                    &remove_text_rect,
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+
+        if state.clipboard_history.is_empty() {
+            // The shelf empty state already advertises dropped files, so only the
+            // clipboard list itself needs a placeholder here.
+            let hint_text = "No clipboard text yet";
+            let hint: Vec<u16> = hint_text.encode_utf16().collect();
+            let hint_top = if state.file_shelf.is_empty() {
+                layout.file_shelf_empty_rect.bottom + 8.0 * scale
+            } else {
+                layout.file_shelf_label_rect.bottom + 55.0 * scale
+            };
+            let hint_rect = D2D_RECT_F {
+                left: pill.left + 36.0 * scale,
+                top: hint_top,
+                right: pill.right - 36.0 * scale,
+                bottom: pill.bottom - 32.0 * scale,
+            };
+            self.set_accent(1.0, 1.0, 1.0, 0.35 * alpha);
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &hint,
+                    &tf.artist,
+                    &hint_rect,
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+            return;
+        }
+
+        let copied_fresh = state
+            .clipboard_copied
+            .is_some_and(|(_, at)| Instant::now().duration_since(at).as_millis() < 1200);
+
+        for (idx, rect) in &layout.row_rects {
+            let Some(text) = state.clipboard_history.get(*idx) else {
+                continue;
+            };
+            let hovered = state.clipboard_hovered == Some(*idx);
+            let rr = D2D1_ROUNDED_RECT {
+                rect: to_d2d_rect(*rect),
+                radiusX: 8.0 * scale,
+                radiusY: 8.0 * scale,
+            };
+            self.set_accent(1.0, 1.0, 1.0, (if hovered { 0.10 } else { 0.045 }) * alpha);
+            unsafe {
+                self.d2d_ctx.FillRoundedRectangle(&rr, &self.accent_brush);
+            }
+
+            let is_copied = copied_fresh
+                && state.clipboard_copied.is_some_and(|(ci, _)| ci == *idx);
+            let text_right = if is_copied {
+                rect.right - 64.0 * scale
+            } else {
+                rect.right - 12.0 * scale
+            };
+            let text_rect = D2D_RECT_F {
+                left: rect.left + 12.0 * scale,
+                top: rect.top,
+                right: text_right,
+                bottom: rect.bottom,
+            };
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            self.set_accent(1.0, 1.0, 1.0, (if hovered { 0.95 } else { 0.80 }) * alpha);
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &wide,
+                    &tf.artist,
+                    &text_rect,
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+            if is_copied {
+                // Small check mark + "Copied" badge on the right edge (soft-blue muted feedback).
+                let cy = (rect.top + rect.bottom) * 0.5;
+                let ck_x = rect.right - 56.0 * scale;
+                self.set_accent(0.46, 0.72, 1.0, 0.92 * alpha);
+                unsafe {
+                    self.d2d_ctx.DrawLine(
+                        Vector2 { x: ck_x, y: cy },
+                        Vector2 {
+                            x: ck_x + 2.5 * scale,
+                            y: cy + 2.5 * scale,
+                        },
+                        &self.accent_brush,
+                        (1.4 * scale).max(1.0),
+                        None,
+                    );
+                    self.d2d_ctx.DrawLine(
+                        Vector2 {
+                            x: ck_x + 2.5 * scale,
+                            y: cy + 2.5 * scale,
+                        },
+                        Vector2 {
+                            x: ck_x + 7.0 * scale,
+                            y: cy - 3.0 * scale,
+                        },
+                        &self.accent_brush,
+                        (1.4 * scale).max(1.0),
+                        None,
+                    );
+                }
+                let badge: Vec<u16> = "Copied".encode_utf16().collect();
+                let badge_rect = D2D_RECT_F {
+                    left: ck_x + 10.0 * scale,
+                    top: rect.top,
+                    right: rect.right - 8.0 * scale,
+                    bottom: rect.bottom,
+                };
+                self.set_accent(1.0, 1.0, 1.0, 0.85 * alpha);
+                unsafe {
+                    self.d2d_ctx.DrawText(
+                        &badge,
+                        &tf.spotlight_subtitle,
+                        &badge_rect,
+                        &self.accent_brush,
+                        text_opts,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
+        }
+    }
+
+    fn draw_tasks_slide(
+        &self,
+        state: &NotchState,
+        pill: PillRect,
+        scale: f32,
+        alpha: f32,
+    ) {
+        let Some(ref tf) = self.text_formats else {
+            return;
+        };
+        let layout = TasksPaneLayout::compute(pill, state, scale);
+        let text_opts = D2D1_DRAW_TEXT_OPTIONS_CLIP;
+        let cal_t = safe_clamp_f32(state.calendar_progress, 0.0, 1.0);
+
+        // Green accent `#22C55E`
+        const GREEN_R: f32 = 34.0 / 255.0;
+        const GREEN_G: f32 = 197.0 / 255.0;
+        const GREEN_B: f32 = 94.0 / 255.0;
+
+        // 1. Left Column Title: "Todo" (white) + "List" (#22C55E), positioned cleanly inside
+        //    the left content area below the shared top status strip and above `X/Y`.
+        let todo_rect = D2D_RECT_F {
+            left: layout.header_brand_rect.left,
+            top: layout.header_brand_rect.top,
+            right: layout.header_brand_rect.left + 38.0 * scale,
+            bottom: layout.header_brand_rect.bottom,
+        };
+        let list_rect = D2D_RECT_F {
+            left: todo_rect.right - 2.0 * scale,
+            top: layout.header_brand_rect.top,
+            right: layout.header_brand_rect.right,
+            bottom: layout.header_brand_rect.bottom,
+        };
+        let todo_w: Vec<u16> = "Todo".encode_utf16().collect();
+        let list_w: Vec<u16> = "List".encode_utf16().collect();
+        self.set_accent(0.97, 0.98, 0.99, alpha);
+        unsafe {
+            self.d2d_ctx.DrawText(
+                &todo_w,
+                &tf.title,
+                &todo_rect,
+                &self.accent_brush,
+                text_opts,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+        self.set_accent(GREEN_R, GREEN_G, GREEN_B, alpha);
+        unsafe {
+            self.d2d_ctx.DrawText(
+                &list_w,
+                &tf.title,
+                &list_rect,
+                &self.accent_brush,
+                text_opts,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+
+        let done = state.tasks.done_count();
+        let total = state.tasks.total_count();
+
+        // Calendar header right: segmented pill "Week | Month" (fades in when `calendar_progress > 0.05`)
+        if cal_t > 0.05 {
+            let cal_alpha = alpha * smoothstep(cal_t);
+            let seg_outer = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: layout.week_btn_rect.left,
+                    top: layout.week_btn_rect.top,
+                    right: layout.month_btn_rect.right,
+                    bottom: layout.month_btn_rect.bottom,
+                },
+                radiusX: 9.0 * scale,
+                radiusY: 9.0 * scale,
+            };
+            self.set_accent(1.0, 1.0, 1.0, 0.08 * cal_alpha);
+            unsafe {
+                self.d2d_ctx
+                    .FillRoundedRectangle(&seg_outer, &self.accent_brush);
+            }
+
+            let active_seg = match state.calendar_view_mode {
+                CalendarViewMode::Week => layout.week_btn_rect,
+                CalendarViewMode::Month => layout.month_btn_rect,
+            };
+            let active_rr = D2D1_ROUNDED_RECT {
+                rect: to_d2d_rect(active_seg),
+                radiusX: 8.0 * scale,
+                radiusY: 8.0 * scale,
+            };
+            self.set_accent(GREEN_R, GREEN_G, GREEN_B, 0.85 * cal_alpha);
+            unsafe {
+                self.d2d_ctx
+                    .FillRoundedRectangle(&active_rr, &self.accent_brush);
+            }
+
+            let week_w: Vec<u16> = "Week".encode_utf16().collect();
+            let month_w: Vec<u16> = "Month".encode_utf16().collect();
+            self.set_accent(
+                1.0,
+                1.0,
+                1.0,
+                (if state.calendar_view_mode == CalendarViewMode::Week {
+                    0.98
+                } else {
+                    0.65
+                }) * cal_alpha,
+            );
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &week_w,
+                    &tf.spotlight_badge,
+                    &to_d2d_rect(layout.week_btn_rect),
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+            self.set_accent(
+                1.0,
+                1.0,
+                1.0,
+                (if state.calendar_view_mode == CalendarViewMode::Month {
+                    0.98
+                } else {
+                    0.65
+                }) * cal_alpha,
+            );
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &month_w,
+                    &tf.spotlight_badge,
+                    &to_d2d_rect(layout.month_btn_rect),
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+
+        // 2. Left Column: Large "X/Y" + Lyrics-style Calendar toggle button + "Task Done Today"
+        let kpi_text = format!("{done}/{total}");
+        let kpi_w: Vec<u16> = kpi_text.encode_utf16().collect();
+        self.set_accent(0.98, 0.98, 1.0, alpha);
+        unsafe {
+            self.d2d_ctx.DrawText(
+                &kpi_w,
+                &tf.tasks_kpi,
+                &to_d2d_rect(layout.kpi_rect),
+                &self.accent_brush,
+                text_opts,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+
+        // Calendar toggle button matching the Lyrics toggle visual pattern:
+        // - Closed (`cal_t == 0`): plain light icon without solid circle (subtle hover gray only).
+        // - Open (`cal_t -> 1`): smooth dark-gray circular badge + hairline rim around white icon.
+        let cal_cx = (layout.calendar_icon_rect.left + layout.calendar_icon_rect.right) * 0.5;
+        let cal_cy = (layout.calendar_icon_rect.top + layout.calendar_icon_rect.bottom) * 0.5;
+        let cal_rad = (layout.calendar_icon_rect.width() * 0.5).max(8.0 * scale);
+        let cal_hovered = state.calendar_toggle_hovered;
+        let cal_smooth = smoothstep(cal_t);
+
+        if cal_hovered && cal_smooth < 0.99 {
+            let hover_alpha = 0.14 * (1.0 - cal_smooth) * alpha;
+            if hover_alpha > 0.005 {
+                self.set_accent(1.0, 1.0, 1.0, hover_alpha);
+                unsafe {
+                    self.d2d_ctx.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: Vector2 {
+                                x: cal_cx,
+                                y: cal_cy,
+                            },
+                            radiusX: cal_rad,
+                            radiusY: cal_rad,
+                        },
+                        &self.accent_brush,
+                    );
+                }
+            }
+        }
+
+        if cal_smooth > 0.01 {
+            let active_fill_alpha = (if cal_hovered { 0.96 } else { 0.86 }) * cal_smooth * alpha;
+            self.set_accent(0.24, 0.25, 0.28, active_fill_alpha);
+            unsafe {
+                self.d2d_ctx.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 {
+                            x: cal_cx,
+                            y: cal_cy,
+                        },
+                        radiusX: cal_rad,
+                        radiusY: cal_rad,
+                    },
+                    &self.accent_brush,
+                );
+            }
+            self.set_accent(1.0, 1.0, 1.0, 0.18 * cal_smooth * alpha);
+            unsafe {
+                self.d2d_ctx.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 {
+                            x: cal_cx,
+                            y: cal_cy,
+                        },
+                        radiusX: (cal_rad - 0.5).max(1.0),
+                        radiusY: (cal_rad - 0.5).max(1.0),
+                    },
+                    &self.accent_brush,
+                    (1.0 * scale).max(1.0),
+                    None,
+                );
+            }
+        }
+
+        // Calendar vector glyph (white/light-gray when closed, crisp white when active/hovered)
+        let gw = 13.0 * scale;
+        let gh = 11.5 * scale;
+        let gx0 = cal_cx - gw * 0.5;
+        let gy0 = cal_cy - gh * 0.5 + 1.0 * scale;
+        let cal_box = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: gx0,
+                top: gy0,
+                right: gx0 + gw,
+                bottom: gy0 + gh,
+            },
+            radiusX: 2.0 * scale,
+            radiusY: 2.0 * scale,
+        };
+        let glyph_stroke = (1.4 * scale).max(1.0);
+        let glyph_alpha = if cal_hovered {
+            0.96
+        } else {
+            0.70 + 0.26 * cal_smooth
+        };
+        self.set_accent(0.95, 0.96, 0.98, glyph_alpha * alpha);
+        unsafe {
+            self.d2d_ctx
+                .DrawRoundedRectangle(&cal_box, &self.accent_brush, glyph_stroke, None);
+            self.d2d_ctx.DrawLine(
+                Vector2 {
+                    x: gx0,
+                    y: gy0 + 3.6 * scale,
+                },
+                Vector2 {
+                    x: gx0 + gw,
+                    y: gy0 + 3.6 * scale,
+                },
+                &self.accent_brush,
+                glyph_stroke,
+                None,
+            );
+            self.d2d_ctx.DrawLine(
+                Vector2 {
+                    x: gx0 + 3.5 * scale,
+                    y: gy0 - 2.0 * scale,
+                },
+                Vector2 {
+                    x: gx0 + 3.5 * scale,
+                    y: gy0 + 1.2 * scale,
+                },
+                &self.accent_brush,
+                glyph_stroke,
+                None,
+            );
+            self.d2d_ctx.DrawLine(
+                Vector2 {
+                    x: gx0 + gw - 3.5 * scale,
+                    y: gy0 - 2.0 * scale,
+                },
+                Vector2 {
+                    x: gx0 + gw - 3.5 * scale,
+                    y: gy0 + 1.2 * scale,
+                },
+                &self.accent_brush,
+                glyph_stroke,
+                None,
+            );
+        }
+
+        // Subtitle "Task Done Today"
+        let sub_w: Vec<u16> = "Task Done Today".encode_utf16().collect();
+        self.set_accent(0.74, 0.76, 0.82, 0.78 * alpha);
+        unsafe {
+            self.d2d_ctx.DrawText(
+                &sub_w,
+                &tf.spotlight_subtitle,
+                &to_d2d_rect(layout.kpi_subtitle_rect),
+                &self.accent_brush,
+                text_opts,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+
+        // Bottom Left Pill Buttons: "+ Add Task" & "Edit Task"
+        let add_rr = D2D1_ROUNDED_RECT {
+            rect: to_d2d_rect(layout.add_btn_rect),
+            radiusX: 14.0 * scale,
+            radiusY: 14.0 * scale,
+        };
+        self.set_accent(
+            1.0,
+            1.0,
+            1.0,
+            (if state.is_adding_task { 0.22 } else { 0.10 }) * alpha,
+        );
+        unsafe {
+            self.d2d_ctx.FillRoundedRectangle(&add_rr, &self.accent_brush);
+        }
+        let add_lbl: Vec<u16> = (if state.is_adding_task {
+            "Cancel"
+        } else {
+            "+ Add Task"
+        })
+        .encode_utf16()
+        .collect();
+        self.set_accent(0.95, 0.96, 0.98, 0.92 * alpha);
+        unsafe {
+            self.d2d_ctx.DrawText(
+                &add_lbl,
+                &tf.spotlight_badge,
+                &to_d2d_rect(layout.add_btn_rect),
+                &self.accent_brush,
+                text_opts,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+
+        let edit_rr = D2D1_ROUNDED_RECT {
+            rect: to_d2d_rect(layout.edit_btn_rect),
+            radiusX: 14.0 * scale,
+            radiusY: 14.0 * scale,
+        };
+        self.set_accent(
+            1.0,
+            1.0,
+            1.0,
+            (if state.is_editing_tasks { 0.22 } else { 0.10 }) * alpha,
+        );
+        unsafe {
+            self.d2d_ctx
+                .FillRoundedRectangle(&edit_rr, &self.accent_brush);
+        }
+        let edit_lbl: Vec<u16> = (if state.is_editing_tasks {
+            "Done Edit"
+        } else {
+            "Edit Task"
+        })
+        .encode_utf16()
+        .collect();
+        self.set_accent(0.95, 0.96, 0.98, 0.92 * alpha);
+        unsafe {
+            self.d2d_ctx.DrawText(
+                &edit_lbl,
+                &tf.spotlight_badge,
+                &to_d2d_rect(layout.edit_btn_rect),
+                &self.accent_brush,
+                text_opts,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+
+        // 3. Middle/Right Rounded Dark Task Card (`#111317`)
+        let card_rr = D2D1_ROUNDED_RECT {
+            rect: to_d2d_rect(layout.task_card_rect),
+            radiusX: 12.0 * scale,
+            radiusY: 12.0 * scale,
+        };
+        self.set_accent(17.0 / 255.0, 19.0 / 255.0, 23.0 / 255.0, 0.96 * alpha);
+        unsafe {
+            self.d2d_ctx
+                .FillRoundedRectangle(&card_rr, &self.accent_brush);
+        }
+        self.set_accent(1.0, 1.0, 1.0, 0.06 * alpha);
+        unsafe {
+            self.d2d_ctx.DrawRoundedRectangle(
+                &card_rr,
+                &self.accent_brush,
+                (1.0 * scale).max(1.0),
+                None,
+            );
+        }
+
+        // Inline Add Task composer inside card
+        if state.is_adding_task {
+            if let Some(inp) = layout.input_rect {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: to_d2d_rect(inp),
+                    radiusX: 6.0 * scale,
+                    radiusY: 6.0 * scale,
+                };
+                self.set_accent(1.0, 1.0, 1.0, 0.08 * alpha);
+                unsafe {
+                    self.d2d_ctx.FillRoundedRectangle(&rr, &self.accent_brush);
+                }
+                self.set_accent(GREEN_R, GREEN_G, GREEN_B, 0.65 * alpha);
+                unsafe {
+                    self.d2d_ctx.DrawRoundedRectangle(
+                        &rr,
+                        &self.accent_brush,
+                        (1.0 * scale).max(1.0),
+                        None,
+                    );
+                }
+                let text_rect = D2D_RECT_F {
+                    left: inp.left + 7.0 * scale,
+                    top: inp.top,
+                    right: (inp.right - 7.0 * scale).max(inp.left + 7.0 * scale),
+                    bottom: inp.bottom,
+                };
+                let (txt, col_a) = if state.new_task_title.is_empty() {
+                    ("Type task title + Enter...".to_owned(), 0.45 * alpha)
+                } else {
+                    (format!("{}|", state.new_task_title), 0.96 * alpha)
+                };
+                let wide: Vec<u16> = txt.encode_utf16().collect();
+                self.set_accent(0.96, 0.97, 0.99, col_a);
+                unsafe {
+                    self.d2d_ctx.DrawText(
+                        &wide,
+                        &tf.spotlight_subtitle,
+                        &text_rect,
+                        &self.accent_brush,
+                        text_opts,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
+
+            for (idx, sw) in layout.swatch_rects.iter().enumerate() {
+                let hex = TASK_COLOR_PALETTE.get(idx).copied().unwrap_or("#30D158");
+                let [r, g, b] = parse_hex_rgb(hex);
+                let cx = (sw.left + sw.right) * 0.5;
+                let cy = (sw.top + sw.bottom) * 0.5;
+                let rad = (sw.width() * 0.5).max(3.0 * scale);
+                self.set_accent(r, g, b, alpha);
+                unsafe {
+                    self.d2d_ctx.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: Vector2 { x: cx, y: cy },
+                            radiusX: rad,
+                            radiusY: rad,
+                        },
+                        &self.accent_brush,
+                    );
+                }
+                if idx == state.new_task_color_index {
+                    self.set_accent(1.0, 1.0, 1.0, 0.95 * alpha);
+                    unsafe {
+                        self.d2d_ctx.DrawEllipse(
+                            &D2D1_ELLIPSE {
+                                point: Vector2 { x: cx, y: cy },
+                                radiusX: rad + 1.5 * scale,
+                                radiusY: rad + 1.5 * scale,
+                            },
+                            &self.accent_brush,
+                            (1.2 * scale).max(1.0),
+                            None,
+                        );
+                    }
+                }
+            }
+
+            if let (Some(dp), Some(dl), Some(dn), Some(sv)) = (
+                layout.date_prev_rect,
+                layout.date_label_rect,
+                layout.date_next_rect,
+                layout.save_btn_rect,
+            ) {
+                self.set_accent(0.85, 0.87, 0.92, 0.82 * alpha);
+                let lt: Vec<u16> = "<".encode_utf16().collect();
+                let gt: Vec<u16> = ">".encode_utf16().collect();
+                let dt: Vec<u16> = state.new_task_due_date.encode_utf16().collect();
+                unsafe {
+                    self.d2d_ctx.DrawText(
+                        &lt,
+                        &tf.spotlight_badge,
+                        &to_d2d_rect(dp),
+                        &self.accent_brush,
+                        text_opts,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                    self.d2d_ctx.DrawText(
+                        &dt,
+                        &tf.spotlight_badge,
+                        &to_d2d_rect(dl),
+                        &self.accent_brush,
+                        text_opts,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                    self.d2d_ctx.DrawText(
+                        &gt,
+                        &tf.spotlight_badge,
+                        &to_d2d_rect(dn),
+                        &self.accent_brush,
+                        text_opts,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+                let save_bg = D2D1_ROUNDED_RECT {
+                    rect: to_d2d_rect(sv),
+                    radiusX: 5.0 * scale,
+                    radiusY: 5.0 * scale,
+                };
+                self.set_accent(GREEN_R, GREEN_G, GREEN_B, 0.90 * alpha);
+                unsafe {
+                    self.d2d_ctx
+                        .FillRoundedRectangle(&save_bg, &self.accent_brush);
+                }
+                let sv_lbl: Vec<u16> = "Save".encode_utf16().collect();
+                self.set_accent(1.0, 1.0, 1.0, alpha);
+                unsafe {
+                    self.d2d_ctx.DrawText(
+                        &sv_lbl,
+                        &tf.spotlight_badge,
+                        &to_d2d_rect(sv),
+                        &self.accent_brush,
+                        text_opts,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
+        }
+
+        // Scrollable Task Rows inside `#111317` card
+        let all_visible = state.visible_tasks();
+        let scroll = state
+            .task_scroll_offset
+            .min(all_visible.len().saturating_sub(1));
+        if all_visible.is_empty() {
+            let empty_rect = D2D_RECT_F {
+                left: layout.task_card_rect.left + 12.0 * scale,
+                top: layout.task_card_rect.top
+                    + (if state.is_adding_task { 56.0 } else { 22.0 }) * scale,
+                right: (layout.task_card_rect.right - 12.0 * scale)
+                    .max(layout.task_card_rect.left + 20.0 * scale),
+                bottom: layout.task_card_rect.bottom - 8.0 * scale,
+            };
+            let msg: Vec<u16> = "No tasks — click + Add Task".encode_utf16().collect();
+            self.set_accent(0.75, 0.77, 0.82, 0.45 * alpha);
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &msg,
+                    &tf.spotlight_subtitle,
+                    &empty_rect,
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        } else {
+            for (item, &(_id, row_rect, del_rect)) in
+                all_visible.iter().skip(scroll).zip(layout.row_rects.iter())
+            {
+                let row_bg = D2D1_ROUNDED_RECT {
+                    rect: to_d2d_rect(row_rect),
+                    radiusX: 7.0 * scale,
+                    radiusY: 7.0 * scale,
+                };
+                if item.done {
+                    // Subtle dark green completed row highlight (`#0E2A1A`)
+                    self.set_accent(14.0 / 255.0, 42.0 / 255.0, 26.0 / 255.0, 0.92 * alpha);
+                } else {
+                    self.set_accent(1.0, 1.0, 1.0, 0.04 * alpha);
+                }
+                unsafe {
+                    self.d2d_ctx
+                        .FillRoundedRectangle(&row_bg, &self.accent_brush);
+                }
+
+                // Checkbox circle: solid blue with white checkmark when done; colored hollow ring when open
+                let cb_cx = row_rect.left + 12.0 * scale;
+                let cb_cy = (row_rect.top + row_rect.bottom) * 0.5;
+                let cb_r = 6.0 * scale;
+                if item.done {
+                    self.set_accent(10.0 / 255.0, 132.0 / 255.0, 1.0, alpha);
+                    unsafe {
+                        self.d2d_ctx.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: Vector2 { x: cb_cx, y: cb_cy },
+                                radiusX: cb_r,
+                                radiusY: cb_r,
+                            },
+                            &self.accent_brush,
+                        );
+                    }
+                    // White checkmark
+                    self.set_accent(1.0, 1.0, 1.0, alpha);
+                    let ck = (1.5 * scale).max(1.0);
+                    unsafe {
+                        self.d2d_ctx.DrawLine(
+                            Vector2 {
+                                x: cb_cx - 2.8 * scale,
+                                y: cb_cy + 0.2 * scale,
+                            },
+                            Vector2 {
+                                x: cb_cx - 0.6 * scale,
+                                y: cb_cy + 2.4 * scale,
+                            },
+                            &self.accent_brush,
+                            ck,
+                            None,
+                        );
+                        self.d2d_ctx.DrawLine(
+                            Vector2 {
+                                x: cb_cx - 0.6 * scale,
+                                y: cb_cy + 2.4 * scale,
+                            },
+                            Vector2 {
+                                x: cb_cx + 3.0 * scale,
+                                y: cb_cy - 2.2 * scale,
+                            },
+                            &self.accent_brush,
+                            ck,
+                            None,
+                        );
+                    }
+                } else {
+                    let [r, g, b] = parse_hex_rgb(&item.color_hex);
+                    self.set_accent(r, g, b, alpha);
+                    unsafe {
+                        self.d2d_ctx.DrawEllipse(
+                            &D2D1_ELLIPSE {
+                                point: Vector2 { x: cb_cx, y: cb_cy },
+                                radiusX: cb_r,
+                                radiusY: cb_r,
+                            },
+                            &self.accent_brush,
+                            (1.6 * scale).max(1.0),
+                            None,
+                        );
+                    }
+                }
+
+                let text_left = row_rect.left + 25.0 * scale;
+                let text_right = if state.is_editing_tasks {
+                    (del_rect.left - 4.0 * scale).max(text_left + 12.0 * scale)
+                } else {
+                    (row_rect.right - 8.0 * scale).max(text_left + 12.0 * scale)
+                };
+
+                let (title_rect, time_rect_opt) = if item.time_range.is_some() {
+                    (
+                        D2D_RECT_F {
+                            left: text_left,
+                            top: row_rect.top + 2.0 * scale,
+                            right: text_right,
+                            bottom: row_rect.top + 18.0 * scale,
+                        },
+                        Some(D2D_RECT_F {
+                            left: text_left,
+                            top: row_rect.top + 17.0 * scale,
+                            right: text_right,
+                            bottom: row_rect.bottom - 2.0 * scale,
+                        }),
+                    )
+                } else {
+                    (
+                        D2D_RECT_F {
+                            left: text_left,
+                            top: row_rect.top,
+                            right: text_right,
+                            bottom: row_rect.bottom,
+                        },
+                        None,
+                    )
+                };
+
+                let title_w: Vec<u16> = item.title.encode_utf16().collect();
+                self.set_accent(
+                    0.95,
+                    0.96,
+                    0.98,
+                    (if item.done { 0.48 } else { 0.94 }) * alpha,
+                );
+                unsafe {
+                    self.d2d_ctx.DrawText(
+                        &title_w,
+                        &tf.spotlight_subtitle,
+                        &title_rect,
+                        &self.accent_brush,
+                        text_opts,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+
+                // Strikethrough line for completed tasks
+                if item.done {
+                    let strike_y = (title_rect.top + title_rect.bottom) * 0.5;
+                    let approx_w = ((item.title.chars().count() as f32) * 5.8 * scale)
+                        .min((title_rect.right - title_rect.left).max(0.0));
+                    if approx_w > 2.0 {
+                        self.set_accent(0.75, 0.85, 0.78, 0.55 * alpha);
+                        unsafe {
+                            self.d2d_ctx.DrawLine(
+                                Vector2 {
+                                    x: title_rect.left,
+                                    y: strike_y,
+                                },
+                                Vector2 {
+                                    x: title_rect.left + approx_w,
+                                    y: strike_y,
+                                },
+                                &self.accent_brush,
+                                (1.0 * scale).max(1.0),
+                                None,
+                            );
+                        }
+                    }
+                }
+
+                // Optional time_range second line
+                if let (Some(tr), Some(tr_rect)) = (item.time_range.as_deref(), time_rect_opt) {
+                    let tr_w: Vec<u16> = tr.encode_utf16().collect();
+                    self.set_accent(0.68, 0.72, 0.78, 0.62 * alpha);
+                    unsafe {
+                        self.d2d_ctx.DrawText(
+                            &tr_w,
+                            &tf.seek_time_left,
+                            &tr_rect,
+                            &self.accent_brush,
+                            text_opts,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+                }
+
+                if state.is_editing_tasks {
+                    let x_w: Vec<u16> = "×".encode_utf16().collect();
+                    self.set_accent(0.95, 0.40, 0.38, 0.85 * alpha);
+                    unsafe {
+                        self.d2d_ctx.DrawText(
+                            &x_w,
+                            &tf.spotlight_badge,
+                            &to_d2d_rect(del_rect),
+                            &self.accent_brush,
+                            text_opts,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 4. Right Column: Thin Vertical Divider + Calendar Panel (fades in smoothly with `calendar_progress`)
+        if cal_t > 0.05 {
+            let cal_alpha = alpha * smoothstep(cal_t);
+            self.set_accent(1.0, 1.0, 1.0, 0.10 * cal_alpha);
+            unsafe {
+                self.d2d_ctx.DrawLine(
+                    Vector2 {
+                        x: layout.divider_x,
+                        y: layout.task_card_rect.top,
+                    },
+                    Vector2 {
+                        x: layout.divider_x,
+                        y: layout.task_card_rect.bottom,
+                    },
+                    &self.accent_brush,
+                    (1.0 * scale).max(1.0),
+                    None,
+                );
+            }
+
+            let m_title: Vec<u16> = month_label(state.calendar_year, state.calendar_month)
+                .encode_utf16()
+                .collect();
+            let lt: Vec<u16> = "‹".encode_utf16().collect();
+            let gt: Vec<u16> = "›".encode_utf16().collect();
+            self.set_accent(0.95, 0.96, 0.98, 0.92 * cal_alpha);
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &lt,
+                    &tf.spotlight_badge,
+                    &to_d2d_rect(layout.cal_prev_rect),
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+                self.d2d_ctx.DrawText(
+                    &m_title,
+                    &tf.spotlight_badge,
+                    &to_d2d_rect(layout.cal_title_rect),
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+                self.d2d_ctx.DrawText(
+                    &gt,
+                    &tf.spotlight_badge,
+                    &to_d2d_rect(layout.cal_next_rect),
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+
+            const DOW: [&str; 7] = ["S", "M", "T", "W", "T", "F", "S"];
+            let cal_left = layout.cal_prev_rect.left;
+            let cal_w = (layout.month_btn_rect.right - cal_left).max(70.0 * scale);
+            let col_w = cal_w / 7.0;
+            let dow_top = layout.cal_prev_rect.bottom + 2.0 * scale;
+            self.set_accent(0.68, 0.72, 0.78, 0.65 * cal_alpha);
+            for (i, label) in DOW.iter().enumerate() {
+                let r = D2D_RECT_F {
+                    left: cal_left + (i as f32) * col_w,
+                    top: dow_top,
+                    right: cal_left + ((i + 1) as f32) * col_w,
+                    bottom: dow_top + 13.0 * scale,
+                };
+                let w: Vec<u16> = label.encode_utf16().collect();
+                unsafe {
+                    self.d2d_ctx.DrawText(
+                        &w,
+                        &tf.spotlight_badge,
+                        &r,
+                        &self.accent_brush,
+                        text_opts,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
+
+            let (ty, tm, td) = today_ymd();
+            for &(cell, rect) in &layout.cal_cells {
+                let iso = format_ymd(cell.year, cell.month, cell.day);
+                let is_today = cell.year == ty && cell.month == tm && cell.day == td;
+                let is_selected = state.selected_date.as_deref() == Some(iso.as_str());
+
+                if is_selected || is_today {
+                    let cx = (rect.left + rect.right) * 0.5;
+                    let cy = rect.top + rect.height() * 0.42;
+                    let rad = (rect.height() * 0.36).min(rect.width() * 0.38);
+                    self.set_accent(
+                        GREEN_R,
+                        GREEN_G,
+                        GREEN_B,
+                        (if is_selected { 0.96 } else { 0.80 }) * cal_alpha,
+                    );
+                    unsafe {
+                        self.d2d_ctx.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: Vector2 { x: cx, y: cy },
+                                radiusX: rad,
+                                radiusY: rad,
+                            },
+                            &self.accent_brush,
+                        );
+                    }
+                }
+
+                let day_rect = D2D_RECT_F {
+                    left: rect.left,
+                    top: rect.top,
+                    right: rect.right,
+                    bottom: rect.top + rect.height() * 0.80,
+                };
+                let day_w: Vec<u16> = cell.day.to_string().encode_utf16().collect();
+                if is_selected || is_today {
+                    self.set_accent(0.05, 0.08, 0.06, cal_alpha);
+                } else if cell.in_current_month {
+                    self.set_accent(0.95, 0.96, 0.98, 0.84 * cal_alpha);
+                } else {
+                    self.set_accent(0.70, 0.72, 0.78, 0.32 * cal_alpha);
+                }
+                unsafe {
+                    self.d2d_ctx.DrawText(
+                        &day_w,
+                        &tf.spotlight_badge,
+                        &day_rect,
+                        &self.accent_brush,
+                        text_opts,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+
+                // 1-3 colored task dots below date number
+                let colors = state.tasks.colors_for_date(&iso);
+                if !colors.is_empty() {
+                    let dot_r = 1.8 * scale;
+                    let dot_gap = 2.2 * scale;
+                    let n = colors.len() as f32;
+                    let span = n * (dot_r * 2.0) + (n - 1.0).max(0.0) * dot_gap;
+                    let mut dx = (rect.left + rect.right - span) * 0.5 + dot_r;
+                    let dy = rect.bottom - dot_r - 1.0 * scale;
+                    for hex in colors {
+                        let [r, g, b] = parse_hex_rgb(hex);
+                        self.set_accent(r, g, b, cal_alpha);
+                        unsafe {
+                            self.d2d_ctx.FillEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: Vector2 { x: dx, y: dy },
+                                    radiusX: dot_r,
+                                    radiusY: dot_r,
+                                },
+                                &self.accent_brush,
+                            );
+                        }
+                        dx += dot_r * 2.0 + dot_gap;
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw_lyrics_right_pane(
+        &self,
+        state: &NotchState,
+        layout: LyricsSplitLayout,
+        scale: f32,
+        alpha: f32,
+    ) {
+        // Subtle vertical divider sliding smoothly from right edge to 50% center (`alpha ~0.12`).
         self.set_accent(1.0, 1.0, 1.0, 0.12 * alpha);
         unsafe {
             self.d2d_ctx.DrawLine(
@@ -1490,16 +4044,16 @@ impl NotchRenderer {
             );
         }
 
-        // Top-right single action icon inside lyrics panel: Minimize to Single Line (`—`).
+        // Top-right collapse icon inside lyrics panel: facing chevrons (`><`).
         let min_hovered = state.hovered_button == Some(MediaButton::LyricsMinimizeSingle);
         self.draw_control_backdrop(layout.minimize_rect, min_hovered, false, alpha);
         self.draw_minimize_single_icon(
             layout.minimize_rect,
             scale,
             if min_hovered {
-                0.95 * alpha
+                0.96 * alpha
             } else {
-                0.65 * alpha
+                0.68 * alpha
             },
         );
 
@@ -1836,6 +4390,139 @@ impl NotchRenderer {
                 0.35 * alpha
             },
         );
+
+        // Bottom interactive duration & seek bar
+        self.draw_seek_bar(state, layout, scale, alpha);
+    }
+
+    fn draw_seek_bar(
+        &self,
+        state: &NotchState,
+        layout: ExpandedMediaLayout,
+        scale: f32,
+        alpha: f32,
+    ) {
+        if !state.media.has_session || state.media.duration_ms == 0 {
+            return;
+        }
+
+        let pos_ms = state.displayed_position_ms(Instant::now());
+        let ratio = compute_seek_ratio(pos_ms, state.media.duration_ms);
+        let track = layout.seek_bar_rect;
+        if track.width() <= 2.0 || track.height() <= 0.5 {
+            return;
+        }
+
+        let interactive = state.can_interactive_seek();
+        let active_visual = interactive && (state.is_seeking || state.seek_hover);
+        let track_h = if active_visual {
+            (track.height() * 1.35).max(track.height() + 1.0 * scale)
+        } else {
+            track.height()
+        };
+        let cy = (track.top + track.bottom) * 0.5;
+        let track_top = cy - track_h * 0.5;
+        let track_bottom = cy + track_h * 0.5;
+        let track_r = track_h * 0.5;
+
+        // 1. Dim base track
+        let base_rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: track.left,
+                top: track_top,
+                right: track.right,
+                bottom: track_bottom,
+            },
+            radiusX: track_r,
+            radiusY: track_r,
+        };
+        self.set_accent(1.0, 1.0, 1.0, 0.18 * alpha);
+        unsafe {
+            self.d2d_ctx
+                .FillRoundedRectangle(&base_rr, &self.accent_brush);
+        }
+
+        // 2. Active filled progress bar
+        let fill_w = safe_clamp_f32(track.width() * ratio, 0.0, track.width());
+        if fill_w > 0.5 {
+            let fill_rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: track.left,
+                    top: track_top,
+                    right: track.left + fill_w,
+                    bottom: track_bottom,
+                },
+                radiusX: track_r,
+                radiusY: track_r,
+            };
+            if state.media.is_playing {
+                // Muted sage/emerald semantic accent while playing.
+                let a = if active_visual { 0.98 } else { 0.86 };
+                self.set_accent(0.38, 0.78, 0.56, a * alpha);
+            } else {
+                // Neutral muted gray while paused.
+                let a = if active_visual { 0.78 } else { 0.56 };
+                self.set_accent(0.76, 0.78, 0.82, a * alpha);
+            }
+            unsafe {
+                self.d2d_ctx
+                    .FillRoundedRectangle(&fill_rr, &self.accent_brush);
+            }
+        }
+
+        // 3. Small circular thumb (grows on hover/drag; hidden if track cannot seek)
+        if interactive {
+            let thumb_r = if state.is_seeking {
+                5.6 * scale
+            } else if state.seek_hover {
+                4.8 * scale
+            } else {
+                3.2 * scale
+            };
+            let thumb_x = safe_clamp_f32(track.left + fill_w, track.left, track.right);
+            self.set_accent(1.0, 1.0, 1.0, 0.98 * alpha);
+            unsafe {
+                self.d2d_ctx.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { x: thumb_x, y: cy },
+                        radiusX: thumb_r,
+                        radiusY: thumb_r,
+                    },
+                    &self.accent_brush,
+                );
+            }
+        }
+
+        // 4. Elapsed (left) and Total Duration (right) labels
+        if let Some(ref tf) = self.text_formats {
+            let text_opts = D2D1_DRAW_TEXT_OPTIONS_CLIP;
+            let elapsed_w: Vec<u16> = format_duration_ms(pos_ms).encode_utf16().collect();
+            let duration_w: Vec<u16> = format_duration_ms(state.media.duration_ms)
+                .encode_utf16()
+                .collect();
+            let elapsed_rect = to_d2d_rect(layout.elapsed_rect);
+            let duration_rect = to_d2d_rect(layout.duration_rect);
+
+            self.set_accent(0.92, 0.93, 0.96, 0.72 * alpha);
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &elapsed_w,
+                    &tf.seek_time_left,
+                    &elapsed_rect,
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+                self.d2d_ctx.DrawText(
+                    &duration_w,
+                    &tf.seek_time_right,
+                    &duration_rect,
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
     }
 
     fn draw_album_art_box(&self, rect: PillRect, radius: f32, scale: f32, alpha: f32) {
@@ -2139,24 +4826,43 @@ impl NotchRenderer {
         }
     }
 
+    /// Draws a slim upward chevron (`^`) minimize icon with round stroke caps,
+    /// signifying collapsing `LyricsSplit` upward into a single-line pill.
     fn draw_minimize_single_icon(&self, rect: PillRect, scale: f32, alpha: f32) {
         let (cx, cy) = rect.center();
-        let bar_w = 11.0 * scale;
-        let bar_h = (2.2 * scale).max(1.5);
-        let pill_bar = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: cx - bar_w * 0.5,
-                top: cy - bar_h * 0.5,
-                right: cx + bar_w * 0.5,
-                bottom: cy + bar_h * 0.5,
-            },
-            radiusX: bar_h * 0.5,
-            radiusY: bar_h * 0.5,
-        };
+        let stroke = (1.7 * scale).max(1.2);
+        let half_w = 5.0 * scale;
+        let half_h = 2.8 * scale;
+        let style = self.round_stroke_style.as_ref();
+
         self.set_accent(1.0, 1.0, 1.0, alpha);
         unsafe {
-            self.d2d_ctx
-                .FillRoundedRectangle(&pill_bar, &self.accent_brush);
+            self.d2d_ctx.DrawLine(
+                Vector2 {
+                    x: cx - half_w,
+                    y: cy + half_h,
+                },
+                Vector2 {
+                    x: cx,
+                    y: cy - half_h,
+                },
+                &self.accent_brush,
+                stroke,
+                style,
+            );
+            self.d2d_ctx.DrawLine(
+                Vector2 {
+                    x: cx,
+                    y: cy - half_h,
+                },
+                Vector2 {
+                    x: cx + half_w,
+                    y: cy + half_h,
+                },
+                &self.accent_brush,
+                stroke,
+                style,
+            );
         }
     }
 
@@ -2164,6 +4870,125 @@ impl NotchRenderer {
         unsafe {
             self.accent_brush.SetColor(&D2D1_COLOR_F { r, g, b, a });
         }
+    }
+
+    /// Draws the minimal line-art "arrow dropping into a tray" glyph centred on `center`.
+    ///
+    /// Every stroke uses the current accent brush colour so callers tint the glyph per state.
+    /// `size_px` is the full glyph box (the drawn path spans roughly 1.7 units of half-size),
+    /// `stroke_px` the hairline weight.
+    fn draw_drop_tray_icon(&self, center: Vector2, size_px: f32, stroke_px: f32) {
+        let u = (size_px * 0.5).max(1.0);
+        let stroke = stroke_px.max(1.0);
+        let stroke_style = self.round_stroke_style.as_ref();
+        unsafe {
+            // Arrow shaft descending into the tray mouth.
+            self.d2d_ctx.DrawLine(
+                Vector2 {
+                    x: center.x,
+                    y: center.y - 0.92 * u,
+                },
+                Vector2 {
+                    x: center.x,
+                    y: center.y + 0.10 * u,
+                },
+                &self.accent_brush,
+                stroke,
+                stroke_style,
+            );
+            // Arrow head chevron.
+            self.d2d_ctx.DrawLine(
+                Vector2 {
+                    x: center.x - 0.40 * u,
+                    y: center.y - 0.30 * u,
+                },
+                Vector2 {
+                    x: center.x,
+                    y: center.y + 0.14 * u,
+                },
+                &self.accent_brush,
+                stroke,
+                stroke_style,
+            );
+            self.d2d_ctx.DrawLine(
+                Vector2 {
+                    x: center.x + 0.40 * u,
+                    y: center.y - 0.30 * u,
+                },
+                Vector2 {
+                    x: center.x,
+                    y: center.y + 0.14 * u,
+                },
+                &self.accent_brush,
+                stroke,
+                stroke_style,
+            );
+            // Open tray: two short walls plus the flat base.
+            self.d2d_ctx.DrawLine(
+                Vector2 {
+                    x: center.x - 0.74 * u,
+                    y: center.y + 0.30 * u,
+                },
+                Vector2 {
+                    x: center.x - 0.74 * u,
+                    y: center.y + 0.82 * u,
+                },
+                &self.accent_brush,
+                stroke,
+                stroke_style,
+            );
+            self.d2d_ctx.DrawLine(
+                Vector2 {
+                    x: center.x + 0.74 * u,
+                    y: center.y + 0.30 * u,
+                },
+                Vector2 {
+                    x: center.x + 0.74 * u,
+                    y: center.y + 0.82 * u,
+                },
+                &self.accent_brush,
+                stroke,
+                stroke_style,
+            );
+            self.d2d_ctx.DrawLine(
+                Vector2 {
+                    x: center.x - 0.74 * u,
+                    y: center.y + 0.82 * u,
+                },
+                Vector2 {
+                    x: center.x + 0.74 * u,
+                    y: center.y + 0.82 * u,
+                },
+                &self.accent_brush,
+                stroke,
+                stroke_style,
+            );
+        }
+    }
+
+    /// Measures the advance width (in pixels) of a single-line string for `format`.
+    ///
+    /// Returns `None` when DirectWrite cannot build the layout so callers can fall back to an
+    /// approximate width instead of skipping the label.
+    fn measure_text_width_px(
+        &self,
+        text: &[u16],
+        format: &IDWriteTextFormat,
+        max_width: f32,
+        max_height: f32,
+    ) -> Option<f32> {
+        let layout = unsafe {
+            self.dwrite_factory.CreateTextLayout(
+                text,
+                format,
+                max_width.max(1.0),
+                max_height.max(1.0),
+            )
+        }
+        .ok()?;
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        unsafe { layout.GetMetrics(&mut metrics) }.ok()?;
+        Some(metrics.widthIncludingTrailingWhitespace.max(0.0))
     }
 
     /// Builds the filled hardware-notch silhouette (concave top ears fused flush with `y = 0`

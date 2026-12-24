@@ -2,10 +2,12 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE, HWND, LPARAM, RECT,
+};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_TRANSITIONS_FORCEDISABLED,
     DwmGetWindowAttribute, DwmSetWindowAttribute,
@@ -19,17 +21,21 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::HiDpi::{
     GetAwarenessFromDpiAwarenessContext, GetDpiForWindow, GetThreadDpiAwarenessContext,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+    SetFocus, VK_MENU,
+};
 use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
     GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowPlacement,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SPI_GETWORKAREA, SW_RESTORE, SW_SHOWMAXIMIZED, SWP_NOACTIVATE,
-    SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SetForegroundWindow, SetWindowPlacement, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_EX_TOOLWINDOW, WS_THICKFRAME,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST,
+    HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, IsZoomed, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETWORKAREA, SW_RESTORE,
+    SW_SHOWMAXIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetWindowPlacement,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
+    WS_CAPTION, WS_EX_TOOLWINDOW, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -311,6 +317,79 @@ pub fn activate_window(hwnd: HWND, overlay_hwnd: HWND) -> bool {
         // `_attachment` drops here and unconditionally calls `AttachThreadInput(cur_tid, fg_tid, false)`.
     }
 
+    if !activated && (last_error == ERROR_ACCESS_DENIED || !foreground_result.as_bool()) {
+        // Fallback 1: Send a lightweight VK_MENU (Alt) tap via SendInput to satisfy Windows'
+        // foreground-lock heuristic without relying solely on AttachThreadInput (e.g. UIPI).
+        let alt_inputs = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_MENU,
+                        wScan: 0,
+                        dwFlags: KEYBD_EVENT_FLAGS(0),
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_MENU,
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+        ];
+        unsafe {
+            let _ = SendInput(&alt_inputs, size_of::<INPUT>() as i32);
+            let alt_res = SetForegroundWindow(hwnd);
+            activated = alt_res.as_bool();
+            if !activated {
+                last_error = GetLastError();
+            }
+        }
+        if activated {
+            clamp_window_onto_visible_screen_if_offscreen(hwnd);
+            tracing::info!(
+                ?hwnd,
+                cur_tid,
+                fg_tid,
+                "Activated selected window via Alt-tap SendInput fallback"
+            );
+            return true;
+        }
+
+        // Fallback 2: TopMost/NoTopMost Z-order nudge + BringWindowToTop so the target window
+        // is at least visibly raised above the current window if UIPI refuses focus transfer.
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = BringWindowToTop(hwnd);
+        }
+    }
+
     clamp_window_onto_visible_screen_if_offscreen(hwnd);
 
     if activated {
@@ -322,13 +401,29 @@ pub fn activate_window(hwnd: HWND, overlay_hwnd: HWND) -> bool {
         );
         true
     } else {
-        tracing::warn!(
-            ?hwnd,
-            cur_tid,
-            fg_tid,
-            last_error = ?last_error,
-            "SetForegroundWindow failed (possibly UIPI/elevated target or foreground lock)"
-        );
+        static LAST_WARN_HWND: AtomicIsize = AtomicIsize::new(0);
+        static LAST_WARN_ERR: AtomicU32 = AtomicU32::new(0);
+        let hwnd_raw = hwnd.0 as isize;
+        let err_raw = last_error.0;
+        let prev_hwnd = LAST_WARN_HWND.swap(hwnd_raw, Ordering::Relaxed);
+        let prev_err = LAST_WARN_ERR.swap(err_raw, Ordering::Relaxed);
+        if prev_hwnd != hwnd_raw || prev_err != err_raw {
+            tracing::warn!(
+                ?hwnd,
+                cur_tid,
+                fg_tid,
+                last_error = ?last_error,
+                "SetForegroundWindow failed after Alt-tap and Z-order fallbacks (possibly UIPI/elevated target or foreground lock)"
+            );
+        } else {
+            tracing::debug!(
+                ?hwnd,
+                cur_tid,
+                fg_tid,
+                last_error = ?last_error,
+                "SetForegroundWindow repeated failure suppressed (same hwnd/error)"
+            );
+        }
         false
     }
 }

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HINSTANCE, HMODULE, HWND,
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HINSTANCE, HWND,
     LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -49,8 +49,9 @@ use windows::Win32::Graphics::Dxgi::{
 
 use super::gpu_context::SharedGpuContext;
 use windows::Win32::Graphics::Gdi::{
-    DeleteObject, GetMonitorInfoW, HBITMAP, HGDIOBJ, HPALETTE, MONITOR_DEFAULTTOPRIMARY,
-    MONITORINFO, MonitorFromPoint, ScreenToClient, ValidateRect,
+    CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, HBITMAP, HGDIOBJ, HPALETTE, HRGN,
+    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, ScreenToClient, SetWindowRgn,
+    ValidateRect,
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICFormatConverter,
@@ -94,12 +95,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
 };
-use windows::core::{BOOL, Interface, PCSTR, PCWSTR, PWSTR, w};
+use windows::core::{BOOL, PCSTR, PCWSTR, PWSTR, w};
 
 use crate::anim::{Spring, SpringConfig};
 use crate::config::{
-    AppConfig, PinnedApp, TaskbarPinsSignature, compute_taskbar_pins_signature,
-    extract_exe_filename_lower, file_modified_time, scan_windows_taskbar_pins,
+    AppConfig, DockSize, PinnedApp, TaskbarPinsSignature, compute_taskbar_pins_signature,
+    extract_exe_filename_lower, file_modified_time, normalize_dock_magnification,
+    scan_windows_taskbar_pins,
 };
 use crate::win32::appbar::VisibilityMode;
 use crate::win32::dock_preview::{
@@ -114,6 +116,7 @@ use crate::win32::system_status::{
 /// Exported class name so `enum_windows.rs` strictly blacklists the Floating Bottom Dock.
 pub const DOCK_CLASS_NAME_STR: &str = "LycoShellBottomDockWindow";
 const DOCK_CLASS_NAME: PCWSTR = w!("LycoShellBottomDockWindow");
+const DOCK_BACKDROP_CLASS_NAME: PCWSTR = w!("LycoShellDockFrostedBackdrop");
 
 /// Static persistent window height (`112 px`) positioned flush at `y = screen_h - 112`
 /// so magnified icons (`28 -> 40 px`), single-line app tooltips, and 2-line native tray
@@ -127,9 +130,7 @@ pub const DOCK_WINDOW_HEIGHT_PX: i32 = 112;
 pub const DOCK_PILL_HEIGHT_PX: i32 = 44;
 pub const DOCK_BOTTOM_MARGIN_PX: i32 = 4;
 pub const DOCK_APPBAR_HEIGHT_PX: i32 = DOCK_PILL_HEIGHT_PX + (DOCK_BOTTOM_MARGIN_PX * 2);
-const PILL_HEIGHT: f32 = DOCK_PILL_HEIGHT_PX as f32;
 const PILL_BOTTOM_MARGIN: f32 = DOCK_BOTTOM_MARGIN_PX as f32;
-const PILL_REST_TOP: f32 = (DOCK_WINDOW_HEIGHT_PX as f32) - PILL_BOTTOM_MARGIN - PILL_HEIGHT; // 52.0
 const PILL_CORNER_RADIUS: f32 = 16.0;
 const PILL_PAD_X: f32 = 14.0;
 
@@ -138,6 +139,43 @@ const ICON_BASE_SIZE: f32 = 28.0;
 const ICON_MAX_SIZE: f32 = 40.0;
 const ICON_SLOT_GAP: f32 = 12.0;
 const DOCK_MAG_INFLUENCE_RADIUS: f32 = 92.0;
+
+#[derive(Debug, Clone, Copy)]
+struct DockMetrics {
+    pill_height: f32,
+    pill_rest_top: f32,
+    pill_corner_radius: f32,
+    pill_pad_x: f32,
+    icon_base_size: f32,
+    icon_slot_gap: f32,
+    appbar_height_px: i32,
+}
+
+impl DockMetrics {
+    const fn for_size(size: DockSize) -> Self {
+        let (pill_height_px, corner_radius, pad_x, icon_base, slot_gap) = match size {
+            DockSize::Small => (DOCK_PILL_HEIGHT_PX, PILL_CORNER_RADIUS, PILL_PAD_X, ICON_BASE_SIZE, ICON_SLOT_GAP),
+            DockSize::Medium => (50, 18.0, 16.0, 32.0, 13.5),
+            DockSize::Large => (56, 20.0, 18.0, 36.0, 15.0),
+        };
+        let pill_height = pill_height_px as f32;
+        Self {
+            pill_height,
+            pill_rest_top: (DOCK_WINDOW_HEIGHT_PX as f32) - PILL_BOTTOM_MARGIN - pill_height,
+            pill_corner_radius: corner_radius,
+            pill_pad_x: pad_x,
+            icon_base_size: icon_base,
+            icon_slot_gap: slot_gap,
+            appbar_height_px: pill_height_px + (DOCK_BOTTOM_MARGIN_PX * 2),
+        }
+    }
+}
+
+impl Default for DockMetrics {
+    fn default() -> Self {
+        Self::for_size(DockSize::Small)
+    }
+}
 const ICON_HOVER_LERP_60HZ: f32 = 0.22;
 const ICON_ANIM_SETTLE_EPS: f32 = 0.002;
 const TOOLTIP_HEIGHT: f32 = 22.0;
@@ -263,6 +301,8 @@ pub enum DockAction {
     ToggleHideWindowsTaskbar,
     /// External `config.toml` live-reload changed `dock_enabled`; Shell should re-sync work area.
     ConfigDockEnabledChanged,
+    /// External `config.toml` live-reload changed `dock_size`; Shell should re-sync AppBar height.
+    ConfigDockSizeChanged,
     /// External `config.toml` live-reload set `shell_enabled = false`; Shell should exit gracefully.
     ConfigRequestQuit,
     /// User chose "Quit lyco-shell" from the Dock right-click menu.
@@ -270,6 +310,7 @@ pub enum DockAction {
 }
 
 static REGISTER_DOCK_CLASS_ONCE: Once = Once::new();
+static REGISTER_DOCK_BACKDROP_CLASS_ONCE: Once = Once::new();
 static ENABLE_DARK_MENUS_ONCE: Once = Once::new();
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
@@ -910,6 +951,7 @@ enum TrayContextTarget {
 
 #[derive(Debug, Clone, Default)]
 struct DockLayout {
+    metrics: DockMetrics,
     pill_rect: D2D_RECT_F,
     start_rect: D2D_RECT_F,
     start_rest_center_x: f32,
@@ -1361,6 +1403,7 @@ impl DockRenderer {
     fn render_frame(
         &self,
         theme: DockTheme,
+        frosted_backdrop_active: bool,
         visibility: f32,
         drawer_progress: f32,
         drawer_expanded: bool,
@@ -1417,7 +1460,10 @@ impl DockRenderer {
                         self.tooltip_border_brush
                             .SetColor(&rgba_u8(0x18, 0x18, 0x1E, 0.16));
                     }
-                    DockTheme::Dark | DockTheme::Acrylic | DockTheme::Translucent => {
+                    DockTheme::Dark
+                    | DockTheme::Frosted
+                    | DockTheme::Acrylic
+                    | DockTheme::Translucent => {
                         self.divider_brush.SetColor(&rgba_u8(0xFF, 0xFF, 0xFF, 0.14));
                         self.hover_brush.SetColor(&rgba_u8(0xFF, 0xFF, 0xFF, 0.10));
                         self.fallback_tile_brush
@@ -1442,6 +1488,7 @@ impl DockRenderer {
                 // Draw pill shadow + capsule body (skipped completely in `DockTheme::Translucent`).
                 if theme != DockTheme::Translucent {
                     // Soft 2-layer drop shadow behind the floating pill.
+                    let pill_radius = layout.metrics.pill_corner_radius;
                     self.shadow_brush.SetOpacity(0.14 * vis);
                     let shadow_outer = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
@@ -1450,8 +1497,8 @@ impl DockRenderer {
                             right: pill_rc.right + 3.0,
                             bottom: pill_rc.bottom + 7.0,
                         },
-                        radiusX: PILL_CORNER_RADIUS + 3.0,
-                        radiusY: PILL_CORNER_RADIUS + 3.0,
+                        radiusX: pill_radius + 3.0,
+                        radiusY: pill_radius + 3.0,
                     };
                     self.d2d_context
                         .FillRoundedRectangle(&shadow_outer, &self.shadow_brush);
@@ -1464,16 +1511,16 @@ impl DockRenderer {
                             right: pill_rc.right + 1.0,
                             bottom: pill_rc.bottom + 4.0,
                         },
-                        radiusX: PILL_CORNER_RADIUS + 1.0,
-                        radiusY: PILL_CORNER_RADIUS + 1.0,
+                        radiusX: pill_radius + 1.0,
+                        radiusY: pill_radius + 1.0,
                     };
                     self.d2d_context
                         .FillRoundedRectangle(&shadow_inner, &self.shadow_brush);
 
                     let pill_rr = D2D1_ROUNDED_RECT {
                         rect: pill_rc,
-                        radiusX: PILL_CORNER_RADIUS,
-                        radiusY: PILL_CORNER_RADIUS,
+                        radiusX: pill_radius,
+                        radiusY: pill_radius,
                     };
                     let border_rr = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
@@ -1482,8 +1529,8 @@ impl DockRenderer {
                             right: pill_rc.right - 0.5,
                             bottom: pill_rc.bottom - 0.5,
                         },
-                        radiusX: PILL_CORNER_RADIUS - 0.5,
-                        radiusY: PILL_CORNER_RADIUS - 0.5,
+                        radiusX: pill_radius - 0.5,
+                        radiusY: pill_radius - 0.5,
                     };
 
                     match theme {
@@ -1515,6 +1562,27 @@ impl DockRenderer {
                             self.d2d_context.DrawRoundedRectangle(
                                 &border_rr,
                                 &self.border_solid_brush,
+                                1.0,
+                                None::<&ID2D1StrokeStyle>,
+                            );
+                        }
+                        DockTheme::Frosted => {
+                            // Keep D2D tint light when the dedicated rounded backdrop HWND is
+                            // actively blurring behind the pill so the live backdrop shines through;
+                            // fall back cleanly to a richer semi-transparent tint if unavailable.
+                            let tint_alpha = if frosted_backdrop_active { 0.22 } else { 0.72 };
+                            self.pill_transparent_brush
+                                .SetColor(&rgba_u8(0x18, 0x18, 0x1B, tint_alpha));
+                            self.pill_transparent_brush.SetOpacity(vis);
+                            self.d2d_context
+                                .FillRoundedRectangle(&pill_rr, &self.pill_transparent_brush);
+
+                            self.border_transparent_brush
+                                .SetColor(&rgba_u8(0xFF, 0xFF, 0xFF, 0.16));
+                            self.border_transparent_brush.SetOpacity(vis);
+                            self.d2d_context.DrawRoundedRectangle(
+                                &border_rr,
+                                &self.border_transparent_brush,
                                 1.0,
                                 None::<&ID2D1StrokeStyle>,
                             );
@@ -1601,8 +1669,10 @@ impl DockRenderer {
                 self.text_muted_brush.SetOpacity(vis);
                 self.fallback_tile_brush.SetOpacity(vis);
 
-                // Fixed bottom baseline inside 44px pill so magnified icons rise smoothly above pill.
-                let icon_baseline_y = pill_rc.bottom - 9.0;
+                // Fixed bottom baseline inside pill so magnified icons rise smoothly above pill.
+                let icon_base_size = layout.metrics.icon_base_size;
+                let icon_baseline_y = pill_rc.bottom
+                    - (((pill_rc.bottom - pill_rc.top) - icon_base_size) * 0.5 + 1.0);
                 let div_top = pill_rc.top + 10.0;
                 let div_bottom = pill_rc.bottom - 10.0;
                 let mut tooltip_anchor: Option<(f32, f32, &[u16])> = None;
@@ -1610,7 +1680,7 @@ impl DockRenderer {
                 // --- 0. Windows 11 Start Button (2x2 vector grid) + 1px Hairline Divider ---
                 {
                     let start_cx = (layout.start_rect.left + layout.start_rect.right) * 0.5;
-                    let start_base_size = ICON_BASE_SIZE * start_scale;
+                    let start_base_size = icon_base_size * start_scale;
                     let start_base_top = icon_baseline_y - start_base_size;
                     let start_cy = start_base_top + start_base_size * 0.5;
                     let start_draw_size = start_base_size * start_click_scale;
@@ -1667,7 +1737,7 @@ impl DockRenderer {
                     }
                     let hp = app.hover_progress.clamp(0.0, 1.0);
                     let icon_cx = (slot_rc.left + slot_rc.right) * 0.5;
-                    let base_icon_size = ICON_BASE_SIZE * app.scale;
+                    let base_icon_size = icon_base_size * app.scale;
                     let base_icon_bottom = icon_baseline_y + app.lift_y + app.entry_y;
                     let base_icon_top = base_icon_bottom - base_icon_size;
                     let icon_cy = (base_icon_top + base_icon_bottom) * 0.5;
@@ -1716,6 +1786,10 @@ impl DockRenderer {
                             DockTheme::Light => (
                                 rgba_u8(0x18, 0x18, 0x1E, 0.12),
                                 rgba_u8(0x18, 0x18, 0x1E, 0.22),
+                            ),
+                            DockTheme::Frosted => (
+                                rgba_u8(0xFF, 0xFF, 0xFF, 0.16),
+                                rgba_u8(0xFF, 0xFF, 0xFF, 0.26),
                             ),
                             DockTheme::Acrylic => (
                                 rgba_u8(0xFF, 0xFF, 0xFF, 0.18),
@@ -2153,7 +2227,7 @@ impl DockRenderer {
                                 DockTheme::Dark
                                 | DockTheme::Light
                                 | DockTheme::Translucent => &self.tooltip_bg_brush,
-                                DockTheme::Acrylic => {
+                                DockTheme::Frosted | DockTheme::Acrylic => {
                                     self.tooltip_bg_brush
                                         .SetColor(&rgba_u8(0x1C, 0x1E, 0x26, 0.78));
                                     &self.tooltip_bg_brush
@@ -2319,6 +2393,8 @@ pub struct FloatingDock {
     taskbar_watchdog_active: bool,
     is_click_through: bool,
     is_window_shown: bool,
+    frosted_backdrop: Option<FrostedBackdropWindow>,
+    frosted_backdrop_active: bool,
     mon_rect: RECT,
     preview_popup: DockPreviewPopup,
     preview_hover_pending_key: Option<String>,
@@ -2447,6 +2523,7 @@ impl FloatingDock {
 
         let initial_dock_enabled = config.dock_enabled;
         let initial_theme = config.dock_theme;
+        let frosted_backdrop = FrostedBackdropWindow::create(hinstance);
         let preview_popup = match DockPreviewPopup::create(initial_theme, Rc::clone(&gpu)) {
             Ok(p) => p,
             Err(err) => {
@@ -2512,6 +2589,8 @@ impl FloatingDock {
             taskbar_watchdog_active: false,
             is_click_through: true,
             is_window_shown: true,
+            frosted_backdrop,
+            frosted_backdrop_active: false,
             mon_rect,
             preview_popup,
             preview_hover_pending_key: None,
@@ -2535,6 +2614,7 @@ impl FloatingDock {
         if !dock.dock_enabled || dock.visibility_spring.position() <= 0.001 {
             dock.hide_window_completely();
         } else {
+            dock.sync_frosted_backdrop(true);
             let _ = dock.render_current(false);
         }
         dock.sync_edge_poll_timer();
@@ -2555,21 +2635,28 @@ impl FloatingDock {
         self.hwnd_guard.0
     }
 
+    /// Returns the dynamic AppBar reservation height (`pill_height + bottom_margin * 2`)
+    /// matching the currently configured `dock_size`.
+    pub fn appbar_height_px(&self) -> i32 {
+        DockMetrics::for_size(self.config.dock_size).appbar_height_px
+    }
+
     /// Returns the resting screen-space rectangle of the floating dock pill (invariant even
     /// while the dock is slid off-screen) for accurate overlap detection in `AutoHideOnMaximize`.
     pub fn pill_screen_rect(&self) -> RECT {
+        let appbar_h = self.appbar_height_px();
         let pill = self.layout.pill_rect;
         if pill.right > pill.left {
             RECT {
                 left: self.mon_rect.left + pill.left.floor() as i32,
-                top: self.mon_rect.bottom - DOCK_APPBAR_HEIGHT_PX,
+                top: self.mon_rect.bottom - appbar_h,
                 right: self.mon_rect.left + pill.right.ceil() as i32,
                 bottom: self.mon_rect.bottom,
             }
         } else {
             RECT {
                 left: self.mon_rect.left,
-                top: self.mon_rect.bottom - DOCK_APPBAR_HEIGHT_PX,
+                top: self.mon_rect.bottom - appbar_h,
                 right: self.mon_rect.right,
                 bottom: self.mon_rect.bottom,
             }
@@ -2630,6 +2717,9 @@ impl FloatingDock {
 
         let dock_enabled_changed = new_cfg.dock_enabled != self.dock_enabled;
         let dock_theme_changed = new_cfg.dock_theme != self.theme;
+        let dock_mag_changed = normalize_dock_magnification(new_cfg.dock_magnification)
+            != normalize_dock_magnification(self.config.dock_magnification);
+        let dock_size_changed = new_cfg.dock_size != self.config.dock_size;
         let switcher_scrim_changed =
             new_cfg.switcher_scrim_enabled != self.config.switcher_scrim_enabled;
         let pins_changed = new_cfg.pinned_apps != self.config.pinned_apps
@@ -2637,6 +2727,8 @@ impl FloatingDock {
 
         if !dock_enabled_changed
             && !dock_theme_changed
+            && !dock_mag_changed
+            && !dock_size_changed
             && !switcher_scrim_changed
             && !pins_changed
         {
@@ -2648,6 +2740,8 @@ impl FloatingDock {
             path = %self.config_path.display(),
             dock_enabled_changed,
             dock_theme_changed,
+            dock_mag_changed,
+            dock_size_changed,
             switcher_scrim_changed,
             pins_changed,
             "Detected external config.toml change; applying live reload"
@@ -2661,6 +2755,12 @@ impl FloatingDock {
         if dock_enabled_changed {
             self.apply_dock_enabled(self.config.dock_enabled, false);
         }
+        if dock_mag_changed && normalize_dock_magnification(self.config.dock_magnification) == 0 {
+            self.start_scale_target = 1.0;
+            for app in &mut self.apps {
+                app.scale_target = 1.0;
+            }
+        }
         if pins_changed {
             let apps_changed = self.refresh_running_apps(overlay_hwnd, true);
             if apps_changed && self.dock_enabled && !self.has_active_animation() {
@@ -2670,9 +2770,17 @@ impl FloatingDock {
                 }
             }
         }
+        if dock_size_changed || dock_mag_changed {
+            self.recompute_layout_and_hit_rect();
+            if self.dock_enabled && self.is_window_shown {
+                let _ = self.render_current(false);
+            }
+        }
 
         if dock_enabled_changed {
             DockAction::ConfigDockEnabledChanged
+        } else if dock_size_changed {
+            DockAction::ConfigDockSizeChanged
         } else {
             DockAction::None
         }
@@ -2770,10 +2878,50 @@ impl FloatingDock {
                 tracing::warn!(error = %err, "Failed to persist dock_theme to config.toml");
             }
         }
+        self.sync_frosted_backdrop(true);
         if self.dock_enabled && self.is_window_shown {
             let _ = self.render_current(false);
         }
         tracing::info!(theme = self.theme.label(), "Updated Bottom Dock theme");
+    }
+
+    /// Synchronizes the dedicated pill-sized frosted backdrop `HWND` placed directly beneath
+    /// the main Dock `HWND` in Z-order. Never applies blur or `SetWindowRgn` to the full-width
+    /// main Dock `HWND`.
+    fn sync_frosted_backdrop(&mut self, force_zorder: bool) {
+        let dock_hwnd = self.hwnd();
+        let pill = self.layout.pill_rect;
+        let want_backdrop = self.theme == DockTheme::Frosted
+            && self.dock_enabled
+            && self.is_window_shown
+            && !self.overview_active
+            && !self.fullscreen_active
+            && self.visibility_spring.position() > 0.01
+            && pill.right > pill.left
+            && pill.bottom > pill.top;
+
+        if !want_backdrop {
+            if let Some(backdrop) = self.frosted_backdrop.as_mut() {
+                backdrop.hide();
+            }
+            self.frosted_backdrop_active = false;
+            return;
+        }
+
+        let win_origin_x = self.mon_rect.left;
+        let win_origin_y = self.mon_rect.bottom - DOCK_WINDOW_HEIGHT_PX;
+        let screen_x = win_origin_x + pill.left.floor() as i32;
+        let screen_y = win_origin_y + pill.top.floor() as i32;
+        let w = (pill.right.ceil() as i32 - pill.left.floor() as i32).max(0);
+        let h = (pill.bottom.ceil() as i32 - pill.top.floor() as i32).max(0);
+        let radius = self.layout.metrics.pill_corner_radius;
+
+        self.frosted_backdrop_active = match self.frosted_backdrop.as_mut() {
+            Some(backdrop) => {
+                backdrop.sync(dock_hwnd, screen_x, screen_y, w, h, radius, force_zorder)
+            }
+            None => false,
+        };
     }
 
     /// Cycles across `Dark -> Light -> Acrylic -> Translucent` (`Ctrl+Shift+Alt+D`) and persists.
@@ -2820,6 +2968,7 @@ impl FloatingDock {
         if active {
             self.cancel_pressed_icon();
             self.close_preview_popup();
+            self.sync_frosted_backdrop(false);
             self.edge_revealed = false;
             self.edge_dwell_start = None;
             self.edge_leave_start = None;
@@ -3067,6 +3216,7 @@ impl FloatingDock {
             "Dock ShowWindow/SetWindowPos"
         );
         self.sync_click_through_with_cursor();
+        self.sync_frosted_backdrop(true);
     }
 
     fn hide_window_completely(&mut self) {
@@ -3077,6 +3227,7 @@ impl FloatingDock {
         let was_visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
         if self.is_window_shown || was_visible {
             self.is_window_shown = false;
+            self.sync_frosted_backdrop(false);
             let sw_ret = unsafe { ShowWindow(hwnd, SW_HIDE) };
             tracing::debug!(
                 target_hwnd = ?hwnd,
@@ -3498,8 +3649,9 @@ impl FloatingDock {
         self.hover = target;
         DOCK_HOVERING_INTERACTIVE.store(target != DockHoverTarget::None, Ordering::Relaxed);
 
+        let mag_pct = normalize_dock_magnification(self.config.dock_magnification);
         self.start_scale_target = match mag_cursor_x {
-            Some(cx) => compute_cosine_mag_target(cx, self.layout.start_rest_center_x),
+            Some(cx) => compute_cosine_mag_target(cx, self.layout.start_rest_center_x, mag_pct),
             None => 1.0,
         };
         self.start_hover_target = if target == DockHoverTarget::Start {
@@ -3521,7 +3673,7 @@ impl FloatingDock {
                 continue;
             }
             let scale_target = match (mag_cursor_x, self.layout.app_rest_centers_x.get(idx)) {
-                (Some(cx), Some(&rest_cx)) => compute_cosine_mag_target(cx, rest_cx),
+                (Some(cx), Some(&rest_cx)) => compute_cosine_mag_target(cx, rest_cx, mag_pct),
                 _ => 1.0,
             };
             app.scale_target = scale_target;
@@ -4042,6 +4194,7 @@ impl FloatingDock {
         const CMD_THEME_LIGHT: usize = 21;
         const CMD_THEME_ACRYLIC: usize = 22;
         const CMD_THEME_TRANSLUCENT: usize = 23;
+        const CMD_THEME_FROSTED: usize = 24;
 
         let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
             return DockAction::None;
@@ -4095,6 +4248,12 @@ impl FloatingDock {
                     theme_flag(DockTheme::Light),
                     CMD_THEME_LIGHT,
                     w!("Light"),
+                );
+                let _ = AppendMenuW(
+                    theme_menu,
+                    theme_flag(DockTheme::Frosted),
+                    CMD_THEME_FROSTED,
+                    w!("Frosted (Blur)"),
                 );
                 let _ = AppendMenuW(
                     theme_menu,
@@ -4166,6 +4325,10 @@ impl FloatingDock {
             }
             CMD_THEME_LIGHT => {
                 self.set_theme(DockTheme::Light);
+                DockAction::None
+            }
+            CMD_THEME_FROSTED => {
+                self.set_theme(DockTheme::Frosted);
                 DockAction::None
             }
             CMD_THEME_ACRYLIC => {
@@ -4929,7 +5092,8 @@ impl FloatingDock {
             // Hold Dock open while cursor stays inside the Dock / bottom trigger band (or drawer open).
             // Once cursor moves above `pill_top - 12`, wait ~250 ms before sliding back down.
             let win_origin_y = self.mon_rect.bottom - DOCK_WINDOW_HEIGHT_PX;
-            let pill_top_screen = win_origin_y + (PILL_REST_TOP as i32);
+            let pill_rest_top = DockMetrics::for_size(self.config.dock_size).pill_rest_top;
+            let pill_top_screen = win_origin_y + (pill_rest_top as i32);
             let inside_dock_band = on_primary_x && pt.y >= pill_top_screen - 12;
 
             if inside_dock_band || self.drawer_expanded || self.preview_popup.is_visible() {
@@ -5255,11 +5419,18 @@ impl FloatingDock {
     }
 
     fn recompute_layout_and_hit_rect(&mut self) {
+        let metrics = DockMetrics::for_size(self.config.dock_size);
+        let pill_height = metrics.pill_height;
+        let pill_rest_top = metrics.pill_rest_top;
+        let pill_pad_x = metrics.pill_pad_x;
+        let icon_base = metrics.icon_base_size;
+        let icon_gap = metrics.icon_slot_gap;
+
         let win_w = (self.mon_rect.right - self.mon_rect.left).max(1) as f32;
         let vis = self.visibility_spring.position().clamp(0.0, 1.0);
-        let slide_down_y = (1.0 - vis) * (PILL_HEIGHT + PILL_BOTTOM_MARGIN + 14.0);
-        let pill_top = PILL_REST_TOP + slide_down_y;
-        let pill_bottom = pill_top + PILL_HEIGHT;
+        let slide_down_y = (1.0 - vis) * (pill_height + PILL_BOTTOM_MARGIN + 14.0);
+        let pill_top = pill_rest_top + slide_down_y;
+        let pill_bottom = pill_top + pill_height;
 
         let app_count = self.apps.len();
         let pinned_count = self.pinned_count.min(app_count);
@@ -5288,13 +5459,13 @@ impl FloatingDock {
         // Preserve natural damped-spring overshoot (> 1.0) while preventing negative widths.
         let drawer_anim_w = (self.drawer_spring.position() * drawer_full_w).max(0.0);
 
-        let chrome_w = PILL_PAD_X
+        let chrome_w = pill_pad_x
             + DIVIDER_SECTION_W // Start | Apps divider
             + pinned_div_extra // Pinned | Unpinned divider (scales smoothly 0..DIVIDER_SECTION_W)
             + DIVIDER_SECTION_W // Apps | Chevron divider
             + CHEVRON_BTN_W
             + drawer_anim_w
-            + PILL_PAD_X;
+            + pill_pad_x;
         let max_icons_w = (win_w - 24.0 - chrome_w).max(60.0);
 
         let total_app_weights: f32 = self
@@ -5304,18 +5475,18 @@ impl FloatingDock {
             .sum();
 
         // Compute resting (unmagnified) centers for Start + Pinned + Unpinned so cosine magnification is rock-steady.
-        let rest_raw_w = ICON_BASE_SIZE
-            + total_app_weights * ICON_BASE_SIZE
-            + total_gap_units * ICON_SLOT_GAP;
+        let rest_raw_w = icon_base
+            + total_app_weights * icon_base
+            + total_gap_units * icon_gap;
         let rest_shrink = (max_icons_w / rest_raw_w).min(1.0);
-        let rest_unit_icon_w = (ICON_BASE_SIZE * rest_shrink).max(18.0);
-        let rest_gap = (ICON_SLOT_GAP * rest_shrink).max(4.0);
+        let rest_unit_icon_w = (icon_base * rest_shrink).max(18.0);
+        let rest_gap = (icon_gap * rest_shrink).max(4.0);
         let rest_icons_w = rest_unit_icon_w
             + total_app_weights * rest_unit_icon_w
             + total_gap_units * rest_gap;
         let rest_pill_left = ((win_w - (rest_icons_w + chrome_w)) * 0.5).max(12.0);
-        let start_rest_center_x = rest_pill_left + PILL_PAD_X + rest_unit_icon_w * 0.5;
-        let mut rx = rest_pill_left + PILL_PAD_X + rest_unit_icon_w + DIVIDER_SECTION_W;
+        let start_rest_center_x = rest_pill_left + pill_pad_x + rest_unit_icon_w * 0.5;
+        let mut rx = rest_pill_left + pill_pad_x + rest_unit_icon_w + DIVIDER_SECTION_W;
         let mut app_rest_centers_x = Vec::with_capacity(app_count);
         let mut prev_max_rest_w = 0.0_f32;
         for (idx, app) in self.apps.iter().enumerate() {
@@ -5335,14 +5506,14 @@ impl FloatingDock {
             prev_max_rest_w = prev_max_rest_w.max(w);
         }
 
-        // Dynamic spacing: Start + every Pinned & Unpinned app icon occupies `ICON_BASE_SIZE * scale * slot_weight`
+        // Dynamic spacing: Start + every Pinned & Unpinned app icon occupies `icon_base * scale * slot_weight`
         // so entering/exiting apps and hover magnification both grow/shrink the Dock pill seamlessly.
         let safe_start_s = if self.start_scale.is_finite() {
             self.start_scale.clamp(1.0, 2.0)
         } else {
             1.0
         };
-        let mut raw_scaled_sum = ICON_BASE_SIZE * safe_start_s;
+        let mut raw_scaled_sum = icon_base * safe_start_s;
         for app in &self.apps {
             let s = if app.scale.is_finite() {
                 app.scale.clamp(1.0, 2.0)
@@ -5350,12 +5521,12 @@ impl FloatingDock {
                 1.0
             };
             let w = app.slot_weight.clamp(0.0, 1.0);
-            raw_scaled_sum += ICON_BASE_SIZE * s * w;
+            raw_scaled_sum += icon_base * s * w;
         }
-        let raw_total_icons_w = raw_scaled_sum + total_gap_units * ICON_SLOT_GAP;
+        let raw_total_icons_w = raw_scaled_sum + total_gap_units * icon_gap;
         let shrink = (max_icons_w / raw_total_icons_w).min(1.0);
-        let gap = (ICON_SLOT_GAP * shrink).max(4.0);
-        let start_w = (ICON_BASE_SIZE * safe_start_s * shrink).max(18.0);
+        let gap = (icon_gap * shrink).max(4.0);
+        let start_w = (icon_base * safe_start_s * shrink).max(18.0);
         let mut actual_apps_w = 0.0_f32;
         for app in &self.apps {
             let s = if app.scale.is_finite() {
@@ -5364,7 +5535,7 @@ impl FloatingDock {
                 1.0
             };
             let w = app.slot_weight.clamp(0.0, 1.0);
-            actual_apps_w += (ICON_BASE_SIZE * s * shrink).max(18.0) * w;
+            actual_apps_w += (icon_base * s * shrink).max(18.0) * w;
         }
         let icons_w = start_w + actual_apps_w + total_gap_units * gap;
 
@@ -5379,7 +5550,7 @@ impl FloatingDock {
         };
 
         // 0. Windows 11 Start button + 1px divider on the left end of the pill.
-        let start_left = pill_left + PILL_PAD_X;
+        let start_left = pill_left + pill_pad_x;
         let start_rect = D2D_RECT_F {
             left: (start_left - 4.0).max(pill_left),
             top: pill_top,
@@ -5414,7 +5585,7 @@ impl FloatingDock {
             } else {
                 1.0
             };
-            let icon_w = (ICON_BASE_SIZE * s * shrink).max(18.0) * w;
+            let icon_w = (icon_base * s * shrink).max(18.0) * w;
             let slot_cx = x + icon_w * 0.5;
             let half_hit = icon_w * 0.5 + half_pad_max * w;
             app_rects.push(D2D_RECT_F {
@@ -5441,7 +5612,7 @@ impl FloatingDock {
         let drawer_clip_rect = D2D_RECT_F {
             left: drawer_start_x,
             top: pill_top + 2.0,
-            right: (pill_right - PILL_PAD_X + 4.0).max(drawer_start_x),
+            right: (pill_right - pill_pad_x + 4.0).max(drawer_start_x),
             bottom: pill_bottom - 2.0,
         };
 
@@ -5514,6 +5685,7 @@ impl FloatingDock {
         };
 
         self.layout = DockLayout {
+            metrics,
             pill_rect,
             start_rect,
             start_rest_center_x,
@@ -5549,6 +5721,7 @@ impl FloatingDock {
             win_origin_x + pill_rect.right.ceil() as i32,
             hit_bottom,
         );
+        self.sync_frosted_backdrop(false);
     }
 
     fn release_all_pressed_flags(&mut self) {
@@ -5570,6 +5743,7 @@ impl FloatingDock {
     fn render_current(&self, wait_for_vblank: bool) -> Result<(), String> {
         self.renderer.render_frame(
             self.theme,
+            self.frosted_backdrop_active,
             self.visibility_spring.position(),
             self.drawer_spring.position(),
             self.drawer_expanded,
@@ -5602,6 +5776,9 @@ impl Drop for FloatingDock {
         clear_pending_events();
 
         self.preview_popup.hide();
+        if let Some(backdrop) = self.frosted_backdrop.as_mut() {
+            backdrop.hide();
+        }
 
         let hwnd = self.hwnd();
         if !hwnd.is_invalid() {
@@ -5995,6 +6172,267 @@ fn is_any_mouse_button_down() -> bool {
     left || right
 }
 
+/// Dedicated borderless backdrop `HWND` positioned directly beneath the main Dock `HWND`
+/// solely when `DockTheme::Frosted` is active. Created WITHOUT `WS_EX_NOREDIRECTIONBITMAP`
+/// so Win32 `SetWindowCompositionAttribute` backdrop blur + `SetWindowRgn` rounded-pill
+/// clipping stay strictly bounded to `pill_rect` with zero full-width blur bleed.
+struct FrostedBackdropWindow {
+    hwnd: HWND,
+    shown: bool,
+    blur_enabled: bool,
+    last_bounds: Option<(i32, i32, i32, i32)>,
+    last_rgn: Option<(i32, i32, i32)>,
+}
+
+impl FrostedBackdropWindow {
+    fn create(hinstance: HINSTANCE) -> Option<Self> {
+        let mut class_failed = false;
+        REGISTER_DOCK_BACKDROP_CLASS_ONCE.call_once(|| {
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(frosted_backdrop_wnd_proc),
+                hInstance: hinstance,
+                lpszClassName: DOCK_BACKDROP_CLASS_NAME,
+                ..Default::default()
+            };
+            if unsafe { RegisterClassExW(&wc) } == 0 {
+                class_failed = true;
+            }
+        });
+        if class_failed {
+            tracing::warn!("RegisterClassExW(DockFrostedBackdrop) failed; frosted theme will use D2D fallback");
+            return None;
+        }
+
+        let ex_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+        let hwnd = match unsafe {
+            CreateWindowExW(
+                ex_style,
+                DOCK_BACKDROP_CLASS_NAME,
+                w!("lyco-shell dock backdrop"),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                Some(hinstance),
+                None,
+            )
+        } {
+            Ok(h) if !h.is_invalid() => h,
+            Ok(_) => {
+                tracing::warn!("CreateWindowExW(DockFrostedBackdrop) returned invalid HWND; using D2D fallback");
+                return None;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "CreateWindowExW(DockFrostedBackdrop) failed; frosted theme will use D2D fallback"
+                );
+                return None;
+            }
+        };
+
+        Some(Self {
+            hwnd,
+            shown: false,
+            blur_enabled: false,
+            last_bounds: None,
+            last_rgn: None,
+        })
+    }
+
+    fn sync(
+        &mut self,
+        dock_hwnd: HWND,
+        screen_x: i32,
+        screen_y: i32,
+        w: i32,
+        h: i32,
+        corner_radius: f32,
+        force_zorder: bool,
+    ) -> bool {
+        if self.hwnd.is_invalid() || dock_hwnd.is_invalid() || w <= 0 || h <= 0 {
+            self.hide();
+            return false;
+        }
+
+        if !self.blur_enabled {
+            if !set_window_frosted_blur(self.hwnd, true) {
+                self.hide();
+                return false;
+            }
+            self.blur_enabled = true;
+        }
+
+        let bounds = (screen_x, screen_y, w, h);
+        if force_zorder || !self.shown || self.last_bounds != Some(bounds) {
+            let swp_ok = unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    Some(dock_hwnd),
+                    screen_x,
+                    screen_y,
+                    w,
+                    h,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                )
+                .is_ok()
+            };
+            if !swp_ok {
+                self.hide();
+                return false;
+            }
+            self.last_bounds = Some(bounds);
+            self.shown = true;
+        }
+
+        let ellipse = (corner_radius * 2.0).round().max(2.0) as i32;
+        let rgn_key = (w, h, ellipse);
+        if self.last_rgn != Some(rgn_key) {
+            // SAFETY: On successful `SetWindowRgn` (non-zero return), Windows takes ownership
+            // of `hrgn`; otherwise we free `hrgn` via `DeleteObject`.
+            let hrgn: HRGN = unsafe { CreateRoundRectRgn(0, 0, w + 1, h + 1, ellipse, ellipse) };
+            if !hrgn.is_invalid() {
+                let applied = unsafe { SetWindowRgn(self.hwnd, Some(hrgn), true) };
+                if applied != 0 {
+                    self.last_rgn = Some(rgn_key);
+                } else {
+                    unsafe {
+                        let _ = DeleteObject(HGDIOBJ(hrgn.0));
+                    }
+                }
+            }
+        }
+
+        true
+    }
+
+    fn hide(&mut self) {
+        if self.hwnd.is_invalid() {
+            self.shown = false;
+            self.blur_enabled = false;
+            self.last_bounds = None;
+            self.last_rgn = None;
+            return;
+        }
+
+        if self.blur_enabled {
+            let _ = set_window_frosted_blur(self.hwnd, false);
+            self.blur_enabled = false;
+        }
+        if self.last_rgn.take().is_some() {
+            unsafe {
+                let _ = SetWindowRgn(self.hwnd, None, true);
+            }
+        }
+        if self.shown {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+            self.shown = false;
+        }
+        self.last_bounds = None;
+    }
+}
+
+impl Drop for FrostedBackdropWindow {
+    fn drop(&mut self) {
+        self.hide();
+        if !self.hwnd.is_invalid() {
+            let _ = unsafe { DestroyWindow(self.hwnd) };
+            self.hwnd = HWND::default();
+        }
+    }
+}
+
+unsafe extern "system" fn frosted_backdrop_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            unsafe {
+                let _ = ValidateRect(Some(hwnd), None);
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Enables or disables Win32 backdrop blur (`SetWindowCompositionAttribute`) on `hwnd`
+/// for `DockTheme::Frosted`. Returns `true` if the call succeeded.
+fn set_window_frosted_blur(hwnd: HWND, enabled: bool) -> bool {
+    const WCA_ACCENT_POLICY: u32 = 19;
+    const ACCENT_DISABLED: u32 = 0;
+    const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
+
+    #[repr(C)]
+    struct AccentPolicy {
+        accent_state: u32,
+        accent_flags: u32,
+        gradient_color: u32,
+        animation_id: u32,
+    }
+
+    #[repr(C)]
+    struct WindowCompositionAttribData {
+        attrib: u32,
+        pv_data: *mut c_void,
+        cb_data: usize,
+    }
+
+    if hwnd.is_invalid() {
+        return false;
+    }
+
+    type SetWindowCompositionAttributeFn =
+        unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> BOOL;
+
+    let Ok(user32) = (unsafe { LoadLibraryW(w!("user32.dll")) }) else {
+        return false;
+    };
+    let Some(proc_addr) =
+        (unsafe { GetProcAddress(user32, PCSTR(b"SetWindowCompositionAttribute\0".as_ptr())) })
+    else {
+        return false;
+    };
+    let set_wca: SetWindowCompositionAttributeFn = unsafe { std::mem::transmute(proc_addr) };
+
+    // AABBGGRR tint (`#18181B` at ~56% alpha `0x90`) so real desktop blur shines through cleanly.
+    let mut policy = if enabled {
+        AccentPolicy {
+            accent_state: ACCENT_ENABLE_ACRYLICBLURBEHIND,
+            accent_flags: 2,
+            gradient_color: 0x901B_1818,
+            animation_id: 0,
+        }
+    } else {
+        AccentPolicy {
+            accent_state: ACCENT_DISABLED,
+            accent_flags: 0,
+            gradient_color: 0,
+            animation_id: 0,
+        }
+    };
+
+    let mut data = WindowCompositionAttribData {
+        attrib: WCA_ACCENT_POLICY,
+        pv_data: (&mut policy as *mut AccentPolicy).cast::<c_void>(),
+        cb_data: size_of::<AccentPolicy>(),
+    };
+
+    unsafe { set_wca(hwnd, &mut data) }.as_bool()
+}
+
 fn is_ignored_shell_or_desktop_class(class_name: &str) -> bool {
     const IGNORED: &[&str] = &[
         "Progman",
@@ -6342,12 +6780,17 @@ fn hbitmap_to_d2d_bitmap(
 }
 
 /// Computes the exact macOS / GNOME Overview cosine magnification target scale
-/// (`1.0 ..= ICON_MAX_SIZE / ICON_BASE_SIZE`) given horizontal cursor distance `|cursor_x - rest_center_x|`.
-fn compute_cosine_mag_target(cursor_x: f32, rest_center_x: f32) -> f32 {
+/// (`1.0 ..= 1.0 + ((ICON_MAX_SIZE / ICON_BASE_SIZE) - 1.0) * (mag_pct / 100.0)`)
+/// given horizontal cursor distance `|cursor_x - rest_center_x|` and discrete magnification %.
+fn compute_cosine_mag_target(cursor_x: f32, rest_center_x: f32, mag_pct: u8) -> f32 {
+    let pct = normalize_dock_magnification(mag_pct);
+    if pct == 0 {
+        return 1.0;
+    }
     let dx = (cursor_x - rest_center_x).abs();
     if dx < DOCK_MAG_INFLUENCE_RADIUS {
         let factor = 0.5 * (1.0 + (std::f32::consts::PI * dx / DOCK_MAG_INFLUENCE_RADIUS).cos());
-        let max_gain = (ICON_MAX_SIZE / ICON_BASE_SIZE) - 1.0;
+        let max_gain = ((ICON_MAX_SIZE / ICON_BASE_SIZE) - 1.0) * (pct as f32 / 100.0);
         1.0 + max_gain * factor
     } else {
         1.0
@@ -6853,10 +7296,11 @@ mod tests {
     }
 
     #[test]
-    fn dock_theme_cycles_all_four_variants() {
+    fn dock_theme_cycles_all_five_variants() {
         assert_eq!(DockTheme::default(), DockTheme::Dark);
         assert_eq!(DockTheme::Dark.cycle(), DockTheme::Light);
-        assert_eq!(DockTheme::Light.cycle(), DockTheme::Acrylic);
+        assert_eq!(DockTheme::Light.cycle(), DockTheme::Frosted);
+        assert_eq!(DockTheme::Frosted.cycle(), DockTheme::Acrylic);
         assert_eq!(DockTheme::Acrylic.cycle(), DockTheme::Translucent);
         assert_eq!(DockTheme::Translucent.cycle(), DockTheme::Dark);
     }
