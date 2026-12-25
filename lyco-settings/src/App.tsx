@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Check,
   Layers,
   Minus,
   PanelTop,
   RefreshCw,
+  RotateCcw,
   SlidersHorizontal,
   X,
 } from "lucide-react";
@@ -11,11 +13,16 @@ import { SEGMENTS, getSegmentById } from "./config/navigation";
 import { useScrollSpy } from "./hooks/useScrollSpy";
 import {
   closeAppWindow,
+  fetchAutostartEnabled,
   fetchConfig,
   fetchModuleStatus,
   launchModule,
   minimizeAppWindow,
+  openConfigFolder,
+  openExternalUrl,
+  persistAutostartEnabled,
   persistConfig,
+  resetConfigToDefaults,
   startWindowDrag,
 } from "./lib/tauri";
 import { GeneralPage } from "./pages/GeneralPage";
@@ -24,12 +31,12 @@ import { ShellPage } from "./pages/ShellPage";
 import type {
   ConfigPayload,
   ModuleStatusPayload,
+  NotchSurfaceStyle,
   SaveConfigInput,
   SegmentId,
   SettingsTheme,
 } from "./types";
 
-const THEME_STORAGE_KEY = "lyco-settings-theme";
 const MODULE_POLL_INTERVAL_MS = 3000;
 
 const SEGMENT_ICONS: Record<SegmentId, React.ReactNode> = {
@@ -38,24 +45,94 @@ const SEGMENT_ICONS: Record<SegmentId, React.ReactNode> = {
   notch: <PanelTop size={15} strokeWidth={1.8} />,
 };
 
-function readInitialTheme(): SettingsTheme {
-  try {
-    return localStorage.getItem(THEME_STORAGE_KEY) === "light"
-      ? "light"
-      : "dark";
-  } catch {
-    return "dark";
+function resolveThemeClass(style: NotchSurfaceStyle | undefined): SettingsTheme {
+  if (style === "pitch" || style === "dark" || style === "light") {
+    return style;
   }
+  return "light";
+}
+
+function mergeConfigWithPatch(
+  prev: ConfigPayload,
+  patch: SaveConfigInput,
+): ConfigPayload {
+  return {
+    ...prev,
+    shellEnabled: patch.shellEnabled ?? prev.shellEnabled,
+    settingsTheme: patch.settingsTheme ?? prev.settingsTheme,
+    dockEnabled: patch.dockEnabled ?? prev.dockEnabled,
+    dockTheme: patch.dockTheme ?? prev.dockTheme,
+    dockMagnification: patch.dockMagnification ?? prev.dockMagnification,
+    dockSize: patch.dockSize ?? prev.dockSize,
+    switcherScrimEnabled:
+      patch.switcherScrimEnabled ?? prev.switcherScrimEnabled,
+    hiddenTaskbarPinsCount: patch.clearHiddenTaskbarPins
+      ? 0
+      : prev.hiddenTaskbarPinsCount,
+    notch: patch.notch
+      ? {
+          ...prev.notch,
+          enabled: patch.notch.enabled ?? prev.notch.enabled,
+          autoHideFullscreen:
+            patch.notch.autoHideFullscreen ?? prev.notch.autoHideFullscreen,
+          autoHideMaximized:
+            patch.notch.autoHideMaximized ?? prev.notch.autoHideMaximized,
+          allowHoverOnFullscreen:
+            patch.notch.allowHoverOnFullscreen ??
+            prev.notch.allowHoverOnFullscreen,
+          showBarOnFullscreen:
+            (patch.notch.allowHoverOnFullscreen ??
+              prev.notch.allowHoverOnFullscreen)
+              ? (patch.notch.showBarOnFullscreen ??
+                  prev.notch.showBarOnFullscreen)
+              : false,
+          expandOnHover: patch.notch.expandOnHover ?? prev.notch.expandOnHover,
+          floatingPill: patch.notch.floatingPill ?? prev.notch.floatingPill,
+          surfaceStyle: patch.notch.surfaceStyle ?? prev.notch.surfaceStyle,
+          borderRim: patch.notch.borderRim ?? prev.notch.borderRim,
+          autoCollapseDelayMs:
+            patch.notch.autoCollapseDelayMs ?? prev.notch.autoCollapseDelayMs,
+          batteryDisplay:
+            patch.notch.batteryDisplay ?? prev.notch.batteryDisplay,
+          compactDateFormat:
+            patch.notch.compactDateFormat ?? prev.notch.compactDateFormat,
+          shortcutAutoCloseMode:
+            patch.notch.shortcutAutoCloseMode ??
+            prev.notch.shortcutAutoCloseMode,
+          whatsappNotifPrivacy:
+            patch.notch.whatsappNotifPrivacy ?? prev.notch.whatsappNotifPrivacy,
+          batteryAlertsEnabled:
+            patch.notch.batteryAlertsEnabled ?? prev.notch.batteryAlertsEnabled,
+          lycoPalet: patch.notch.lycoPalet ?? prev.notch.lycoPalet,
+          geminiApiKey: patch.notch.geminiApiKey ?? prev.notch.geminiApiKey,
+          calendarIcsUrl:
+            patch.notch.calendarIcsUrl ?? prev.notch.calendarIcsUrl,
+        }
+      : prev.notch,
+  };
+}
+
+function mergeSavePatches(
+  prev: SaveConfigInput,
+  next: SaveConfigInput,
+): SaveConfigInput {
+  return {
+    ...prev,
+    ...next,
+    notch:
+      prev.notch || next.notch
+        ? { ...(prev.notch ?? {}), ...(next.notch ?? {}) }
+        : undefined,
+  };
 }
 
 export default function App() {
-  const [activeSegment, setActiveSegment] = useState<SegmentId>("shell");
-  const [settingsTheme, setSettingsTheme] =
-    useState<SettingsTheme>(readInitialTheme);
+  const [activeSegment, setActiveSegment] = useState<SegmentId>("general");
   const [config, setConfig] = useState<ConfigPayload>({
     configPath: "config.toml",
     fileExists: false,
     shellEnabled: true,
+    settingsTheme: "light",
     dockEnabled: true,
     dockTheme: "dark",
     dockMagnification: 50,
@@ -71,9 +148,17 @@ export default function App() {
       showBarOnFullscreen: false,
       expandOnHover: true,
       floatingPill: false,
+      surfaceStyle: "light",
+      borderRim: true,
       autoCollapseDelayMs: 2000,
       batteryDisplay: "icon_and_percent",
       compactDateFormat: "day_month_short",
+      shortcutAutoCloseMode: "auto_close_5s",
+      whatsappNotifPrivacy: "sender_only",
+      batteryAlertsEnabled: true,
+      lycoPalet: "default",
+      geminiApiKey: "",
+      calendarIcsUrl: "",
       monitorIndex: 0,
     },
   });
@@ -85,13 +170,16 @@ export default function App() {
     notchRunning: false,
     notchPath: null,
   });
+  const [autostartEnabled, setAutostartEnabled] = useState(false);
+  const [autostartBusy, setAutostartBusy] = useState(false);
   const [shellTransition, setShellTransition] = useState<
     "starting" | "stopping" | null
   >(null);
-  const [launchingNotch, setLaunchingNotch] = useState(false);
   const [syncState, setSyncState] = useState<
     "loading" | "synced" | "saving" | "error"
   >("loading");
+  const [savedConfig, setSavedConfig] = useState<ConfigPayload | null>(null);
+  const [pendingPatch, setPendingPatch] = useState<SaveConfigInput>({});
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const mainScrollRef = useRef<HTMLElement | null>(null);
@@ -111,22 +199,26 @@ export default function App() {
     activeSegment,
   );
 
-  // Sync Dark / Light class on root `<html>` element and persist to localStorage.
+  const activeTheme = resolveThemeClass(config.settingsTheme);
+
+  // Sync Pitch Black / Dark / Light class on root `<html>` element directly with config.
   useEffect(() => {
     const root = document.documentElement;
-    root.classList.remove("dark", "light");
-    root.classList.add(settingsTheme);
-    try {
-      localStorage.setItem(THEME_STORAGE_KEY, settingsTheme);
-    } catch {
-      // Ignore storage quota errors in restricted WebViews.
-    }
-  }, [settingsTheme]);
+    root.classList.remove("pitch", "dark", "light");
+    root.classList.add(activeTheme);
+  }, [activeTheme]);
+
+  const hasUnsavedChanges = useMemo(() => {
+    if (!savedConfig) return false;
+    return JSON.stringify(config) !== JSON.stringify(savedConfig);
+  }, [config, savedConfig]);
 
   const loadConfig = useCallback(async () => {
     try {
       const latest = await fetchConfig();
       setConfig(latest);
+      setSavedConfig(latest);
+      setPendingPatch({});
       setErrorMessage(null);
       setSyncState("synced");
     } catch (err) {
@@ -144,22 +236,35 @@ export default function App() {
     }
   }, []);
 
+  const refreshAutostart = useCallback(async () => {
+    try {
+      const enabled = await fetchAutostartEnabled();
+      setAutostartEnabled(enabled);
+    } catch {
+      // Non-fatal if registry query fails.
+    }
+  }, []);
+
   const refreshAll = useCallback(async () => {
-    await Promise.all([loadConfig(), refreshModules()]);
-  }, [loadConfig, refreshModules]);
+    await Promise.all([loadConfig(), refreshModules(), refreshAutostart()]);
+  }, [loadConfig, refreshModules, refreshAutostart]);
 
   useEffect(() => {
     void refreshAll();
   }, [refreshAll]);
 
-  // Keep Settings in sync when the window regains focus.
+  // Keep Settings in sync when the window regains focus (without discarding unsaved edits).
   useEffect(() => {
     const onFocus = () => {
-      void refreshAll();
+      if (hasUnsavedChanges) {
+        void Promise.all([refreshModules(), refreshAutostart()]);
+      } else {
+        void refreshAll();
+      }
     };
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
-  }, [refreshAll]);
+  }, [hasUnsavedChanges, refreshAll, refreshAutostart, refreshModules]);
 
   // Lightweight 3-second poll for module installed/running state.
   useEffect(() => {
@@ -171,57 +276,23 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [refreshModules]);
 
+  const stageUpdate = useCallback((patch: SaveConfigInput) => {
+    setConfig((prev) => mergeConfigWithPatch(prev, patch));
+    setPendingPatch((prev) => mergeSavePatches(prev, patch));
+    setErrorMessage(null);
+  }, []);
+
   const applyUpdate = useCallback(
     async (patch: SaveConfigInput) => {
-      setConfig((prev) => ({
-        ...prev,
-        shellEnabled: patch.shellEnabled ?? prev.shellEnabled,
-        dockEnabled: patch.dockEnabled ?? prev.dockEnabled,
-        dockTheme: patch.dockTheme ?? prev.dockTheme,
-        dockMagnification: patch.dockMagnification ?? prev.dockMagnification,
-        dockSize: patch.dockSize ?? prev.dockSize,
-        switcherScrimEnabled:
-          patch.switcherScrimEnabled ?? prev.switcherScrimEnabled,
-        hiddenTaskbarPinsCount: patch.clearHiddenTaskbarPins
-          ? 0
-          : prev.hiddenTaskbarPinsCount,
-        notch: patch.notch
-          ? {
-              ...prev.notch,
-              enabled: patch.notch.enabled ?? prev.notch.enabled,
-              autoHideFullscreen:
-                patch.notch.autoHideFullscreen ?? prev.notch.autoHideFullscreen,
-              autoHideMaximized:
-                patch.notch.autoHideMaximized ?? prev.notch.autoHideMaximized,
-              allowHoverOnFullscreen:
-                patch.notch.allowHoverOnFullscreen ??
-                prev.notch.allowHoverOnFullscreen,
-              showBarOnFullscreen:
-                (patch.notch.allowHoverOnFullscreen ??
-                  prev.notch.allowHoverOnFullscreen)
-                  ? (patch.notch.showBarOnFullscreen ??
-                      prev.notch.showBarOnFullscreen)
-                  : false,
-              expandOnHover:
-                patch.notch.expandOnHover ?? prev.notch.expandOnHover,
-              floatingPill:
-                patch.notch.floatingPill ?? prev.notch.floatingPill,
-              autoCollapseDelayMs:
-                patch.notch.autoCollapseDelayMs ??
-                prev.notch.autoCollapseDelayMs,
-              batteryDisplay:
-                patch.notch.batteryDisplay ?? prev.notch.batteryDisplay,
-              compactDateFormat:
-                patch.notch.compactDateFormat ?? prev.notch.compactDateFormat,
-            }
-          : prev.notch,
-      }));
+      setConfig((prev) => mergeConfigWithPatch(prev, patch));
       setSyncState("saving");
       setErrorMessage(null);
 
       try {
         const saved = await persistConfig(patch);
         setConfig(saved);
+        setSavedConfig(saved);
+        setPendingPatch({});
         setSyncState("synced");
         return true;
       } catch (err) {
@@ -234,14 +305,83 @@ export default function App() {
     [loadConfig],
   );
 
+  const handleApplyPending = useCallback(async () => {
+    if (!hasUnsavedChanges || syncState === "saving") return;
+    await applyUpdate(pendingPatch);
+  }, [applyUpdate, hasUnsavedChanges, pendingPatch, syncState]);
+
+  const handleResetPending = useCallback(() => {
+    if (!savedConfig) return;
+    setConfig(savedConfig);
+    setPendingPatch({});
+    setErrorMessage(null);
+  }, [savedConfig]);
+
+  // Settings-only Theme switch: updates `lyco-settings` without overwriting Notch or Dock themes.
+  const handleChangeTheme = useCallback(
+    (style: NotchSurfaceStyle) => {
+      stageUpdate({
+        settingsTheme: style,
+      });
+    },
+    [stageUpdate],
+  );
+
+  const handleToggleAutostart = useCallback(
+    async (next: boolean) => {
+      if (autostartBusy) return;
+      setAutostartBusy(true);
+      setErrorMessage(null);
+      try {
+        const confirmed = await persistAutostartEnabled(next);
+        setAutostartEnabled(confirmed);
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : String(err));
+      } finally {
+        setAutostartBusy(false);
+      }
+    },
+    [autostartBusy],
+  );
+
+  const handleOpenConfigFolder = useCallback(async () => {
+    setErrorMessage(null);
+    try {
+      await openConfigFolder();
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
+
+  const handleOpenExternalUrl = useCallback(async (url: string) => {
+    setErrorMessage(null);
+    try {
+      await openExternalUrl(url);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
+
+  const handleResetToDefaults = useCallback(async () => {
+    setSyncState("saving");
+    setErrorMessage(null);
+    try {
+      const defaults = await resetConfigToDefaults();
+      setConfig(defaults);
+      setSyncState("synced");
+    } catch (err) {
+      setSyncState("error");
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+      void loadConfig();
+    }
+  }, [loadConfig]);
+
   const handleToggleShell = useCallback(
     async (enable: boolean) => {
       if (!moduleStatus.shellInstalled || shellTransition !== null) return;
       setErrorMessage(null);
 
       if (!enable) {
-        // Cooperative shutdown: write `shell_enabled = false`, wait for 500ms live-reload exit,
-        // then refresh module status so UI reflects "Stopped".
         setShellTransition("stopping");
         try {
           const ok = await applyUpdate({ shellEnabled: false });
@@ -260,8 +400,6 @@ export default function App() {
         return;
       }
 
-      // Cooperative launch: write `shell_enabled = true` FIRST, then spawn `lyco-shell.exe`
-      // if not already running, and refresh module status.
       setShellTransition("starting");
       try {
         const ok = await applyUpdate({ shellEnabled: true });
@@ -286,19 +424,6 @@ export default function App() {
     },
     [applyUpdate, moduleStatus.shellInstalled, refreshModules, shellTransition],
   );
-
-  const handleLaunchNotch = useCallback(async () => {
-    setLaunchingNotch(true);
-    setErrorMessage(null);
-    try {
-      const updated = await launchModule("notch");
-      setModuleStatus(updated);
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLaunchingNotch(false);
-    }
-  }, []);
 
   const handleTitlebarMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
@@ -405,8 +530,6 @@ export default function App() {
               const hasTracker =
                 isSegmentActive && segment.sections.length > 0;
               const statusDot = getSidebarStatusDot(segment.id);
-              const showSoonBadge =
-                segment.badge && segment.id !== "notch";
 
               return (
                 <div key={segment.id} className="space-y-1">
@@ -441,20 +564,13 @@ export default function App() {
                       <span>{segment.label}</span>
                     </span>
 
-                    <span className="flex items-center gap-1.5">
-                      {showSoonBadge && (
-                        <span className="rounded border border-[var(--border-card)] bg-[var(--bg-badge)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
-                          {segment.badge}
-                        </span>
-                      )}
-                      {statusDot && (
-                        <span
-                          title={statusDot.label}
-                          aria-label={statusDot.label}
-                          className={`h-2 w-2 rounded-full ${statusDot.color}`}
-                        />
-                      )}
-                    </span>
+                    {statusDot && (
+                      <span
+                        title={statusDot.label}
+                        aria-label={statusDot.label}
+                        className={`h-2 w-2 rounded-full ${statusDot.color}`}
+                      />
+                    )}
                   </button>
 
                   {/* Indented Scroll-Spy Sub-Section Tracker */}
@@ -516,7 +632,7 @@ export default function App() {
                 />
                 <span>
                   {syncState === "saving"
-                    ? "Writing TOML…"
+                    ? "Saving…"
                     : syncState === "error"
                       ? "Sync error"
                       : "Live · config.toml"}
@@ -538,7 +654,7 @@ export default function App() {
         {/* Scrollable Right Settings Pane */}
         <main
           ref={mainScrollRef}
-          className="flex-1 overflow-y-auto bg-[var(--bg-canvas)] px-6 py-5"
+          className="relative flex-1 overflow-y-auto bg-[var(--bg-canvas)] px-6 py-5"
         >
           {errorMessage && (
             <div
@@ -554,11 +670,17 @@ export default function App() {
               config={config}
               moduleStatus={moduleStatus}
               shellTransition={shellTransition}
-              settingsTheme={settingsTheme}
-              onChangeSettingsTheme={setSettingsTheme}
+              autostartEnabled={autostartEnabled}
+              autostartBusy={autostartBusy}
+              saving={syncState === "saving"}
+              onChangeTheme={handleChangeTheme}
+              onToggleAutostart={(next) => void handleToggleAutostart(next)}
               onToggleShell={(next) => void handleToggleShell(next)}
               onReload={() => void refreshAll()}
-              onUpdate={(patch) => void applyUpdate(patch)}
+              onOpenConfigFolder={() => void handleOpenConfigFolder()}
+              onOpenExternalUrl={(url) => void handleOpenExternalUrl(url)}
+              onResetToDefaults={() => void handleResetToDefaults()}
+              onUpdate={stageUpdate}
             />
           )}
 
@@ -566,8 +688,7 @@ export default function App() {
             <ShellPage
               config={config}
               moduleStatus={moduleStatus}
-              saving={syncState === "saving"}
-              onUpdate={(patch) => void applyUpdate(patch)}
+              onUpdate={stageUpdate}
             />
           )}
 
@@ -575,11 +696,52 @@ export default function App() {
             <NotchPage
               config={config}
               moduleStatus={moduleStatus}
-              launchingNotch={launchingNotch}
-              saving={syncState === "saving"}
-              onLaunchNotch={() => void handleLaunchNotch()}
-              onUpdate={(patch) => void applyUpdate(patch)}
+              onUpdate={stageUpdate}
             />
+          )}
+
+          {hasUnsavedChanges && (
+            <div className="pointer-events-none sticky bottom-3 z-30 mt-4">
+              <div
+                role="status"
+                aria-live="polite"
+                className={[
+                  "pointer-events-auto flex items-center justify-between gap-4 rounded-2xl border px-4 py-2.5 shadow-[0_12px_32px_rgba(0,0,0,0.45)] backdrop-blur-md",
+                  activeTheme === "light"
+                    ? "border-emerald-600/35 bg-white/95 text-zinc-900"
+                    : "border-emerald-500/35 bg-[#0e1211]/95 text-white",
+                ].join(" ")}
+              >
+                <span className="text-[13px] font-semibold tracking-tight">
+                  You have unsaved {currentSegmentDef.label} changes.
+                </span>
+                <div className="flex shrink-0 items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={syncState === "saving"}
+                    onClick={handleResetPending}
+                    className={[
+                      "inline-flex cursor-pointer items-center gap-1.5 rounded-xl border px-3.5 py-1.5 text-[12.5px] font-medium transition-colors disabled:opacity-50",
+                      activeTheme === "light"
+                        ? "border-zinc-300 bg-zinc-100 text-zinc-800 hover:bg-zinc-200"
+                        : "border-white/15 bg-white/[0.04] text-white hover:bg-white/[0.09]",
+                    ].join(" ")}
+                  >
+                    <RotateCcw size={13.5} strokeWidth={2} aria-hidden="true" />
+                    <span>Reset</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={syncState === "saving"}
+                    onClick={() => void handleApplyPending()}
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[#10C484] px-4 py-1.5 text-[12.5px] font-semibold text-[#07130f] transition-colors hover:bg-[#19d492] disabled:opacity-50"
+                  >
+                    <Check size={14} strokeWidth={2.4} aria-hidden="true" />
+                    <span>{syncState === "saving" ? "Applying…" : "Apply"}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
           )}
         </main>
       </div>

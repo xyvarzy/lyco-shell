@@ -1,4 +1,34 @@
-use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::Foundation::{HLOCAL, LocalFree};
+use windows::Win32::System::Power::{
+    GetSystemPowerStatus, PowerGetActiveScheme, PowerReadDCValueIndex, SYSTEM_POWER_STATUS,
+};
+use windows::core::GUID;
+
+/// Default fallback low-battery threshold percentage when Windows power scheme cannot be queried.
+pub const DEFAULT_LOW_BATTERY_THRESHOLD_PCT: u8 = 20;
+
+/// Standard Windows battery power-setting subgroup GUID (`{E73A048D-BF27-4F12-9731-8B2076E8891F}`).
+pub const GUID_BATTERY_SUBGROUP: GUID =
+    GUID::from_u128(0xE73A048D_BF27_4F12_9731_8B2076E8891F);
+
+/// Standard Windows low-battery level setting GUID (`{8183BA9A-E910-48DA-8769-14AE6DC1170A}`).
+pub const GUID_BATTERY_LOW_LEVEL: GUID =
+    GUID::from_u128(0x8183BA9A_E910_48DA_8769_14AE6DC1170A);
+
+/// Kind of battery Dynamic Island toast notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatteryToastKind {
+    Charging,
+    OnBattery,
+    LowBattery,
+}
+
+/// Payload for a battery Dynamic Island toast notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatteryToastEvent {
+    pub kind: BatteryToastKind,
+    pub percent: u8,
+}
 
 /// Charging green (`#30D158`).
 pub const COLOR_CHARGING_RGB: [f32; 3] = [0x30 as f32 / 255.0, 0xD1 as f32 / 255.0, 0x58 as f32 / 255.0];
@@ -36,6 +66,8 @@ pub enum BatteryVisualTone {
 pub struct BatterySnapshot {
     /// `false` on desktop PCs without a system battery (`BatteryFlag == 128` / unknown).
     pub present: bool,
+    /// Raw Win32 `ACLineStatus` (`0` = offline/battery, `1` = online/AC, `255` = unknown).
+    pub ac_line_status: u8,
     /// Battery charge percentage clamped to `0..=100`.
     pub percent: u8,
     /// `true` when AC power is online (`ACLineStatus == 1`) or charging flag bit is set.
@@ -64,6 +96,7 @@ impl BatterySnapshot {
 
         Self {
             present,
+            ac_line_status,
             percent,
             is_charging,
             is_saver,
@@ -124,6 +157,34 @@ pub fn read_battery_snapshot() -> BatterySnapshot {
         status.BatteryLifePercent,
         status.SystemStatusFlag,
     )
+}
+
+/// Reads the active Windows power plan's DC **Low battery level** percentage via
+/// `PowerGetActiveScheme` and `PowerReadDCValueIndex` (`GUID_BATTERY_SUBGROUP` /
+/// `GUID_BATTERY_LOW_LEVEL`), falling back safely to `20%` if the API fails.
+pub fn read_low_battery_threshold_pct() -> u8 {
+    let mut scheme_ptr: *mut GUID = std::ptr::null_mut();
+    let get_err = unsafe { PowerGetActiveScheme(None, &mut scheme_ptr) };
+    if get_err.0 != 0 || scheme_ptr.is_null() {
+        return DEFAULT_LOW_BATTERY_THRESHOLD_PCT;
+    }
+
+    let mut value: u32 = 0;
+    let read_err = unsafe {
+        PowerReadDCValueIndex(
+            None,
+            Some(scheme_ptr),
+            Some(&GUID_BATTERY_SUBGROUP),
+            Some(&GUID_BATTERY_LOW_LEVEL),
+            &mut value,
+        )
+    };
+    let _ = unsafe { LocalFree(Some(HLOCAL(scheme_ptr as *mut std::ffi::c_void))) };
+
+    if read_err != 0 || value == 0 {
+        return DEFAULT_LOW_BATTERY_THRESHOLD_PCT;
+    }
+    value.clamp(1, 100) as u8
 }
 
 #[cfg(test)]

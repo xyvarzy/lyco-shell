@@ -1,11 +1,16 @@
+pub mod activity;
+pub mod chat;
 pub mod config;
 pub mod focus;
 pub mod fullscreen;
+pub mod ics;
 pub mod lyrics;
+pub mod notif;
 pub mod providers;
 pub mod renderer;
 pub mod state;
 pub mod tasks;
+pub mod translate;
 pub mod window;
 
 use std::rc::Rc;
@@ -14,20 +19,39 @@ use std::sync::mpsc;
 use crate::config::SpotlightConfig;
 use crate::win32::gpu_context::SharedGpuContext;
 
+pub use activity::{
+    ActivityRange, ActivitySnapshot, AppUsageSummary, WM_APP_NOTCH_ACTIVITY_EVENT,
+};
+pub use chat::{
+    ChatHit, ChatMessage, ChatOutcome, ChatRequest, ChatRequester, ChatRole, ChatState,
+    ChatStatus, ChatTurnPayload, ChatUpdate, WM_APP_NOTCH_CHAT_EVENT,
+};
 pub use config::NotchConfig;
 pub use focus::FocusManager;
 pub use fullscreen::{FullscreenMonitor, is_monitor_fullscreen};
+pub use ics::{IcsRequester, IcsUpdate, WM_APP_NOTCH_ICS_EVENT};
 pub use lyrics::{
     LyricsLine, LyricsRequest, LyricsStatus, LyricsUpdate, WM_APP_NOTCH_LYRICS_EVENT,
 };
+pub use notif::{WM_APP_NOTCH_NOTIF_EVENT, WhatsAppNotification};
 pub use providers::{DecodedBitmap, MediaCommand, MediaSnapshot, NotchEvent, WM_APP_NOTCH_EVENT};
 pub use state::{
-    ExpandedMediaLayout, LyricsSplitLayout, MediaButton, NotchMode, NotchState, PillRect, Spring1D,
+    AskGeminiLayout, ExpandedMediaLayout, LyricsSplitLayout, MediaButton, NotchMode, NotchState,
+    PillRect, Spring1D, TranslatePaneLayout,
+};
+pub use translate::{
+    TranslateHit, TranslateOutcome, TranslateRequest, TranslateRequester, TranslateState,
+    TranslateStatus, TranslateUpdate, WM_APP_NOTCH_TRANSLATE_EVENT,
 };
 pub use window::NotchWindow;
 
+use activity::ActivityWorkerHandle;
+use chat::ChatWorkerHandle;
+use ics::IcsWorkerHandle;
 use lyrics::LyricsWorkerHandle;
+use notif::NotifWorkerHandle;
 use providers::smtc::SmtcWorkerHandle;
+use translate::TranslateWorkerHandle;
 
 const EVENT_CHANNEL_CAPACITY: usize = 64;
 
@@ -46,6 +70,11 @@ pub struct NotchController {
     state: NotchState,
     smtc_worker: Option<SmtcWorkerHandle>,
     lyrics_worker: Option<LyricsWorkerHandle>,
+    translate_worker: Option<TranslateWorkerHandle>,
+    chat_worker: Option<ChatWorkerHandle>,
+    ics_worker: Option<IcsWorkerHandle>,
+    notif_worker: Option<NotifWorkerHandle>,
+    activity_worker: Option<ActivityWorkerHandle>,
     window: Option<NotchWindow>,
     active: bool,
 }
@@ -62,6 +91,11 @@ impl NotchController {
                 state,
                 smtc_worker: None,
                 lyrics_worker: None,
+                translate_worker: None,
+                chat_worker: None,
+                ics_worker: None,
+                notif_worker: None,
+                activity_worker: None,
                 window: None,
                 active: false,
             });
@@ -75,6 +109,11 @@ impl NotchController {
                 state,
                 smtc_worker: None,
                 lyrics_worker: None,
+                translate_worker: None,
+                chat_worker: None,
+                ics_worker: None,
+                notif_worker: None,
+                activity_worker: None,
                 window: None,
                 active: false,
             });
@@ -87,6 +126,11 @@ impl NotchController {
         )?;
         let smtc_worker = attach_smtc_provider(&mut win);
         let lyrics_worker = attach_lyrics_provider(&mut win);
+        let translate_worker = attach_translate_provider(&mut win);
+        let chat_worker = attach_chat_provider(&mut win);
+        let ics_worker = attach_ics_provider(&mut win, &ctx.config);
+        let notif_worker = attach_notif_provider(&mut win);
+        let activity_worker = attach_activity_provider(&mut win);
 
         Ok(Self {
             gpu: Some(gpu),
@@ -95,6 +139,11 @@ impl NotchController {
             state,
             smtc_worker,
             lyrics_worker,
+            translate_worker,
+            chat_worker,
+            ics_worker,
+            notif_worker,
+            activity_worker,
             window: Some(win),
             active: true,
         })
@@ -145,6 +194,21 @@ impl NotchController {
             if let Some(mut worker) = self.lyrics_worker.take() {
                 worker.shutdown();
             }
+            if let Some(mut worker) = self.translate_worker.take() {
+                worker.shutdown();
+            }
+            if let Some(mut worker) = self.chat_worker.take() {
+                worker.shutdown();
+            }
+            if let Some(mut worker) = self.ics_worker.take() {
+                worker.shutdown();
+            }
+            if let Some(mut worker) = self.notif_worker.take() {
+                worker.shutdown();
+            }
+            if let Some(mut worker) = self.activity_worker.take() {
+                worker.shutdown();
+            }
             if let Some(mut win) = self.window.take() {
                 win.destroy();
             }
@@ -172,6 +236,21 @@ impl NotchController {
             if let Some(mut old_worker) = self.lyrics_worker.take() {
                 old_worker.shutdown();
             }
+            if let Some(mut old_worker) = self.translate_worker.take() {
+                old_worker.shutdown();
+            }
+            if let Some(mut old_worker) = self.chat_worker.take() {
+                old_worker.shutdown();
+            }
+            if let Some(mut old_worker) = self.ics_worker.take() {
+                old_worker.shutdown();
+            }
+            if let Some(mut old_worker) = self.notif_worker.take() {
+                old_worker.shutdown();
+            }
+            if let Some(mut old_worker) = self.activity_worker.take() {
+                old_worker.shutdown();
+            }
             if let Some(mut old_win) = self.window.take() {
                 old_win.destroy();
             }
@@ -184,6 +263,11 @@ impl NotchController {
                     Ok(mut win) => {
                         self.smtc_worker = attach_smtc_provider(&mut win);
                         self.lyrics_worker = attach_lyrics_provider(&mut win);
+                        self.translate_worker = attach_translate_provider(&mut win);
+                        self.chat_worker = attach_chat_provider(&mut win);
+                        self.ics_worker = attach_ics_provider(&mut win, &self.config);
+                        self.notif_worker = attach_notif_provider(&mut win);
+                        self.activity_worker = attach_activity_provider(&mut win);
                         self.window = Some(win);
                         self.state.faulted = false;
                         self.active = true;
@@ -209,6 +293,21 @@ impl NotchController {
             worker.shutdown();
         }
         if let Some(mut worker) = self.lyrics_worker.take() {
+            worker.shutdown();
+        }
+        if let Some(mut worker) = self.translate_worker.take() {
+            worker.shutdown();
+        }
+        if let Some(mut worker) = self.chat_worker.take() {
+            worker.shutdown();
+        }
+        if let Some(mut worker) = self.ics_worker.take() {
+            worker.shutdown();
+        }
+        if let Some(mut worker) = self.notif_worker.take() {
+            worker.shutdown();
+        }
+        if let Some(mut worker) = self.activity_worker.take() {
             worker.shutdown();
         }
         if let Some(mut win) = self.window.take() {
@@ -252,6 +351,52 @@ fn attach_lyrics_provider(win: &mut NotchWindow) -> Option<LyricsWorkerHandle> {
         }
         Err(err) => {
             tracing::warn!(error = %err, "Failed to spawn lyrics worker; synced lyrics unavailable");
+            None
+        }
+    }
+}
+
+fn attach_translate_provider(win: &mut NotchWindow) -> Option<TranslateWorkerHandle> {
+    match TranslateWorkerHandle::spawn(win.hwnd()) {
+        Ok((handle, requester, translate_rx)) => {
+            win.attach_translate_channels(translate_rx, requester);
+            Some(handle)
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "Failed to spawn translate worker; Gemini translation unavailable");
+            None
+        }
+    }
+}
+
+fn attach_chat_provider(win: &mut NotchWindow) -> Option<ChatWorkerHandle> {
+    let (handle, requester, chat_rx) = ChatWorkerHandle::spawn(win.hwnd());
+    win.attach_chat_channels(chat_rx, requester);
+    Some(handle)
+}
+
+fn attach_activity_provider(win: &mut NotchWindow) -> Option<ActivityWorkerHandle> {
+    let (handle, activity_rx) = ActivityWorkerHandle::spawn(win.hwnd());
+    win.attach_activity_channel(activity_rx);
+    Some(handle)
+}
+
+fn attach_notif_provider(win: &mut NotchWindow) -> Option<NotifWorkerHandle> {
+    let (handle, notif_rx) = NotifWorkerHandle::spawn(win.hwnd());
+    win.attach_notif_channel(notif_rx);
+    Some(handle)
+}
+
+fn attach_ics_provider(win: &mut NotchWindow, cfg: &NotchConfig) -> Option<IcsWorkerHandle> {
+    let url = cfg.effective_google_calendar_ics_url();
+    let poll_mins = cfg.effective_ics_poll_mins();
+    match IcsWorkerHandle::spawn(win.hwnd(), url, poll_mins) {
+        Ok((handle, requester, ics_rx)) => {
+            win.attach_ics_channels(ics_rx, requester);
+            Some(handle)
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "Failed to spawn ICS worker; Google Calendar sync unavailable");
             None
         }
     }

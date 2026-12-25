@@ -7,14 +7,17 @@ use std::sync::Once;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
     D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Image, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Image,
+    ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
+use windows::Foundation::Numerics::Vector2;
 use windows::Win32::Graphics::DirectComposition::{IDCompositionTarget, IDCompositionVisual};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -956,37 +959,47 @@ impl PreviewRenderer {
                             None::<&ID2D1StrokeStyle>,
                         );
                     }
-                    DockTheme::Frosted => {
-                        self.brush.SetColor(&rgba_u8(0x18, 0x18, 0x1B, 0.78));
-                        self.d2d_context
-                            .FillRoundedRectangle(&container_rr, &self.brush);
-                        self.brush.SetColor(&rgba_u8(0xFF, 0xFF, 0xFF, 0.16));
-                        self.d2d_context.DrawRoundedRectangle(
-                            &border_rr,
-                            &self.brush,
-                            1.0,
-                            None::<&ID2D1StrokeStyle>,
-                        );
-                    }
                     DockTheme::Acrylic => {
                         self.brush.SetColor(&rgba_u8(0x1C, 0x1E, 0x26, 0.64));
                         self.d2d_context
                             .FillRoundedRectangle(&container_rr, &self.brush);
 
-                        let mid_y =
-                            container_rc.top + (container_rc.bottom - container_rc.top) * 0.45;
-                        let sheen_clip = D2D_RECT_F {
-                            left: container_rc.left,
-                            top: container_rc.top,
-                            right: container_rc.right,
-                            bottom: mid_y,
-                        };
-                        self.d2d_context
-                            .PushAxisAlignedClip(&sheen_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                        self.brush.SetColor(&rgba_u8(0xFF, 0xFF, 0xFF, 0.08));
-                        self.d2d_context
-                            .FillRoundedRectangle(&container_rr, &self.brush);
-                        self.d2d_context.PopAxisAlignedClip();
+                        let top_h = (container_rc.bottom - container_rc.top) * 0.36;
+                        let stops = [
+                            D2D1_GRADIENT_STOP {
+                                position: 0.0,
+                                color: rgba_u8(0xFF, 0xFF, 0xFF, 0.11),
+                            },
+                            D2D1_GRADIENT_STOP {
+                                position: 1.0,
+                                color: rgba_u8(0xFF, 0xFF, 0xFF, 0.0),
+                            },
+                        ];
+                        if let Ok(stop_col) = ID2D1RenderTarget::CreateGradientStopCollection(
+                            &self.d2d_context,
+                            &stops,
+                            D2D1_GAMMA_2_2,
+                            D2D1_EXTEND_MODE_CLAMP,
+                        ) {
+                            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                                startPoint: Vector2 {
+                                    x: container_rc.left,
+                                    y: container_rc.top,
+                                },
+                                endPoint: Vector2 {
+                                    x: container_rc.left,
+                                    y: container_rc.top + top_h,
+                                },
+                            };
+                            if let Ok(grad_brush) = self.d2d_context.CreateLinearGradientBrush(
+                                &props,
+                                None,
+                                &stop_col,
+                            ) {
+                                self.d2d_context
+                                    .FillRoundedRectangle(&container_rr, &grad_brush);
+                            }
+                        }
 
                         self.brush.SetColor(&rgba_u8(0xFF, 0xFF, 0xFF, 0.22));
                         self.d2d_context.DrawRoundedRectangle(

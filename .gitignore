@@ -5,3 +5,7 @@ dist/
 **/dist/
 **/src-tauri/gen/
 *.log
+config.toml
+**/config.toml
+.env
+.env.local

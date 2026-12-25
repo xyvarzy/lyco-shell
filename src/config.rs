@@ -24,9 +24,9 @@ pub enum DockTheme {
     Dark,
     /// Semi-opaque light monochrome (`#F2F2F5`, ~85% alpha) with dark high-contrast accents.
     Light,
-    /// Real Win32 frosted backdrop blur (`SetWindowCompositionAttribute`) clipped to the pill.
-    Frosted,
-    /// Liquid Glass / frosted glass with translucent tint and crisp top specular rim highlight.
+    /// Translucent acrylic glass with subtle top inner highlight and soft hairline border.
+    /// Legacy `"frosted"` configs map automatically here for backward compatibility.
+    #[serde(alias = "frosted")]
     Acrylic,
     /// Fully transparent background (0% alpha; renders only app icons, dividers, and active dots).
     Translucent,
@@ -36,8 +36,7 @@ impl DockTheme {
     pub const fn cycle(self) -> Self {
         match self {
             Self::Dark => Self::Light,
-            Self::Light => Self::Frosted,
-            Self::Frosted => Self::Acrylic,
+            Self::Light => Self::Acrylic,
             Self::Acrylic => Self::Translucent,
             Self::Translucent => Self::Dark,
         }
@@ -47,7 +46,6 @@ impl DockTheme {
         match self {
             Self::Dark => "Dark",
             Self::Light => "Light",
-            Self::Frosted => "Frosted",
             Self::Acrylic => "Acrylic",
             Self::Translucent => "Translucent",
         }
@@ -134,6 +132,10 @@ impl Default for SpotlightConfig {
     }
 }
 
+fn default_settings_theme() -> String {
+    "light".to_owned()
+}
+
 /// Persistent configuration for `lyco-shell` stored in `config.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AppConfig {
@@ -142,6 +144,10 @@ pub struct AppConfig {
     /// `lyco-shell` performs a graceful self-exit.
     #[serde(default = "default_true")]
     pub shell_enabled: bool,
+    /// Visual theme of `lyco-settings` only (`"pitch" | "dark" | "light"`).
+    /// Does not affect Notch or Dock themes.
+    #[serde(default = "default_settings_theme")]
+    pub settings_theme: String,
     /// Whether `lyco-shell`'s Floating Bottom Dock is enabled (`true` hides native Windows Taskbar;
     /// `false` hides `lyco-shell` Dock and restores native Windows Taskbar).
     #[serde(default = "default_true")]
@@ -234,6 +240,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             shell_enabled: true,
+            settings_theme: default_settings_theme(),
             dock_enabled: true,
             dock_theme: DockTheme::Dark,
             dock_magnification: default_dock_magnification(),
@@ -651,11 +658,12 @@ mod tests {
             toml::from_str("dock_enabled = false\n").expect("deserialize dock_enabled=false");
         assert!(!disabled.dock_enabled);
 
-        // All 5 theme variants deserialize from lowercase TOML strings.
+        // All theme variants deserialize from lowercase TOML strings,
+        // and legacy "frosted" maps automatically to DockTheme::Acrylic.
         for (raw, expected) in [
             ("dark", DockTheme::Dark),
             ("light", DockTheme::Light),
-            ("frosted", DockTheme::Frosted),
+            ("frosted", DockTheme::Acrylic),
             ("acrylic", DockTheme::Acrylic),
             ("translucent", DockTheme::Translucent),
         ] {

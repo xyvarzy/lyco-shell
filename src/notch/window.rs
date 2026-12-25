@@ -11,52 +11,77 @@ use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::time::Instant;
 
-use windows::Win32::Foundation::{GlobalFree, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, GlobalFree, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, CreateRectRgn, CreateRoundRectRgn, DeleteObject, EnumDisplayMonitors,
     GetMonitorInfoW, HDC, HGDIOBJ, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITOR_DEFAULTTONEAREST,
-    MONITORINFO, MonitorFromPoint, MonitorFromWindow, ScreenToClient, SetWindowRgn,
-};
-use windows::Win32::Media::Audio::{
-    PlaySoundW, SND_ALIAS, SND_ASYNC, SND_FILENAME, SND_NODEFAULT, SND_PURGE,
+    MONITORINFO, MonitorFromPoint, MonitorFromWindow, ScreenToClient, SetWindowRgn, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT};
 use windows::Win32::System::Com::{FORMATETC, IDataObject, STGMEDIUM, TYMED_HGLOBAL};
 use windows::Win32::System::Ole::{
-    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, IDropTarget, IDropTarget_Impl,
-    OleInitialize, OleUninitialize, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
+    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropTarget,
+    IDropTarget_Impl, OleInitialize, OleUninitialize, RegisterDragDrop, ReleaseStgMedium,
+    RevokeDragDrop,
 };
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
-    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, SendInput, SetCapture,
-    SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey, VIRTUAL_KEY, VK_BACK,
-    VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_SPACE, VK_UP, VK_VOLUME_DOWN,
-    VK_VOLUME_UP,
+    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, SendInput,
+    SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey, VIRTUAL_KEY, VK_A,
+    VK_BACK, VK_C, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU,
+    VK_N, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP, VK_V, VK_VOLUME_DOWN, VK_VOLUME_UP,
+    VK_X, VK_Y, VK_Z,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
     EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
-    GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HTCLIENT, HTTRANSPARENT,
-    HWND_TOPMOST, IDC_ARROW, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, MA_ACTIVATE,
-    MA_NOACTIVATE, MONITORINFOF_PRIMARY, MSGFLT_ALLOW, OBJID_WINDOW, PBT_APMPOWERSTATUSCHANGE,
-    PostMessageW, RegisterClassExW, RegisterWindowMessageW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WA_INACTIVE, WHEEL_DELTA, WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED,
-    WM_CHAR, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    GWLP_USERDATA, GetCursorPos, GetShellWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IsWindow,
+    IsWindowVisible, KillTimer, LoadCursorW, MA_ACTIVATE, MA_NOACTIVATE, MONITORINFOF_PRIMARY,
+    MSGFLT_ALLOW, OBJID_WINDOW, PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC,
+    PBT_APMRESUMESUSPEND, PostMessageW, RegisterClassExW, RegisterWindowMessageW, SW_HIDE,
+    SW_SHOWNORMAL, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WA_INACTIVE, WHEEL_DELTA,
+    WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_COPYDATA,
+    WM_DESTROY, WM_DROPFILES, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NCHITTEST,
-    WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows::Win32::UI::Shell::{DROPFILES, DragQueryFileW, HDROP};
-use windows::core::{BOOL, Error, HRESULT, PCWSTR, Ref, implement, w};
+use windows::Win32::UI::Shell::{
+    DROPFILES, DragAcceptFiles, DragFinish, DragQueryFileW, HDROP, ShellExecuteW,
+};
+use windows::core::{BOOL, Error, HRESULT, Interface, PCWSTR, Ref, implement, w};
+use windows::Win32::UI::WindowsAndMessaging::SWP_NOREDRAW;
+use windows::Foundation::Numerics::{Vector2, Vector3};
+use windows::System::{DispatcherQueue, DispatcherQueueController};
+use windows::UI::Color;
+use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use windows::UI::Composition::{
+    CompositionBrush, CompositionClip, CompositionColorBrush, CompositionGeometry,
+    CompositionRoundedRectangleGeometry, Compositor, SpriteVisual, Visual,
+};
+use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
+use windows::Win32::System::WinRT::{
+    CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT, DispatcherQueueOptions,
+};
 
 use crate::config::SpotlightConfig;
-use crate::notch::config::NotchConfig;
+use crate::notch::activity::{ActivityRange, ActivitySnapshot, WM_APP_NOTCH_ACTIVITY_EVENT};
+use crate::notch::chat::{
+    ChatHit, ChatOutcome, ChatRequest, ChatRequester, ChatTurnPayload, ChatUpdate,
+    WM_APP_NOTCH_CHAT_EVENT, format_chat_timestamp_ampm,
+};
+use crate::notch::config::{NotchConfig, ShortcutAutoCloseMode};
 use crate::spotlight::actions::{
     ContextMenuOutcome, copy_text_to_clipboard, execute_entry, show_item_context_menu,
 };
@@ -67,27 +92,39 @@ use crate::notch::fullscreen::{
     FULLSCREEN_DEBOUNCE_TIMER_ID, FullscreenMonitor, WindowOcclusion, detect_window_occlusion,
     is_window_dragging,
 };
+use crate::notch::ics::{IcsRequester, IcsUpdate, WM_APP_NOTCH_ICS_EVENT};
 use crate::notch::lyrics::{
     LyricsRequest, LyricsRequester, LyricsStatus, LyricsUpdate, WM_APP_NOTCH_LYRICS_EVENT,
     lyrics_track_key,
 };
+use crate::notch::notif::{
+    WM_APP_NOTCH_NOTIF_EVENT, WhatsAppNotification, focus_or_launch_whatsapp,
+};
+use crate::notch::providers::power::read_low_battery_threshold_pct;
 use crate::notch::providers::{
     MediaCommand, NotchEvent, WM_APP_NOTCH_EVENT, read_battery_snapshot,
 };
 use crate::notch::renderer::NotchRenderer;
 use crate::notch::state::{
-    ClipboardPaneLayout, HiddenBehavior, LyricsSplitLayout, MediaButton, NotchMode, NotchSlide,
-    NotchState, NotepadPaneLayout, PEEK_HEIGHT_DIP, PEEK_HIT_HEIGHT_DIP, PEEK_OPACITY,
-    PEEK_WIDTH_DIP, PillRect, SlideNavHit, SlideNavLayout, TasksHit, TasksPaneLayout, TimerHit,
-    TimerPaneLayout, canvas_logical_size, format_local_clock_hhmm,
-    resolve_occlusion_hidden_behavior, ui_scale,
+    AskGeminiLayout, ClipboardPaneLayout, HiddenBehavior, LyricsSplitLayout, MediaButton,
+    NotchMode, NotchSlide, NotchState, NotepadPaneLayout, PEEK_HEIGHT_DIP, PEEK_HIT_HEIGHT_DIP, PEEK_OPACITY,
+    PEEK_WIDTH_DIP, PillRect, ScreenTimeHit, ScreenTimePaneLayout, SlideNavHit, SlideNavLayout,
+    TasksHit, TasksPaneLayout, TimerHit, TimerPaneLayout, TranslatePaneLayout, UrgencyPeekHit, UrgencyPeekLayout, canvas_logical_size,
+    format_local_clock_hhmm, resolve_occlusion_hidden_behavior, ui_scale,
 };
 use crate::notch::tasks::{format_ymd, shift_month};
+use crate::notch::translate::{
+    TRANSLATE_DEBOUNCE_MS, TranslateHit, TranslateRequest, TranslateRequester, TranslateStatus,
+    TranslateUpdate, WM_APP_NOTCH_TRANSLATE_EVENT,
+};
 use crate::win32::gpu_context::SharedGpuContext;
 
 const NOTCH_WINDOW_CLASS: PCWSTR = w!("LycoNotchWindow");
 const NOTCH_WINDOW_TITLE: PCWSTR = w!("LycoNotch");
+const NOTCH_BACKDROP_CLASS: PCWSTR = w!("LycoNotchFrostedBackdrop");
+const NOTCH_BACKDROP_TITLE: PCWSTR = w!("LycoNotchFrostedBackdrop");
 const RELOAD_CONFIG_MSG_NAME: PCWSTR = w!("LycoShell_ReloadConfig");
+const WM_COPYGLOBALDATA: u32 = 0x0049;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_NOTCH_OVERVIEW_SYNC: u32 = WM_APP + 102;
 const WM_APP_NOTCH_ALT_TAB_SYNC: u32 = WM_APP + 104;
@@ -99,6 +136,14 @@ const SHRINK_GRACE_TIMER_ID: usize = 6;
 const BATTERY_TIMER_ID: usize = 7;
 const AUTO_COLLAPSE_TIMER_ID: usize = 8;
 const FILE_SHELF_DRAG_CLOSE_TIMER_ID: usize = 9;
+const TRANSLATE_DEBOUNCE_TIMER_ID: usize = 10;
+const STARTUP_PEEK_TIMER_ID: usize = 11;
+const SHORTCUT_AUTO_CLOSE_TIMER_ID: usize = 12;
+const SHORTCUT_AUTO_CLOSE_MS: u32 = 5_000;
+/// Short startup wait (ms) so initial `.ics` fetch can arrive before firing startup UrgencyPeek.
+const STARTUP_PEEK_FALLBACK_MS: u32 = 2_500;
+const GOOGLE_CALENDAR_URL: &str = "https://calendar.google.com";
+const GOOGLE_TASKS_URL: &str = "https://tasks.google.com";
 /// ~144 Hz animation tick interval while springs are actively moving.
 const ANIM_SPRING_INTERVAL_MS: u32 = 7;
 /// ~30 fps lightweight tick interval for compact equalizer spectrum when springs are settled.
@@ -118,6 +163,305 @@ const BATTERY_POLL_INTERVAL_MS: u32 = 30_000;
 /// bottom border are unclipped while keeping outside areas click-through.
 const RGN_PAD_X_DIP: f32 = 16.0;
 const RGN_PAD_BOTTOM_DIP: f32 = 2.0;
+
+static NOTCH_BLUR_CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
+
+/// Separate, click-through backdrop surface. The notch HWND is already owned by a DirectComposition
+/// target (one HWND can only host one composition target), so this sibling HWND hosts a
+/// `Windows.UI.Composition` tree whose `HostBackdropBrush` sprite is clipped by an anti-aliased
+/// `CompositionRoundedRectangleGeometry` that tracks the live pill rectangle.
+struct CompositionBackdrop {
+    _dispatcher: Option<DispatcherQueueController>,
+    _compositor: Compositor,
+    _target: DesktopWindowTarget,
+    sprite: SpriteVisual,
+    geometry: CompositionRoundedRectangleGeometry,
+    solid: Option<CompositionColorBrush>,
+    dark: bool,
+}
+
+impl CompositionBackdrop {
+    fn new(hwnd: HWND, dark: bool) -> windows::core::Result<Self> {
+        let dispatcher = if DispatcherQueue::GetForCurrentThread().is_ok() {
+            None
+        } else {
+            let options = DispatcherQueueOptions {
+                dwSize: size_of::<DispatcherQueueOptions>() as u32,
+                threadType: DQTYPE_THREAD_CURRENT,
+                apartmentType: DQTAT_COM_NONE,
+            };
+            Some(unsafe { CreateDispatcherQueueController(options) }?)
+        };
+        let compositor = Compositor::new()?;
+        let interop: ICompositorDesktopInterop = compositor.cast()?;
+        let target = unsafe { interop.CreateDesktopWindowTarget(hwnd, true) }?;
+        let root = compositor.CreateContainerVisual()?;
+        target.SetRoot(&root.cast::<Visual>()?)?;
+
+        let sprite = compositor.CreateSpriteVisual()?;
+        let geometry = compositor.CreateRoundedRectangleGeometry()?;
+        let clip = compositor.CreateGeometricClip()?;
+        clip.SetGeometry(&geometry.cast::<CompositionGeometry>()?)?;
+        sprite.SetClip(&clip.cast::<CompositionClip>()?)?;
+        root.Children()?.InsertAtTop(&sprite.cast::<Visual>()?)?;
+
+        let mut this = Self {
+            _dispatcher: dispatcher,
+            _compositor: compositor,
+            _target: target,
+            sprite,
+            geometry,
+            solid: None,
+            dark,
+        };
+        this.apply_brush()?;
+        Ok(this)
+    }
+
+    /// Prefers the host backdrop (frosted) brush; falls back to a solid theme color brush.
+    fn apply_brush(&mut self) -> windows::core::Result<()> {
+        let compositor = &self._compositor;
+        match compositor
+            .CreateHostBackdropBrush()
+            .and_then(|brush| brush.cast::<CompositionBrush>())
+        {
+            Ok(brush) => {
+                tracing::info!("Notch backdrop: HostBackdropBrush created (acrylic)");
+                self.solid = None;
+                self.sprite.SetBrush(&brush)
+            }
+            Err(err) => {
+                tracing::warn!("HostBackdropBrush unavailable ({err}); using translucent tint fallback");
+                let color = if self.dark {
+                    Color { A: 96, R: 11, G: 11, B: 13 }
+                } else {
+                    Color { A: 112, R: 250, G: 250, B: 252 }
+                };
+                let brush = compositor.CreateColorBrush()?;
+                brush.SetColor(color)?;
+                self.sprite.SetBrush(&brush.cast::<CompositionBrush>()?)?;
+                self.solid = Some(brush);
+                Ok(())
+            }
+        }
+    }
+
+    fn set_theme(&mut self, dark: bool) {
+        if self.dark == dark {
+            return;
+        }
+        self.dark = dark;
+        if let Some(brush) = &self.solid {
+            let color = if dark {
+                Color { A: 96, R: 11, G: 11, B: 13 }
+            } else {
+                Color { A: 112, R: 250, G: 250, B: 252 }
+            };
+            let _ = brush.SetColor(color);
+        }
+    }
+
+    /// Updates the pill visual (window-local physical pixels) and its rounded clip.
+    fn update(&self, offset: (f32, f32), size: (f32, f32), radius: f32) -> windows::core::Result<()> {
+        let size_v = Vector2 { x: size.0, y: size.1 };
+        self.sprite.SetOffset(Vector3 { x: offset.0, y: offset.1, z: 0.0 })?;
+        self.sprite.SetSize(size_v)?;
+        self.geometry.SetSize(size_v)?;
+        self.geometry.SetCornerRadius(Vector2 { x: radius, y: radius })
+    }
+}
+
+struct FrostedBackdropWindow {
+    hwnd: HWND,
+    composition: CompositionBackdrop,
+    last_bounds: Option<(i32, i32, i32, i32)>,
+    /// Last applied (offset_x, offset_y, width, height, radius) so unchanged frames skip COM calls.
+    last_visual: Option<[f32; 5]>,
+    last_detached: Option<bool>,
+}
+
+impl FrostedBackdropWindow {
+    fn create(dark: bool) -> Option<Self> {
+        let hinstance = unsafe { GetModuleHandleW(None) }
+            .ok()
+            .map(|m| HINSTANCE(m.0))?;
+        let registered = *NOTCH_BLUR_CLASS_REGISTERED.get_or_init(|| {
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(notch_backdrop_wnd_proc),
+                hInstance: hinstance,
+                lpszClassName: NOTCH_BACKDROP_CLASS,
+                ..Default::default()
+            };
+            unsafe { RegisterClassExW(&wc) != 0 }
+        });
+        if !registered {
+            tracing::warn!("Could not register the notch frosted backdrop window class");
+            return None;
+        }
+        let ex_style = WS_EX_TOPMOST
+            | WS_EX_TOOLWINDOW
+            | WS_EX_NOACTIVATE
+            | WS_EX_TRANSPARENT
+            | WS_EX_NOREDIRECTIONBITMAP;
+        let hwnd = unsafe {
+            CreateWindowExW(
+                ex_style,
+                NOTCH_BACKDROP_CLASS,
+                NOTCH_BACKDROP_TITLE,
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                Some(hinstance),
+                None::<*const c_void>,
+            )
+        }
+        .ok()?;
+        if hwnd.is_invalid() {
+            return None;
+        }
+        // NOTE: no WS_EX_LAYERED here. A layered window owns its own surface, which conflicts with
+        // WS_EX_NOREDIRECTIONBITMAP + Windows.UI.Composition and can stall DWM (global freeze).
+        // The backdrop is pill-sized, so WS_EX_TRANSPARENT + HTTRANSPARENT is sufficient.
+        match CompositionBackdrop::new(hwnd, dark) {
+            Ok(composition) => {
+                tracing::info!(hwnd = ?hwnd, "Created Windows.UI.Composition notch backdrop");
+                Some(Self {
+                    hwnd,
+                    composition,
+                    last_bounds: None,
+                    last_visual: None,
+                    last_detached: None,
+                })
+            }
+            Err(err) => {
+                let _ = unsafe { DestroyWindow(hwnd) };
+                tracing::warn!("Windows.UI.Composition backdrop unavailable ({err}); rendering without backdrop");
+                None
+            }
+        }
+    }
+
+    fn sync(
+        &mut self,
+        main_hwnd: HWND,
+        state: &NotchState,
+        enabled: bool,
+        dpi_scale: f32,
+        canvas_w: u32,
+        dark: bool,
+    ) {
+        let pill = state.current_pill_rect(canvas_w as f32, dpi_scale);
+        // Docked (non-floating) notch includes concave top ears that a rounded-rect clip cannot
+        // cover; the renderer paints it with a uniform opaque fill, so no backdrop is shown.
+        let force_flush_wa = state.whatsapp_toast_from_hidden
+            && matches!(state.mode, NotchMode::WhatsAppToast | NotchMode::Hidden);
+        let detached = !force_flush_wa
+            && ((state.floating_pill && !state.is_maximized_topbar)
+                || matches!(state.mode, NotchMode::Spotlight | NotchMode::AskGemini)
+                || state.offset_y.value > 0.5);
+        if self.last_detached != Some(detached) {
+            tracing::debug!(detached, "Notch backdrop docked/floating transition");
+            self.last_detached = Some(detached);
+        }
+        if !enabled
+            || !detached
+            || state.faulted
+            || state.opacity.value <= 0.01
+            || pill.width() < 2.0
+            || pill.height() < 2.0
+        {
+            self.hide();
+            return;
+        }
+        let mut main_rect = RECT::default();
+        if unsafe { GetWindowRect(main_hwnd, &mut main_rect) }.is_err() {
+            self.hide();
+            return;
+        }
+        let left = pill.left.floor();
+        let top = pill.top.floor();
+        let x = main_rect.left + left as i32;
+        let y = main_rect.top + top as i32;
+        let w = (pill.right.ceil() as i32 - left as i32).max(1);
+        let h = (pill.bottom.ceil() as i32 - top as i32).max(1);
+        let bounds = (x, y, w, h);
+        let radius = (state.corner_radius.value.max(2.0) * dpi_scale)
+            .min(pill.height() * 0.5)
+            .min(pill.width() * 0.5);
+        self.composition.set_theme(dark);
+        let visual = [pill.left - left, pill.top - top, pill.width(), pill.height(), radius];
+        if self.last_visual != Some(visual) {
+            if let Err(err) = self
+                .composition
+                .update((visual[0], visual[1]), (visual[2], visual[3]), visual[4])
+            {
+                tracing::warn!("Notch backdrop visual update failed: {err}");
+                self.hide();
+                return;
+            }
+            self.last_visual = Some(visual);
+        }
+        if self.last_bounds != Some(bounds) {
+            let moved = unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    Some(main_hwnd),
+                    x,
+                    y,
+                    w,
+                    h,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOREDRAW,
+                )
+            }
+            .is_ok();
+            if !moved {
+                tracing::warn!("SetWindowPos failed for notch backdrop");
+                self.hide();
+                return;
+            }
+            self.last_bounds = Some(bounds);
+        }
+    }
+
+    fn hide(&mut self) {
+        if self.last_bounds.take().is_some() {
+            let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+        }
+        self.last_visual = None;
+    }
+}
+
+impl Drop for FrostedBackdropWindow {
+    fn drop(&mut self) {
+        self.hide();
+        if !self.hwnd.is_invalid() {
+            let _ = unsafe { DestroyWindow(self.hwnd) };
+        }
+    }
+}
+
+unsafe extern "system" fn notch_backdrop_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let _ = unsafe { ValidateRect(Some(hwnd), None) };
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
 
 static CLASS_REGISTRATION: OnceLock<Result<(), String>> = OnceLock::new();
 static RELOAD_CONFIG_MSG: OnceLock<u32> = OnceLock::new();
@@ -184,68 +528,6 @@ fn reload_notch_config_from_disk() -> Option<NotchConfig> {
         }
     }
     None
-}
-
-/// Resolves an optional custom `alarm.wav` inside the `lyco-shell` folder or `%APPDATA%\lyco-shell`.
-fn find_custom_alarm_wav() -> Option<std::path::PathBuf> {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-    let appdata_dir = std::env::var_os("APPDATA")
-        .filter(|v| !v.is_empty())
-        .map(|v| std::path::PathBuf::from(v).join("lyco-shell"));
-
-    let candidates = [
-        exe_dir.as_ref().map(|d| d.join("alarm.wav")),
-        exe_dir.as_ref().map(|d| d.join("assets").join("alarm.wav")),
-        appdata_dir.as_ref().map(|d| d.join("alarm.wav")),
-    ];
-    candidates.into_iter().flatten().find(|p| p.is_file())
-}
-
-/// Plays the timer completion alarm non-blocking (`SND_ASYNC`).
-/// Prefers custom `alarm.wav`; falls back to Windows system notification sound aliases.
-fn play_timer_alarm() {
-    if let Some(wav_path) = find_custom_alarm_wav() {
-        let mut wide: Vec<u16> = wav_path.to_string_lossy().encode_utf16().collect();
-        wide.push(0);
-        let ok = unsafe {
-            PlaySoundW(
-                PCWSTR::from_raw(wide.as_ptr()),
-                None,
-                SND_FILENAME | SND_ASYNC | SND_NODEFAULT,
-            )
-            .as_bool()
-        };
-        if ok {
-            return;
-        }
-    }
-
-    let ok = unsafe {
-        PlaySoundW(
-            w!("SystemAlarm"),
-            None,
-            SND_ALIAS | SND_ASYNC | SND_NODEFAULT,
-        )
-        .as_bool()
-    };
-    if ok {
-        return;
-    }
-
-    let _ = unsafe {
-        PlaySoundW(
-            w!("SystemNotification"),
-            None,
-            SND_ALIAS | SND_ASYNC | SND_NODEFAULT,
-        )
-    };
-}
-
-/// Immediately stops any playing timer alarm sound.
-fn stop_timer_alarm() {
-    let _ = unsafe { PlaySoundW(PCWSTR::null(), None, SND_PURGE) };
 }
 
 /// Own-process WinEvent observer that detects when `lyco-shell`'s fullscreen Overview (`Win+Tab`)
@@ -434,9 +716,18 @@ struct MonitorGeometry {
 }
 
 const SPOTLIGHT_HOTKEY_ID: i32 = 9001;
+const ASK_GEMINI_HOTKEY_ID: i32 = 9002;
+const NOTCH_TOGGLE_HOTKEY_ID: i32 = 9003;
+const NOTCH_NAV_LEFT_HOTKEY_ID: i32 = 9004;
+const NOTCH_NAV_RIGHT_HOTKEY_ID: i32 = 9005;
+const NOTCH_ESC_HOTKEY_ID: i32 = 9006;
 const SPOTLIGHT_CARET_TIMER_ID: usize = 9101;
 const SPOTLIGHT_CARET_BLINK_MS: u32 = 530;
 const SPOTLIGHT_MAX_QUERY_CHARS: usize = 128;
+const TRANSLATE_CARET_TIMER_ID: usize = 9102;
+const TRANSLATE_CARET_BLINK_MS: u32 = 530;
+const CHAT_CARET_TIMER_ID: usize = 9103;
+const CHAT_CARET_BLINK_MS: u32 = 530;
 
 struct NotchWindowInner {
     config: NotchConfig,
@@ -445,8 +736,16 @@ struct NotchWindowInner {
     spotlight_entries: Vec<IndexEntry>,
     spotlight_hotkey_registered: bool,
     spotlight_caret_timer_active: bool,
+    ask_gemini_hotkey_registered: bool,
+    notch_toggle_hotkey_registered: bool,
+    nav_hotkeys_registered: bool,
+    shortcut_esc_hotkey_registered: bool,
+    opened_via_shortcut: bool,
+    shortcut_auto_close_pending: bool,
     state: NotchState,
     renderer: NotchRenderer,
+    frosted_backdrop: Option<FrostedBackdropWindow>,
+    frosted_backdrop_attempted: bool,
     focus_manager: FocusManager,
     fullscreen_monitor: Option<FullscreenMonitor>,
     overview_hook: Option<OverviewOverlayHook>,
@@ -460,6 +759,19 @@ struct NotchWindowInner {
     lyrics_rx: Option<Receiver<LyricsUpdate>>,
     lyrics_req: Option<LyricsRequester>,
     lyrics_timer_active: bool,
+    translate_rx: Option<Receiver<TranslateUpdate>>,
+    translate_req: Option<TranslateRequester>,
+    translate_caret_timer_active: bool,
+    translate_debounce_pending: bool,
+    chat_rx: Option<Receiver<ChatUpdate>>,
+    chat_req: Option<ChatRequester>,
+    chat_caret_timer_active: bool,
+    ics_rx: Option<Receiver<IcsUpdate>>,
+    ics_req: Option<IcsRequester>,
+    notif_rx: Option<Receiver<WhatsAppNotification>>,
+    activity_rx: Option<Receiver<ActivitySnapshot>>,
+    startup_peek_evaluated: bool,
+    last_urgency_tick: Instant,
     /// **Effective layout scale** (`raw_dpi_scale * UI_SCALE`). Both `renderer.render` and every
     /// hit-test/region computation consume this single value so the ~1.15x UI upscale stays
     /// pixel-synchronised between what is drawn and what is clickable.
@@ -537,7 +849,8 @@ impl IDropTarget_Impl for NotchDropTarget_Impl {
             let qgd = unsafe { data.QueryGetData(&format) };
             let has_hdrop = qgd.is_ok();
             let qgd_hr = qgd.0;
-            if !has_hdrop || !in_effect.contains(DROPEFFECT_COPY) {
+            let chosen_effect = choose_drop_effect(in_effect);
+            if !has_hdrop || chosen_effect == DROPEFFECT_NONE {
                 dnd_diag_log(&format!(
                     "DragEnter: REJECT hwnd={:?} pt=({},{}) has_hdrop={has_hdrop} qgd_hr=0x{:08X} in_effect=0x{:X}",
                     self.hwnd(),
@@ -559,7 +872,7 @@ impl IDropTarget_Impl for NotchDropTarget_Impl {
                 in_effect.0
             ));
             if began {
-                unsafe { *effect = DROPEFFECT_COPY };
+                unsafe { *effect = chosen_effect };
             } else {
                 unsafe { *effect = DROPEFFECT_NONE };
             }
@@ -577,13 +890,19 @@ impl IDropTarget_Impl for NotchDropTarget_Impl {
             if effect.is_null() {
                 return Err(com_failure());
             }
+            let in_effect = unsafe { *effect };
             let active = with_window_inner(self.hwnd(), |rc| {
                 rc.try_borrow()
                     .map(|inner| inner.state.drag_hover_active)
                     .unwrap_or(false)
             })
             .unwrap_or(false);
-            unsafe { *effect = if active { DROPEFFECT_COPY } else { DROPEFFECT_NONE } };
+            let out_effect = if active {
+                choose_drop_effect(in_effect)
+            } else {
+                DROPEFFECT_NONE
+            };
+            unsafe { *effect = out_effect };
             Ok(())
         })
     }
@@ -650,7 +969,6 @@ impl IDropTarget_Impl for NotchDropTarget_Impl {
             if !effect.is_null() {
                 unsafe { *effect = DROPEFFECT_COPY };
             }
-            end_file_drag_hover(self.hwnd(), 1600);
             Ok(())
         })
     }
@@ -677,6 +995,143 @@ fn hdrop_format() -> FORMATETC {
     }
 }
 
+fn choose_drop_effect(allowed: DROPEFFECT) -> DROPEFFECT {
+    if allowed.contains(DROPEFFECT_COPY) || allowed == DROPEFFECT_NONE {
+        DROPEFFECT_COPY
+    } else if allowed.contains(DROPEFFECT_LINK) {
+        DROPEFFECT_LINK
+    } else if allowed.contains(DROPEFFECT_MOVE) {
+        DROPEFFECT_MOVE
+    } else {
+        DROPEFFECT_NONE
+    }
+}
+
+struct OwnedWin32Handle(HANDLE);
+
+impl Drop for OwnedWin32Handle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+struct HdropFinishGuard(HDROP);
+
+impl Drop for HdropFinishGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe { DragFinish(self.0) };
+        }
+    }
+}
+
+/// Reads a process's mandatory integrity RID (e.g. `0x2000` Medium, `0x3000` High).
+fn query_process_integrity_rid(process: HANDLE) -> Option<u32> {
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_INTEGRITY_LEVEL_CLASS: u32 = 25;
+
+    windows::core::link!("advapi32.dll" "system" fn OpenProcessToken(
+        processhandle: HANDLE,
+        desiredaccess: u32,
+        tokenhandle: *mut HANDLE,
+    ) -> BOOL);
+    windows::core::link!("advapi32.dll" "system" fn GetTokenInformation(
+        tokenhandle: HANDLE,
+        tokeninformationclass: u32,
+        tokeninformation: *mut c_void,
+        tokeninformationlength: u32,
+        returnlength: *mut u32,
+    ) -> BOOL);
+    windows::core::link!("advapi32.dll" "system" fn GetSidSubAuthorityCount(
+        psid: *const c_void,
+    ) -> *mut u8);
+    windows::core::link!("advapi32.dll" "system" fn GetSidSubAuthority(
+        psid: *const c_void,
+        nsubauthority: u32,
+    ) -> *mut u32);
+
+    let mut token = HANDLE::default();
+    if !unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.as_bool() {
+        return None;
+    }
+    let _token_guard = OwnedWin32Handle(token);
+
+    let mut needed: u32 = 0;
+    let _ = unsafe {
+        GetTokenInformation(
+            token,
+            TOKEN_INTEGRITY_LEVEL_CLASS,
+            ptr::null_mut(),
+            0,
+            &mut needed,
+        )
+    };
+    if needed < size_of::<*const c_void>() as u32 || needed > 4096 {
+        return None;
+    }
+    let mut buf = vec![0u8; needed as usize];
+    if !unsafe {
+        GetTokenInformation(
+            token,
+            TOKEN_INTEGRITY_LEVEL_CLASS,
+            buf.as_mut_ptr().cast::<c_void>(),
+            needed,
+            &mut needed,
+        )
+    }
+    .as_bool()
+    {
+        return None;
+    }
+    let sid_ptr = unsafe { ptr::read_unaligned(buf.as_ptr().cast::<*const c_void>()) };
+    if sid_ptr.is_null() {
+        return None;
+    }
+    let count_ptr = unsafe { GetSidSubAuthorityCount(sid_ptr) };
+    if count_ptr.is_null() {
+        return None;
+    }
+    let count = unsafe { *count_ptr };
+    if count == 0 {
+        return None;
+    }
+    let rid_ptr = unsafe { GetSidSubAuthority(sid_ptr, u32::from(count - 1)) };
+    if rid_ptr.is_null() {
+        return None;
+    }
+    Some(unsafe { *rid_ptr })
+}
+
+/// Returns `(self_integrity_rid, shell_integrity_rid)`. Defaults to Medium (`0x2000`) when unavailable.
+fn query_self_and_shell_integrity() -> (u32, u32) {
+    const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x2000;
+    let self_rid = query_process_integrity_rid(unsafe { GetCurrentProcess() })
+        .unwrap_or(SECURITY_MANDATORY_MEDIUM_RID);
+    let shell_hwnd = unsafe { GetShellWindow() };
+    let shell_rid = if !shell_hwnd.is_invalid() {
+        let mut shell_pid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(shell_hwnd, Some(&mut shell_pid));
+        }
+        if shell_pid != 0 {
+            match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, shell_pid) } {
+                Ok(hproc) => {
+                    let _proc_guard = OwnedWin32Handle(hproc);
+                    query_process_integrity_rid(hproc).unwrap_or(SECURITY_MANDATORY_MEDIUM_RID)
+                }
+                Err(_) => SECURITY_MANDATORY_MEDIUM_RID,
+            }
+        } else {
+            SECURITY_MANDATORY_MEDIUM_RID
+        }
+    } else {
+        SECURITY_MANDATORY_MEDIUM_RID
+    };
+    (self_rid, shell_rid)
+}
+
 struct StgMediumGuard(STGMEDIUM);
 
 impl Drop for StgMediumGuard {
@@ -696,16 +1151,22 @@ fn begin_file_drag_hover(hwnd: HWND) -> bool {
             return false;
         }
         let _ = unsafe { KillTimer(Some(hwnd), FILE_SHELF_DRAG_CLOSE_TIMER_ID) };
+        stop_peek_reveal_timer(hwnd, inner);
+        stop_auto_collapse_timer(hwnd, inner);
+        stop_shortcut_auto_close_timer(hwnd, inner);
+        if inner.focus_manager.is_active() {
+            inner.focus_manager.exit_active_mode(false);
+        }
         if inner.state.drag_restore_mode.is_none() {
             inner.state.drag_restore_mode = Some(inner.state.mode);
             inner.state.drag_restore_slide = Some(inner.state.active_slide);
         }
         inner.state.drag_hover_active = true;
         inner.state.file_shelf_feedback = None;
+        refresh_clipboard_history(inner);
         let config = inner.config.clone();
         inner.state.set_slide(NotchSlide::Clipboard, &config);
         inner.state.set_mode(NotchMode::MediaExpanded, &config);
-        stop_auto_collapse_timer(hwnd, inner);
         sync_inner_window_region(hwnd, inner);
         sync_anim_timer(hwnd, inner);
         if inner.timer_interval_ms.is_none() {
@@ -789,7 +1250,10 @@ fn add_dropped_paths_to_shelf(hwnd: HWND, paths: Vec<PathBuf>) {
             },
             Instant::now(),
         ));
+        let _ = unsafe { KillTimer(Some(hwnd), FILE_SHELF_DRAG_CLOSE_TIMER_ID) };
         inner.state.drag_hover_active = false;
+        inner.state.drag_restore_mode = None;
+        inner.state.drag_restore_slide = None;
         inner.state.drag_drop_hold_until = Some(
             Instant::now() + std::time::Duration::from_millis(1600),
         );
@@ -906,6 +1370,13 @@ impl NotchWindow {
 
         let mut state = NotchState::new(&config);
         state.battery = read_battery_snapshot();
+        // Seed initial AC line status & Windows low-battery threshold so startup never fires a fake toast.
+        state.prev_ac_line_status = if state.battery.present {
+            Some(state.battery.ac_line_status)
+        } else {
+            None
+        };
+        state.low_battery_threshold_pct = read_low_battery_threshold_pct();
         state.is_maximized_topbar = initial_hidden_behavior == Some(HiddenBehavior::PeekBar);
         let (mon_logical_w, mon_logical_h) = work_area_logical_size(&mon);
         state.monitor_logical_width = mon_logical_w;
@@ -960,6 +1431,8 @@ impl NotchWindow {
         } else {
             (None, false)
         };
+        let ask_gemini_hotkey_registered = register_ask_gemini_hotkey(hwnd);
+        let notch_toggle_hotkey_registered = register_notch_toggle_hotkey(hwnd);
 
         let inner = Rc::new(RefCell::new(NotchWindowInner {
             config,
@@ -968,8 +1441,16 @@ impl NotchWindow {
             spotlight_entries: Vec::new(),
             spotlight_hotkey_registered,
             spotlight_caret_timer_active: false,
+            ask_gemini_hotkey_registered,
+            notch_toggle_hotkey_registered,
+            nav_hotkeys_registered: false,
+            shortcut_esc_hotkey_registered: false,
+            opened_via_shortcut: false,
+            shortcut_auto_close_pending: false,
             state,
             renderer,
+            frosted_backdrop: None,
+            frosted_backdrop_attempted: false,
             focus_manager: FocusManager::new(hwnd),
             fullscreen_monitor,
             overview_hook,
@@ -983,6 +1464,19 @@ impl NotchWindow {
             lyrics_rx: None,
             lyrics_req: None,
             lyrics_timer_active: false,
+            translate_rx: None,
+            translate_req: None,
+            translate_caret_timer_active: false,
+            translate_debounce_pending: false,
+            chat_rx: None,
+            chat_req: None,
+            chat_caret_timer_active: false,
+            ics_rx: None,
+            ics_req: None,
+            notif_rx: None,
+            activity_rx: None,
+            startup_peek_evaluated: false,
+            last_urgency_tick: Instant::now(),
             dpi_scale: ui_scale(mon.dpi_scale),
             raw_dpi_scale: mon.dpi_scale,
             width_px: width_px as u32,
@@ -997,6 +1491,9 @@ impl NotchWindow {
         // Store an owned Rc reference inside GWLP_USERDATA; released in WM_NCDESTROY.
         let user_data_ptr = Rc::into_raw(Rc::clone(&inner)) as isize;
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, user_data_ptr) };
+        if let Ok(mut guard) = inner.try_borrow_mut() {
+            sync_inner_window_region(hwnd, &mut guard);
+        }
 
         // Allow medium-integrity `lyco-settings` to post `LycoShell_ReloadConfig` even when
         // `lyco-shell` runs elevated / with `uiAccess="true"`.
@@ -1004,7 +1501,26 @@ impl NotchWindow {
         if reload_msg != 0 {
             let _ = unsafe { ChangeWindowMessageFilterEx(hwnd, reload_msg, MSGFLT_ALLOW, None) };
         }
-        if ole_guard.0 {
+
+        // Under Windows UIPI, OLE `RegisterDragDrop` (`IDropTarget`) is blocked across integrity
+        // boundaries (Medium Explorer -> High elevated app). Prefer pure OLE `RegisterDragDrop`
+        // (without `DragAcceptFiles` on the same HWND) when running at normal integrity so
+        // `DragEnter` fires immediately; fall back to UIPI-permitted `DragAcceptFiles` + `WM_DROPFILES`
+        // only when elevated or if `RegisterDragDrop` fails.
+        let (self_rid, shell_rid) = query_self_and_shell_integrity();
+        let mut use_wm_dropfiles_fallback = false;
+        if self_rid > shell_rid {
+            use_wm_dropfiles_fallback = true;
+            dnd_diag_log(&format!(
+                "Skip RegisterDragDrop(hwnd={hwnd:?}): elevated self_rid=0x{self_rid:X} > shell_rid=0x{shell_rid:X}; using WM_DROPFILES"
+            ));
+            tracing::info!(
+                ?hwnd,
+                self_rid = format_args!("0x{self_rid:X}"),
+                shell_rid = format_args!("0x{shell_rid:X}"),
+                "Process runs above shell integrity; using UIPI-allowed WM_DROPFILES instead of OLE RegisterDragDrop"
+            );
+        } else if ole_guard.0 {
             let target: IDropTarget = NotchDropTarget {
                 hwnd_value: hwnd.0 as isize,
             }
@@ -1024,14 +1540,30 @@ impl NotchWindow {
                         inner_guard.drop_target_registered = true;
                     } else {
                         let _ = unsafe { RevokeDragDrop(hwnd) };
+                        use_wm_dropfiles_fallback = true;
                         dnd_diag_log("RegisterDragDrop: revoked because inner borrow failed");
                         tracing::warn!(?hwnd, "Could not store registered notch drop target state");
                     }
                 }
                 Err(err) => {
-                    tracing::warn!(?hwnd, error = %err, "RegisterDragDrop failed; notch will remain usable without file drag support");
+                    use_wm_dropfiles_fallback = true;
+                    tracing::warn!(?hwnd, error = %err, "RegisterDragDrop failed; falling back to WM_DROPFILES");
                 }
             }
+        } else {
+            use_wm_dropfiles_fallback = true;
+        }
+        if use_wm_dropfiles_fallback {
+            for (msg_id, label) in [
+                (WM_DROPFILES, "WM_DROPFILES"),
+                (WM_COPYDATA, "WM_COPYDATA"),
+                (WM_COPYGLOBALDATA, "WM_COPYGLOBALDATA"),
+            ] {
+                if let Err(err) = unsafe { ChangeWindowMessageFilterEx(hwnd, msg_id, MSGFLT_ALLOW, None) } {
+                    tracing::warn!(?hwnd, msg = label, error = %err, "ChangeWindowMessageFilterEx failed");
+                }
+            }
+            unsafe { DragAcceptFiles(hwnd, true) };
         }
 
         if inner
@@ -1042,6 +1574,14 @@ impl NotchWindow {
             let _ = unsafe { SetTimer(Some(hwnd), CLOCK_TIMER_ID, CLOCK_TIMER_INTERVAL_MS, None) };
             let _ =
                 unsafe { SetTimer(Some(hwnd), BATTERY_TIMER_ID, BATTERY_POLL_INTERVAL_MS, None) };
+            let _ = unsafe {
+                SetTimer(
+                    Some(hwnd),
+                    STARTUP_PEEK_TIMER_ID,
+                    STARTUP_PEEK_FALLBACK_MS,
+                    None,
+                )
+            };
             if !initially_completely_hidden {
                 let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
             }
@@ -1082,6 +1622,56 @@ impl NotchWindow {
         if let Ok(mut inner) = self.inner.try_borrow_mut() {
             inner.lyrics_rx = Some(lyrics_rx);
             inner.lyrics_req = Some(lyrics_req);
+        }
+    }
+
+    /// Connects the non-blocking Gemini translate worker receiver and request sender to this window.
+    pub fn attach_translate_channels(
+        &mut self,
+        translate_rx: Receiver<TranslateUpdate>,
+        translate_req: TranslateRequester,
+    ) {
+        if let Ok(mut inner) = self.inner.try_borrow_mut() {
+            inner.translate_rx = Some(translate_rx);
+            inner.translate_req = Some(translate_req);
+        }
+    }
+
+    /// Connects the non-blocking Google Calendar `.ics` worker receiver and command sender.
+    pub fn attach_ics_channels(
+        &mut self,
+        ics_rx: Receiver<IcsUpdate>,
+        ics_req: IcsRequester,
+    ) {
+        if let Ok(mut inner) = self.inner.try_borrow_mut() {
+            inner.ics_rx = Some(ics_rx);
+            inner.ics_req = Some(ics_req);
+        }
+    }
+
+    /// Connects the non-blocking multi-turn Gemini chat worker receiver and requester.
+    pub fn attach_chat_channels(
+        &mut self,
+        chat_rx: Receiver<ChatUpdate>,
+        chat_req: ChatRequester,
+    ) {
+        if let Ok(mut inner) = self.inner.try_borrow_mut() {
+            inner.chat_rx = Some(chat_rx);
+            inner.chat_req = Some(chat_req);
+        }
+    }
+
+    /// Connects the non-blocking WinRT WhatsApp notification listener receiver.
+    pub fn attach_notif_channel(&mut self, notif_rx: Receiver<WhatsAppNotification>) {
+        if let Ok(mut inner) = self.inner.try_borrow_mut() {
+            inner.notif_rx = Some(notif_rx);
+        }
+    }
+
+    /// Connects the non-blocking background Screen Time activity tracker receiver.
+    pub fn attach_activity_channel(&mut self, activity_rx: Receiver<ActivitySnapshot>) {
+        if let Ok(mut inner) = self.inner.try_borrow_mut() {
+            inner.activity_rx = Some(activity_rx);
         }
     }
 
@@ -1154,7 +1744,16 @@ impl NotchWindow {
                     || (inner.raw_dpi_scale - mon.dpi_scale).abs() > 0.001;
                 let floating_changed = inner.config.floating_pill != cfg.floating_pill;
                 let was_enabled = inner.config.enabled;
+                let ics_url_prev = inner.config.effective_google_calendar_ics_url();
+                let ics_poll_prev = inner.config.effective_ics_poll_mins();
                 inner.config = cfg;
+                if let Some(ref ics_req) = inner.ics_req {
+                    let next_url = inner.config.effective_google_calendar_ics_url();
+                    let next_poll = inner.config.effective_ics_poll_mins();
+                    if next_url != ics_url_prev || next_poll != ics_poll_prev {
+                        ics_req.configure(next_url, next_poll);
+                    }
+                }
                 inner.state.floating_pill = inner.config.floating_pill;
                 if floating_changed {
                     inner.last_rgn_rect = None;
@@ -1191,6 +1790,8 @@ impl NotchWindow {
                     stop_anim_timer(self.hwnd, inner);
                     stop_lyrics_timer(self.hwnd, inner);
                     stop_auto_collapse_timer(self.hwnd, inner);
+                    stop_translate_caret_timer(self.hwnd, inner);
+                    stop_translate_debounce_timer(self.hwnd, inner);
                     let _ = unsafe { KillTimer(Some(self.hwnd), FULLSCREEN_DEBOUNCE_TIMER_ID) };
                     let _ = unsafe { KillTimer(Some(self.hwnd), CLOCK_TIMER_ID) };
                     let _ = unsafe { KillTimer(Some(self.hwnd), BATTERY_TIMER_ID) };
@@ -1331,16 +1932,23 @@ impl NotchWindow {
             stop_peek_reveal_timer(self.hwnd, inner);
             stop_lyrics_timer(self.hwnd, inner);
             stop_auto_collapse_timer(self.hwnd, inner);
+            stop_translate_caret_timer(self.hwnd, inner);
+            stop_translate_debounce_timer(self.hwnd, inner);
             let _ = unsafe { KillTimer(Some(self.hwnd), FULLSCREEN_DEBOUNCE_TIMER_ID) };
             let _ = unsafe { KillTimer(Some(self.hwnd), CLOCK_TIMER_ID) };
             let _ = unsafe { KillTimer(Some(self.hwnd), SHRINK_GRACE_TIMER_ID) };
             let _ = unsafe { KillTimer(Some(self.hwnd), BATTERY_TIMER_ID) };
             let _ = unsafe { KillTimer(Some(self.hwnd), FILE_SHELF_DRAG_CLOSE_TIMER_ID) };
+            let _ = unsafe { KillTimer(Some(self.hwnd), STARTUP_PEEK_TIMER_ID) };
             inner.tracking_mouse = false;
             inner.event_rx = None;
             inner.cmd_tx = None;
             inner.lyrics_rx = None;
             inner.lyrics_req = None;
+            inner.translate_rx = None;
+            inner.translate_req = None;
+            inner.ics_rx = None;
+            inner.ics_req = None;
         }
 
         if !self.hwnd.is_invalid() {
@@ -1394,6 +2002,7 @@ const UTILITY_TICK_INTERVAL_MS: u32 = 250;
 /// Starts, adjusts cadence (8 ms spring vs 33 ms spectrum vs 200 ms seek progress), or stops `ANIM_TIMER_ID` so
 /// idle CPU usage stays ~0% whenever no spring, playing spectrum, or active seek bar is animating.
 fn sync_anim_timer(hwnd: HWND, inner: &mut NotchWindowInner) {
+    sync_dynamic_notch_hotkeys(hwnd, inner);
     let desired_ms = if inner.state.faulted || !inner.config.enabled {
         None
     } else if inner.state.is_animating() {
@@ -1402,6 +2011,11 @@ fn sync_anim_timer(hwnd: HWND, inner: &mut NotchWindowInner) {
         Some(ANIM_SPECTRUM_INTERVAL_MS)
     } else if inner.state.should_animate_seek_progress() {
         Some(ANIM_SEEK_INTERVAL_MS)
+    } else if inner.state.should_animate_translate()
+        || inner.state.should_animate_chat()
+        || inner.state.should_animate_toast_effects()
+    {
+        Some(ANIM_SPECTRUM_INTERVAL_MS)
     } else if inner.state.should_animate_timer() {
         Some(UTILITY_TICK_INTERVAL_MS)
     } else {
@@ -1752,8 +2366,16 @@ fn compute_region_rect(
 
     let is_detached = pill.top > 0.5;
     let bridge_top_gap = is_detached
-        && matches!(mode, NotchMode::MediaExpanded | NotchMode::LyricsSplit);
-    let pad_x = if is_detached {
+        && matches!(
+            mode,
+            NotchMode::MediaExpanded
+                | NotchMode::LyricsSplit
+                | NotchMode::UrgencyPeek
+                | NotchMode::WhatsAppToast
+        );
+    let pad_x = if mode == NotchMode::WhatsAppToast {
+        (12.0 * scale).ceil().max(12.0) as i32
+    } else if is_detached {
         (2.0 * scale).ceil().max(2.0) as i32
     } else {
         (RGN_PAD_X_DIP * scale).ceil().max(6.0) as i32
@@ -1776,7 +2398,7 @@ fn compute_region_rect(
     (left, top, right, bottom)
 }
 
-/// Applies a GDI window region to `hwnd` so transparent regions outside the active notch pill
+/// Tracks the active hit region of the notch pill so transparent regions outside it
 /// (or peek hover zone) are truly click-through across processes.
 ///
 /// Only calls `SetWindowRgn` when the integer bounding box changes; respects GDI ownership rules
@@ -1814,7 +2436,11 @@ fn sync_window_region(
         && !state.is_maximized_topbar
         && !matches!(
             state.mode,
-            NotchMode::Hidden | NotchMode::MediaExpanded | NotchMode::LyricsSplit
+            NotchMode::Hidden
+                | NotchMode::MediaExpanded
+                | NotchMode::LyricsSplit
+                | NotchMode::UrgencyPeek
+                | NotchMode::AskGemini
         )
         && right > left
         && bottom > top
@@ -1831,17 +2457,33 @@ fn sync_window_region(
         return;
     }
 
-    // SAFETY: On non-zero return, Windows owns `hrgn` (do NOT delete).
-    // On zero return (failure), caller MUST delete `hrgn` to avoid leaking a GDI handle.
+    // Region clips only the main notch HWND hit-test area (cross-process click-through).
+    // SAFETY: On success Windows owns `hrgn`; on failure we must delete it.
+    // redraw = false: the notch is a DirectComposition surface; forcing a repaint on every
+    // animated region change only floods the shared UI thread with invalidations.
     let applied = unsafe { SetWindowRgn(hwnd, Some(hrgn), false) };
     if applied != 0 {
         *last_rgn_rect = Some(target);
     } else {
+        tracing::warn!(?target, "SetWindowRgn failed for notch window");
         let _ = unsafe { DeleteObject(HGDIOBJ(hrgn.0)) };
     }
 }
+thread_local! {
+    /// Re-entrancy guard: SetWindowRgn/SetWindowPos synchronously send window messages whose
+    /// handlers may call sync_inner_window_region again on the same UI thread.
+    static IN_REGION_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 fn sync_inner_window_region(hwnd: HWND, inner: &mut NotchWindowInner) {
+    if IN_REGION_SYNC.with(|flag| flag.replace(true)) {
+        return;
+    }
+    sync_inner_window_region_guarded(hwnd, inner);
+    IN_REGION_SYNC.with(|flag| flag.set(false));
+}
+
+fn sync_inner_window_region_guarded(hwnd: HWND, inner: &mut NotchWindowInner) {
     sync_window_region(
         hwnd,
         &inner.state,
@@ -1851,6 +2493,33 @@ fn sync_inner_window_region(hwnd: HWND, inner: &mut NotchWindowInner) {
         inner.height_px,
         &mut inner.last_rgn_rect,
     );
+    if inner.config.effective_frosted() {
+        if inner.frosted_backdrop.is_none() && !inner.frosted_backdrop_attempted {
+            inner.frosted_backdrop_attempted = true;
+            inner.frosted_backdrop = FrostedBackdropWindow::create(matches!(
+                inner.config.effective_theme(),
+                crate::notch::config::NotchTheme::Dark
+            ));
+        }
+        if let Some(backdrop) = inner.frosted_backdrop.as_mut() {
+            backdrop.sync(
+                hwnd,
+                &inner.state,
+                inner.config.enabled,
+                inner.dpi_scale,
+                inner.width_px,
+                matches!(
+                    inner.config.effective_theme(),
+                    crate::notch::config::NotchTheme::Dark
+                ),
+            );
+        }
+    } else if let Some(backdrop) = inner.frosted_backdrop.as_mut() {
+        backdrop.hide();
+        inner.frosted_backdrop_attempted = false;
+    } else {
+        inner.frosted_backdrop_attempted = false;
+    }
 }
 
 fn send_volume_key_tap(vk: VIRTUAL_KEY) {
@@ -2030,6 +2699,22 @@ fn refresh_clipboard_history(inner: &mut NotchWindowInner) -> bool {
     }
 }
 
+fn open_url_in_default_browser(url: &str) {
+    let mut wide: Vec<u16> = url.encode_utf16().collect();
+    wide.push(0);
+    // SAFETY: `wide` is null-terminated UTF-16 and lives for the entire `ShellExecuteW` call.
+    let _ = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+}
+
 fn render_now_or_fault(hwnd: HWND, inner: &mut NotchWindowInner) -> bool {
     let dpi = inner.dpi_scale;
     if let Err(err) = inner.renderer.render(&inner.state, &inner.config, dpi) {
@@ -2095,6 +2780,10 @@ fn handle_wnd_proc_fault(hwnd: HWND) {
     let _ = unsafe { KillTimer(Some(hwnd), SHRINK_GRACE_TIMER_ID) };
     let _ = unsafe { KillTimer(Some(hwnd), BATTERY_TIMER_ID) };
     let _ = unsafe { KillTimer(Some(hwnd), AUTO_COLLAPSE_TIMER_ID) };
+    let _ = unsafe { KillTimer(Some(hwnd), TRANSLATE_DEBOUNCE_TIMER_ID) };
+    let _ = unsafe { KillTimer(Some(hwnd), TRANSLATE_CARET_TIMER_ID) };
+    let _ = unsafe { KillTimer(Some(hwnd), CHAT_CARET_TIMER_ID) };
+    let _ = unsafe { KillTimer(Some(hwnd), SHORTCUT_AUTO_CLOSE_TIMER_ID) };
     let _ = with_window_inner(hwnd, |rc| {
         if let Ok(mut inner) = rc.try_borrow_mut() {
             if let Some(mut fs_mon) = inner.fullscreen_monitor.take() {
@@ -2112,6 +2801,12 @@ fn handle_wnd_proc_fault(hwnd: HWND) {
             inner.peek_reveal_pending = false;
             inner.auto_collapse_pending = false;
             inner.lyrics_timer_active = false;
+            inner.translate_caret_timer_active = false;
+            inner.translate_debounce_pending = false;
+            inner.chat_caret_timer_active = false;
+            inner.opened_via_shortcut = false;
+            inner.shortcut_auto_close_pending = false;
+            unregister_dynamic_notch_hotkeys(hwnd, &mut inner);
             inner.tracking_mouse = false;
             sync_inner_window_region(hwnd, &mut inner);
         }
@@ -2129,24 +2824,223 @@ fn register_spotlight_hotkey(hwnd: HWND, spec: &str) -> bool {
         return true;
     }
 
-    let fallback_mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
-    let fallback_vk = VK_SPACE.0 as u32;
-    if unsafe { RegisterHotKey(Some(hwnd), SPOTLIGHT_HOTKEY_ID, fallback_mods, fallback_vk) }
-        .is_ok()
-    {
-        tracing::warn!(
-            requested = %spec,
-            fallback = "ctrl+alt+space",
-            "Spotlight primary hotkey conflicted; registered fallback hotkey on notch"
-        );
-        return true;
-    }
-
     tracing::warn!(
         requested = %spec,
-        "Failed to register Spotlight hotkey on notch (primary and fallback both conflicted)"
+        "Failed to register Spotlight hotkey on notch (primary hotkey conflicted)"
     );
     false
+}
+
+fn register_ask_gemini_hotkey(hwnd: HWND) -> bool {
+    let mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+    let vk = VK_SPACE.0 as u32;
+    if unsafe { RegisterHotKey(Some(hwnd), ASK_GEMINI_HOTKEY_ID, mods, vk) }.is_ok() {
+        tracing::info!(hotkey = "ctrl+alt+space", "Registered Ask Gemini floating chat hotkey");
+        true
+    } else {
+        tracing::warn!(
+            hotkey = "ctrl+alt+space",
+            "Failed to register Ask Gemini hotkey (Ctrl+Alt+Space conflicted with another app)"
+        );
+        false
+    }
+}
+
+fn register_notch_toggle_hotkey(hwnd: HWND) -> bool {
+    let mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+    let vk = VK_N.0 as u32;
+    if unsafe { RegisterHotKey(Some(hwnd), NOTCH_TOGGLE_HOTKEY_ID, mods, vk) }.is_ok() {
+        tracing::info!(hotkey = "ctrl+alt+n", "Registered Notch toggle/expand hotkey");
+        true
+    } else {
+        tracing::warn!(
+            hotkey = "ctrl+alt+n",
+            "Failed to register Notch toggle hotkey (Ctrl+Alt+N conflicted with another app)"
+        );
+        false
+    }
+}
+
+/// Dynamically registers `Ctrl + Alt + Left/Right` only while the notch is expanded,
+/// and `Esc` only while opened via `Ctrl + Alt + N` (when no inner editor owns focus).
+fn sync_dynamic_notch_hotkeys(hwnd: HWND, inner: &mut NotchWindowInner) {
+    let is_expanded = !inner.state.faulted
+        && inner.config.enabled
+        && !inner.state.overview_active
+        && matches!(
+            inner.state.mode,
+            NotchMode::MediaExpanded | NotchMode::LyricsSplit | NotchMode::AskGemini
+        );
+
+    if is_expanded && !inner.nav_hotkeys_registered {
+        let mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+        let left_ok =
+            unsafe { RegisterHotKey(Some(hwnd), NOTCH_NAV_LEFT_HOTKEY_ID, mods, VK_LEFT.0 as u32) }
+                .is_ok();
+        let right_ok = unsafe {
+            RegisterHotKey(Some(hwnd), NOTCH_NAV_RIGHT_HOTKEY_ID, mods, VK_RIGHT.0 as u32)
+        }
+        .is_ok();
+        inner.nav_hotkeys_registered = left_ok || right_ok;
+    } else if !is_expanded && inner.nav_hotkeys_registered {
+        let _ = unsafe { UnregisterHotKey(Some(hwnd), NOTCH_NAV_LEFT_HOTKEY_ID) };
+        let _ = unsafe { UnregisterHotKey(Some(hwnd), NOTCH_NAV_RIGHT_HOTKEY_ID) };
+        inner.nav_hotkeys_registered = false;
+    }
+
+    let inner_editor_active = inner.state.is_adding_task
+        || inner.state.notepad_editing
+        || inner.state.translate.editing;
+    let want_esc = is_expanded
+        && inner.opened_via_shortcut
+        && matches!(
+            inner.state.mode,
+            NotchMode::MediaExpanded | NotchMode::LyricsSplit
+        )
+        && !inner_editor_active;
+
+    if want_esc && !inner.shortcut_esc_hotkey_registered {
+        inner.shortcut_esc_hotkey_registered = unsafe {
+            RegisterHotKey(Some(hwnd), NOTCH_ESC_HOTKEY_ID, MOD_NOREPEAT, VK_ESCAPE.0 as u32)
+        }
+        .is_ok();
+    } else if !want_esc && inner.shortcut_esc_hotkey_registered {
+        let _ = unsafe { UnregisterHotKey(Some(hwnd), NOTCH_ESC_HOTKEY_ID) };
+        inner.shortcut_esc_hotkey_registered = false;
+    }
+}
+
+fn unregister_dynamic_notch_hotkeys(hwnd: HWND, inner: &mut NotchWindowInner) {
+    if inner.nav_hotkeys_registered {
+        let _ = unsafe { UnregisterHotKey(Some(hwnd), NOTCH_NAV_LEFT_HOTKEY_ID) };
+        let _ = unsafe { UnregisterHotKey(Some(hwnd), NOTCH_NAV_RIGHT_HOTKEY_ID) };
+        inner.nav_hotkeys_registered = false;
+    }
+    if inner.shortcut_esc_hotkey_registered {
+        let _ = unsafe { UnregisterHotKey(Some(hwnd), NOTCH_ESC_HOTKEY_ID) };
+        inner.shortcut_esc_hotkey_registered = false;
+    }
+}
+
+fn stop_shortcut_auto_close_timer(hwnd: HWND, inner: &mut NotchWindowInner) {
+    if inner.shortcut_auto_close_pending {
+        let _ = unsafe { KillTimer(Some(hwnd), SHORTCUT_AUTO_CLOSE_TIMER_ID) };
+        inner.shortcut_auto_close_pending = false;
+    }
+}
+
+fn reset_shortcut_auto_close_timer(hwnd: HWND, inner: &mut NotchWindowInner) {
+    if !inner.opened_via_shortcut
+        || inner.config.shortcut_auto_close_mode != ShortcutAutoCloseMode::AutoClose5s
+        || !matches!(
+            inner.state.mode,
+            NotchMode::MediaExpanded | NotchMode::LyricsSplit
+        )
+    {
+        stop_shortcut_auto_close_timer(hwnd, inner);
+        return;
+    }
+    let id = unsafe {
+        SetTimer(
+            Some(hwnd),
+            SHORTCUT_AUTO_CLOSE_TIMER_ID,
+            SHORTCUT_AUTO_CLOSE_MS,
+            None,
+        )
+    };
+    inner.shortcut_auto_close_pending = id != 0;
+}
+
+fn collapse_notch_from_shortcut(hwnd: HWND, inner: &mut NotchWindowInner) {
+    stop_shortcut_auto_close_timer(hwnd, inner);
+    stop_auto_collapse_timer(hwnd, inner);
+    stop_translate_caret_timer(hwnd, inner);
+    stop_chat_caret_timer(hwnd, inner);
+    inner.opened_via_shortcut = false;
+    if inner.state.is_adding_task {
+        inner.state.set_adding_task(false, &inner.config);
+    }
+    inner.state.notepad_editing = false;
+    inner.state.translate.editing = false;
+    if inner.focus_manager.is_active() {
+        inner.focus_manager.exit_active_mode(false);
+    }
+
+    // Prevent immediate hover-bounce if the cursor happens to be inside the notch.
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_ok()
+        && unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool()
+    {
+        let pill = inner
+            .state
+            .current_pill_rect(inner.width_px as f32, inner.dpi_scale);
+        if pill.contains_px(pt.x, pt.y) {
+            inner.state.suppress_hover_expand_until_leave = true;
+        }
+    }
+
+    let occlusion = detect_window_occlusion(
+        inner.target_monitor,
+        inner.config.compact_width,
+        inner.config.compact_height,
+        inner.dpi_scale,
+        inner.current_occlusion == WindowOcclusion::Maximized,
+    );
+    inner.current_occlusion = occlusion;
+    let hidden_behavior = inner.state.effective_hidden_behavior(occlusion, &inner.config);
+    inner.state.is_maximized_topbar = inner
+        .state
+        .should_force_non_floating_on_maximized(occlusion, hidden_behavior);
+    if let Some(behavior) = hidden_behavior {
+        inner.state.set_hidden_with_behavior(behavior, &inner.config);
+    } else {
+        let next = inner.state.resting_mode();
+        inner.state.set_mode(next, &inner.config);
+    }
+    sync_inner_window_region(hwnd, inner);
+    sync_anim_timer(hwnd, inner);
+    sync_lyrics_timer(hwnd, inner);
+}
+
+fn start_chat_caret_timer(hwnd: HWND, inner: &mut NotchWindowInner) {
+    if inner.chat_caret_timer_active {
+        return;
+    }
+    inner.chat_caret_timer_active = true;
+    let _ = unsafe { SetTimer(Some(hwnd), CHAT_CARET_TIMER_ID, CHAT_CARET_BLINK_MS, None) };
+}
+
+fn stop_chat_caret_timer(hwnd: HWND, inner: &mut NotchWindowInner) {
+    if !inner.chat_caret_timer_active {
+        return;
+    }
+    inner.chat_caret_timer_active = false;
+    let _ = unsafe { KillTimer(Some(hwnd), CHAT_CARET_TIMER_ID) };
+}
+
+fn dispatch_chat_turns(
+    inner: &mut NotchWindowInner,
+    request_id: u64,
+    turns: Vec<ChatTurnPayload>,
+) {
+    let api_key = inner.config.effective_gemini_api_key().unwrap_or_default();
+    let model = inner.config.effective_gemini_model().to_owned();
+    if let Some(ref req) = inner.chat_req {
+        req.request(ChatRequest {
+            request_id,
+            turns,
+            api_key,
+            model,
+        });
+    } else {
+        let _ = inner.state.chat.apply_update(
+            ChatUpdate {
+                request_id,
+                outcome: ChatOutcome::Error("Gemini chat worker is unavailable".to_owned()),
+            },
+            format_chat_timestamp_ampm(),
+        );
+    }
 }
 
 fn start_spotlight_caret_timer(hwnd: HWND, inner: &mut NotchWindowInner) {
@@ -2165,10 +3059,139 @@ fn stop_spotlight_caret_timer(hwnd: HWND, inner: &mut NotchWindowInner) {
     let _ = unsafe { KillTimer(Some(hwnd), SPOTLIGHT_CARET_TIMER_ID) };
 }
 
+fn start_translate_caret_timer(hwnd: HWND, inner: &mut NotchWindowInner) {
+    if inner.translate_caret_timer_active {
+        return;
+    }
+    inner.translate_caret_timer_active = true;
+    let _ = unsafe {
+        SetTimer(
+            Some(hwnd),
+            TRANSLATE_CARET_TIMER_ID,
+            TRANSLATE_CARET_BLINK_MS,
+            None,
+        )
+    };
+}
+
+fn stop_translate_caret_timer(hwnd: HWND, inner: &mut NotchWindowInner) {
+    if !inner.translate_caret_timer_active {
+        return;
+    }
+    inner.translate_caret_timer_active = false;
+    let _ = unsafe { KillTimer(Some(hwnd), TRANSLATE_CARET_TIMER_ID) };
+}
+
+fn exit_translate_editing(hwnd: HWND, inner: &mut NotchWindowInner, restore_previous: bool) {
+    stop_translate_caret_timer(hwnd, inner);
+    let was_editing = inner.state.translate.editing;
+    inner.state.translate.editing = false;
+    inner.state.translate.anchor_char_idx = None;
+    if was_editing && inner.focus_manager.is_active() {
+        inner.focus_manager.exit_active_mode(restore_previous);
+    }
+}
+
+fn stop_translate_debounce_timer(hwnd: HWND, inner: &mut NotchWindowInner) {
+    if inner.translate_debounce_pending {
+        inner.translate_debounce_pending = false;
+        let _ = unsafe { KillTimer(Some(hwnd), TRANSLATE_DEBOUNCE_TIMER_ID) };
+    }
+}
+
+fn schedule_translate_debounce(hwnd: HWND, inner: &mut NotchWindowInner) {
+    let next_id = inner.state.translate.next_request_id();
+    if let Some(ref req) = inner.translate_req {
+        req.cancel_pending(next_id);
+    }
+    if inner.state.translate.input_text.trim().is_empty() {
+        stop_translate_debounce_timer(hwnd, inner);
+        inner.state.translate.output_text.clear();
+        inner.state.translate.output_scroll_px = 0.0;
+        inner.state.translate.status = TranslateStatus::Idle;
+        sync_anim_timer(hwnd, inner);
+        return;
+    }
+    let timer_id = unsafe {
+        SetTimer(
+            Some(hwnd),
+            TRANSLATE_DEBOUNCE_TIMER_ID,
+            TRANSLATE_DEBOUNCE_MS,
+            None,
+        )
+    };
+    if timer_id != 0 {
+        inner.translate_debounce_pending = true;
+    } else {
+        trigger_translate_now(hwnd, inner);
+    }
+}
+
+fn trigger_translate_now(hwnd: HWND, inner: &mut NotchWindowInner) {
+    stop_translate_debounce_timer(hwnd, inner);
+    let next_id = inner.state.translate.next_request_id();
+
+    if inner.state.translate.input_text.trim().is_empty() {
+        if let Some(ref req) = inner.translate_req {
+            req.cancel_pending(next_id);
+        }
+        inner.state.translate.output_text.clear();
+        inner.state.translate.output_scroll_px = 0.0;
+        inner.state.translate.status = TranslateStatus::Idle;
+        sync_anim_timer(hwnd, inner);
+        return;
+    }
+
+    let source_lang = inner.state.translate.source_lang_name().to_owned();
+    let target_lang = inner.state.translate.target_lang_name().to_owned();
+    if source_lang != "Auto" && source_lang == target_lang {
+        if let Some(ref req) = inner.translate_req {
+            req.cancel_pending(next_id);
+        }
+        inner.state.translate.output_text = inner.state.translate.input_text.clone();
+        inner.state.translate.output_scroll_px = 0.0;
+        inner.state.translate.status = TranslateStatus::Ready;
+        sync_anim_timer(hwnd, inner);
+        return;
+    }
+
+    let Some(api_key) = inner.config.effective_gemini_api_key() else {
+        if let Some(ref req) = inner.translate_req {
+            req.cancel_pending(next_id);
+        }
+        inner.state.translate.status = TranslateStatus::Error(
+            "API key belum diatur — tambahkan di Settings → Integrations (disimpan lokal & private)."
+                .to_owned(),
+        );
+        sync_anim_timer(hwnd, inner);
+        return;
+    };
+
+    let model = inner.config.effective_gemini_model().to_owned();
+    inner.state.translate.status = TranslateStatus::Loading;
+    inner.state.translate.loading_phase = 0.0;
+    if let Some(ref req) = inner.translate_req {
+        req.request_translate(TranslateRequest {
+            request_id: next_id,
+            text: inner.state.translate.input_text.clone(),
+            source_lang,
+            target_lang,
+            api_key,
+            model,
+        });
+    } else {
+        inner.state.translate.status =
+            TranslateStatus::Error("Translation worker is unavailable".to_owned());
+    }
+    sync_anim_timer(hwnd, inner);
+}
+
 fn enter_spotlight_mode(hwnd: HWND, inner: &mut NotchWindowInner) {
     if inner.state.faulted || !inner.config.enabled {
         return;
     }
+    stop_translate_caret_timer(hwnd, inner);
+    stop_chat_caret_timer(hwnd, inner);
     if let Some(ref indexer) = inner.spotlight_indexer {
         inner.spotlight_entries = indexer.snapshot();
     }
@@ -2197,14 +3220,103 @@ fn exit_spotlight_mode(hwnd: HWND, inner: &mut NotchWindowInner, restore_previou
         inner.current_occlusion == WindowOcclusion::Maximized,
     );
     inner.current_occlusion = occlusion;
-    let hidden_behavior = resolve_occlusion_hidden_behavior(occlusion, &inner.config);
-    inner.state.is_maximized_topbar = hidden_behavior == Some(HiddenBehavior::PeekBar);
+    let hidden_behavior = inner.state.effective_hidden_behavior(occlusion, &inner.config);
+    inner.state.is_maximized_topbar = inner
+        .state
+        .should_force_non_floating_on_maximized(occlusion, hidden_behavior);
     if let Some(behavior) = hidden_behavior {
         inner.state.set_hidden_with_behavior(behavior, &inner.config);
     } else {
         let next = inner.state.resting_mode();
         inner.state.set_mode(next, &inner.config);
     }
+    sync_inner_window_region(hwnd, inner);
+    sync_anim_timer(hwnd, inner);
+    sync_lyrics_timer(hwnd, inner);
+}
+
+fn enter_ask_gemini_mode(hwnd: HWND, inner: &mut NotchWindowInner) {
+    if inner.state.faulted || !inner.config.enabled {
+        return;
+    }
+    stop_spotlight_caret_timer(hwnd, inner);
+    stop_translate_caret_timer(hwnd, inner);
+    stop_peek_reveal_timer(hwnd, inner);
+    stop_auto_collapse_timer(hwnd, inner);
+    inner.state.is_adding_task = false;
+    inner.state.notepad_editing = false;
+    inner.state.translate.editing = false;
+    inner.state.chat.caret_visible = true;
+    inner.state.chat.hovered_hit = None;
+    inner.state.set_mode(NotchMode::AskGemini, &inner.config);
+    sync_inner_window_region(hwnd, inner);
+    sync_anim_timer(hwnd, inner);
+    sync_lyrics_timer(hwnd, inner);
+    start_chat_caret_timer(hwnd, inner);
+    inner.focus_manager.enter_active_mode();
+}
+
+fn exit_ask_gemini_mode(hwnd: HWND, inner: &mut NotchWindowInner, restore_previous: bool) {
+    stop_chat_caret_timer(hwnd, inner);
+    inner.state.chat.hovered_hit = None;
+    inner.state.chat.anchor_char_idx = None;
+    inner.state.ask_gemini_back_hovered = false;
+    inner.focus_manager.exit_active_mode(restore_previous);
+    if inner.state.faulted || !inner.config.enabled {
+        return;
+    }
+
+    // If the cursor is still inside the panel/notch area when pressing Esc or `×`,
+    // suppress hover-expand until the cursor leaves so the collapse animation never bounces.
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_ok()
+        && unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool()
+    {
+        let pill = inner
+            .state
+            .current_pill_rect(inner.width_px as f32, inner.dpi_scale);
+        if pill.contains_px(pt.x, pt.y) {
+            inner.state.suppress_hover_expand_until_leave = true;
+        }
+    }
+
+    let occlusion = detect_window_occlusion(
+        inner.target_monitor,
+        inner.config.compact_width,
+        inner.config.compact_height,
+        inner.dpi_scale,
+        inner.current_occlusion == WindowOcclusion::Maximized,
+    );
+    inner.current_occlusion = occlusion;
+    let hidden_behavior = inner.state.effective_hidden_behavior(occlusion, &inner.config);
+    inner.state.is_maximized_topbar = inner
+        .state
+        .should_force_non_floating_on_maximized(occlusion, hidden_behavior);
+    if let Some(behavior) = hidden_behavior {
+        inner.state.set_hidden_with_behavior(behavior, &inner.config);
+    } else {
+        let next = inner.state.resting_mode();
+        inner.state.set_mode(next, &inner.config);
+    }
+    sync_inner_window_region(hwnd, inner);
+    sync_anim_timer(hwnd, inner);
+    sync_lyrics_timer(hwnd, inner);
+}
+
+/// Smoothly returns from `NotchMode::AskGemini` back to the active expanded notch tab,
+/// restoring `WS_EX_NOACTIVATE` without hard-cutting or stealing external focus.
+fn return_from_ask_gemini_to_notch(hwnd: HWND, inner: &mut NotchWindowInner) {
+    stop_chat_caret_timer(hwnd, inner);
+    stop_auto_collapse_timer(hwnd, inner);
+    inner.state.chat.hovered_hit = None;
+    inner.state.chat.anchor_char_idx = None;
+    inner.state.ask_gemini_back_hovered = false;
+    inner.focus_manager.exit_active_mode(false);
+    if inner.state.faulted || !inner.config.enabled {
+        return;
+    }
+    let next = inner.state.hover_expand_mode();
+    inner.state.set_mode(next, &inner.config);
     sync_inner_window_region(hwnd, inner);
     sync_anim_timer(hwnd, inner);
     sync_lyrics_timer(hwnd, inner);
@@ -2234,8 +3346,17 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     || (inner.raw_dpi_scale - mon.dpi_scale).abs() > 0.001;
                 let floating_changed = inner.config.floating_pill != new_cfg.floating_pill;
                 let was_enabled = inner.config.enabled;
+                let ics_url_prev = inner.config.effective_google_calendar_ics_url();
+                let ics_poll_prev = inner.config.effective_ics_poll_mins();
 
                 inner.config = new_cfg;
+                if let Some(ref ics_req) = inner.ics_req {
+                    let next_url = inner.config.effective_google_calendar_ics_url();
+                    let next_poll = inner.config.effective_ics_poll_mins();
+                    if next_url != ics_url_prev || next_poll != ics_poll_prev {
+                        ics_req.configure(next_url, next_poll);
+                    }
+                }
                 inner.state.floating_pill = inner.config.floating_pill;
                 if floating_changed {
                     inner.last_rgn_rect = None;
@@ -2255,6 +3376,9 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                 }
 
                 stop_auto_collapse_timer(hwnd, inner);
+                if inner.opened_via_shortcut {
+                    reset_shortcut_auto_close_timer(hwnd, inner);
+                }
 
                 if !inner.config.enabled {
                     if inner.focus_manager.is_active() {
@@ -2363,8 +3487,15 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
     match msg {
         WM_ERASEBKGND => LRESULT(1),
 
+        WM_PAINT => {
+            let _ = unsafe { ValidateRect(Some(hwnd), None) };
+            LRESULT(0)
+        }
+
         WM_POWERBROADCAST => {
-            if wparam.0 as u32 == PBT_APMPOWERSTATUSCHANGE {
+            let pbt = wparam.0 as u32;
+            if pbt == PBT_APMPOWERSTATUSCHANGE {
+                let mut show_hwnd = false;
                 let mut hide_hwnd = false;
                 let _ = with_window_inner(hwnd, |rc| {
                     let Ok(mut inner_guard) = rc.try_borrow_mut() else {
@@ -2375,7 +3506,16 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                         return;
                     }
 
-                    let changed = inner.state.update_battery(read_battery_snapshot());
+                    let snap = read_battery_snapshot();
+                    inner.state.low_battery_threshold_pct = read_low_battery_threshold_pct();
+                    let changed = inner.state.update_battery(snap);
+                    if let Some(evt) = inner.state.evaluate_battery_toast(snap) {
+                        if inner.state.show_battery_toast(evt, &inner.config) {
+                            inner.last_urgency_tick = Instant::now();
+                            show_hwnd = true;
+                            sync_inner_window_region(hwnd, inner);
+                        }
+                    }
                     inner.state.sync_compact_width(&inner.config);
                     sync_anim_timer(hwnd, inner);
                     if changed
@@ -2387,6 +3527,51 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                 });
                 if hide_hwnd {
                     let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+                } else if show_hwnd {
+                    let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+                    let _ = unsafe {
+                        SetWindowPos(
+                            hwnd,
+                            Some(HWND_TOPMOST),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        )
+                    };
+                }
+            } else if pbt == PBT_APMRESUMEAUTOMATIC || pbt == PBT_APMRESUMESUSPEND {
+                let mut show_hwnd = false;
+                let mut hide_hwnd = false;
+                let _ = with_window_inner(hwnd, |rc| {
+                    let Ok(mut inner_guard) = rc.try_borrow_mut() else {
+                        return;
+                    };
+                    let inner = &mut *inner_guard;
+                    if inner.state.faulted || !inner.config.enabled {
+                        return;
+                    }
+                    if let Some(ref ics_req) = inner.ics_req {
+                        ics_req.refresh_now();
+                    }
+                    inner.last_urgency_tick = Instant::now();
+                    if inner
+                        .state
+                        .try_trigger_startup_or_wake_peek(Instant::now(), &inner.config)
+                    {
+                        show_hwnd = true;
+                        sync_inner_window_region(hwnd, inner);
+                        sync_anim_timer(hwnd, inner);
+                        if inner.timer_interval_ms.is_none() {
+                            hide_hwnd = render_now_or_fault(hwnd, inner);
+                        }
+                    }
+                });
+                if hide_hwnd {
+                    let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+                } else if show_hwnd {
+                    let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
                 }
             }
             LRESULT(1)
@@ -2439,6 +3624,155 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                 }
                 return LRESULT(0);
             }
+            if wparam.0 as i32 == ASK_GEMINI_HOTKEY_ID {
+                let mut should_show = false;
+                let _ = with_window_inner(hwnd, |rc| {
+                    let Ok(mut inner_guard) = rc.try_borrow_mut() else {
+                        return;
+                    };
+                    let inner = &mut *inner_guard;
+                    if inner.state.faulted
+                        || !inner.config.enabled
+                        || inner.state.overview_active
+                    {
+                        return;
+                    }
+                    if inner.state.mode == NotchMode::AskGemini {
+                        exit_ask_gemini_mode(hwnd, inner, true);
+                    } else {
+                        should_show = true;
+                        enter_ask_gemini_mode(hwnd, inner);
+                    }
+                });
+                if should_show {
+                    let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+                    let _ = with_window_inner(hwnd, |rc| {
+                        if let Ok(mut inner) = rc.try_borrow_mut() {
+                            inner.focus_manager.enter_active_mode();
+                        }
+                    });
+                }
+                return LRESULT(0);
+            }
+            if wparam.0 as i32 == NOTCH_TOGGLE_HOTKEY_ID {
+                let mut should_show = false;
+                let _ = with_window_inner(hwnd, |rc| {
+                    let Ok(mut inner_guard) = rc.try_borrow_mut() else {
+                        return;
+                    };
+                    let inner = &mut *inner_guard;
+                    if inner.state.faulted
+                        || !inner.config.enabled
+                        || inner.state.overview_active
+                    {
+                        return;
+                    }
+                    if matches!(
+                        inner.state.mode,
+                        NotchMode::MediaExpanded | NotchMode::LyricsSplit
+                    ) {
+                        collapse_notch_from_shortcut(hwnd, inner);
+                    } else if inner.state.mode == NotchMode::AskGemini {
+                        exit_ask_gemini_mode(hwnd, inner, true);
+                    } else {
+                        should_show = true;
+                        stop_auto_collapse_timer(hwnd, inner);
+                if inner.opened_via_shortcut {
+                    reset_shortcut_auto_close_timer(hwnd, inner);
+                }
+                        stop_peek_reveal_timer(hwnd, inner);
+                        inner.state.suppress_hover_expand_until_leave = false;
+                        inner.opened_via_shortcut = true;
+                        let next = inner.state.hover_expand_mode();
+                        inner.state.set_mode(next, &inner.config);
+                        reset_shortcut_auto_close_timer(hwnd, inner);
+                        sync_inner_window_region(hwnd, inner);
+                        sync_anim_timer(hwnd, inner);
+                        sync_lyrics_timer(hwnd, inner);
+                    }
+                });
+                if should_show {
+                    let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+                }
+                return LRESULT(0);
+            }
+            if wparam.0 as i32 == NOTCH_NAV_LEFT_HOTKEY_ID
+                || wparam.0 as i32 == NOTCH_NAV_RIGHT_HOTKEY_ID
+            {
+                let go_right = wparam.0 as i32 == NOTCH_NAV_RIGHT_HOTKEY_ID;
+                let _ = with_window_inner(hwnd, |rc| {
+                    let Ok(mut inner_guard) = rc.try_borrow_mut() else {
+                        return;
+                    };
+                    let inner = &mut *inner_guard;
+                    if inner.state.faulted
+                        || !inner.config.enabled
+                        || inner.state.overview_active
+                    {
+                        return;
+                    }
+                    if inner.state.mode == NotchMode::AskGemini {
+                        if !go_right {
+                            return_from_ask_gemini_to_notch(hwnd, inner);
+                            reset_shortcut_auto_close_timer(hwnd, inner);
+                        }
+                        return;
+                    }
+                    if !matches!(
+                        inner.state.mode,
+                        NotchMode::MediaExpanded | NotchMode::LyricsSplit
+                    ) {
+                        return;
+                    }
+                    if inner.state.is_adding_task {
+                        inner.state.set_adding_task(false, &inner.config);
+                        inner.focus_manager.exit_active_mode(false);
+                    }
+                    if inner.state.notepad_editing {
+                        inner.state.notepad_editing = false;
+                        inner.focus_manager.exit_active_mode(false);
+                    }
+                    if inner.state.translate.editing {
+                        exit_translate_editing(hwnd, inner, false);
+                    }
+                    if go_right {
+                        inner.state.next_slide(&inner.config);
+                    } else {
+                        inner.state.prev_slide(&inner.config);
+                    }
+                    if inner.state.active_slide == NotchSlide::Clipboard {
+                        refresh_clipboard_history(inner);
+                    }
+                    stop_auto_collapse_timer(hwnd, inner);
+                if inner.opened_via_shortcut {
+                    reset_shortcut_auto_close_timer(hwnd, inner);
+                }
+                    reset_shortcut_auto_close_timer(hwnd, inner);
+                    sync_inner_window_region(hwnd, inner);
+                    sync_anim_timer(hwnd, inner);
+                    sync_lyrics_timer(hwnd, inner);
+                });
+                return LRESULT(0);
+            }
+            if wparam.0 as i32 == NOTCH_ESC_HOTKEY_ID {
+                let _ = with_window_inner(hwnd, |rc| {
+                    let Ok(mut inner_guard) = rc.try_borrow_mut() else {
+                        return;
+                    };
+                    let inner = &mut *inner_guard;
+                    if inner.state.faulted
+                        || !inner.config.enabled
+                        || !matches!(
+                            inner.state.mode,
+                            NotchMode::MediaExpanded | NotchMode::LyricsSplit
+                        )
+                    {
+                        return;
+                    }
+                    collapse_notch_from_shortcut(hwnd, inner);
+                });
+                return LRESULT(0);
+            }
             LRESULT(0)
         }
 
@@ -2454,6 +3788,17 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     return;
                 }
                 let vk = wparam.0 as u16;
+                if vk == VK_ESCAPE.0
+                    && inner.state.mode == NotchMode::MediaExpanded
+                    && inner.state.active_slide == NotchSlide::Translate
+                    && inner.state.translate.open_dropdown.is_some()
+                {
+                    inner.state.translate.close_dropdown();
+                    if inner.timer_interval_ms.is_none() {
+                        hide_hwnd = render_now_or_fault(hwnd, inner);
+                    }
+                    return;
+                }
                 if inner.state.mode == NotchMode::MediaExpanded
                     && inner.state.active_slide == NotchSlide::Tasks
                     && inner.state.is_adding_task
@@ -2510,6 +3855,209 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                         if inner.timer_interval_ms.is_none() {
                             hide_hwnd = render_now_or_fault(hwnd, inner);
                         }
+                    }
+                    return;
+                }
+                // Translate slide: full keyboard shortcuts, caret navigation, clipboard, and undo/redo.
+                if inner.state.mode == NotchMode::MediaExpanded
+                    && inner.state.active_slide == NotchSlide::Translate
+                    && inner.state.translate.editing
+                {
+                    let ctrl_down =
+                        (unsafe { GetKeyState(VK_CONTROL.0 as i32) } as u16 & 0x8000) != 0;
+                    let shift_down =
+                        (unsafe { GetKeyState(VK_SHIFT.0 as i32) } as u16 & 0x8000) != 0;
+                    let alt_down =
+                        (unsafe { GetKeyState(VK_MENU.0 as i32) } as u16 & 0x8000) != 0;
+                    let ctrl_only = ctrl_down && !alt_down;
+                    let mut needs_paint = false;
+
+                    if vk == VK_ESCAPE.0 {
+                        exit_translate_editing(hwnd, inner, true);
+                        sync_anim_timer(hwnd, inner);
+                        needs_paint = true;
+                    } else if ctrl_only && vk == VK_Z.0 {
+                        let changed = if shift_down {
+                            inner.state.translate.redo()
+                        } else {
+                            inner.state.translate.undo()
+                        };
+                        if changed {
+                            schedule_translate_debounce(hwnd, inner);
+                        }
+                        needs_paint = true;
+                    } else if ctrl_only && vk == VK_Y.0 {
+                        if inner.state.translate.redo() {
+                            schedule_translate_debounce(hwnd, inner);
+                        }
+                        needs_paint = true;
+                    } else if ctrl_only && vk == VK_A.0 {
+                        inner.state.translate.select_all();
+                        needs_paint = true;
+                    } else if ctrl_only && vk == VK_C.0 {
+                        let text = inner.state.translate.selected_or_all_text().to_owned();
+                        if !text.is_empty() {
+                            let _ = copy_text_to_clipboard(&text);
+                        }
+                    } else if ctrl_only && vk == VK_X.0 {
+                        let text = inner.state.translate.selected_or_all_text().to_owned();
+                        if !text.is_empty() && copy_text_to_clipboard(&text) {
+                            if inner.state.translate.selected_char_range().is_none() {
+                                inner.state.translate.select_all();
+                            }
+                            if inner.state.translate.delete_selected_range() {
+                                schedule_translate_debounce(hwnd, inner);
+                                needs_paint = true;
+                            }
+                        }
+                    } else if ctrl_only && vk == VK_V.0 {
+                        if let Some(clip) = read_clipboard_text() {
+                            if inner.state.translate.paste_text(&clip) {
+                                schedule_translate_debounce(hwnd, inner);
+                                needs_paint = true;
+                            }
+                        }
+                    } else if vk == VK_RETURN.0 {
+                        if ctrl_only {
+                            trigger_translate_now(hwnd, inner);
+                            needs_paint = true;
+                        } else if inner.state.translate.insert_char('\n') {
+                            schedule_translate_debounce(hwnd, inner);
+                            needs_paint = true;
+                        }
+                    } else if vk == VK_BACK.0 {
+                        if inner.state.translate.backspace(ctrl_only) {
+                            schedule_translate_debounce(hwnd, inner);
+                            needs_paint = true;
+                        }
+                    } else if vk == VK_DELETE.0 {
+                        if inner.state.translate.delete_forward(ctrl_only) {
+                            schedule_translate_debounce(hwnd, inner);
+                            needs_paint = true;
+                        }
+                    } else if vk == VK_LEFT.0 {
+                        inner
+                            .state
+                            .translate
+                            .move_cursor_horizontal(-1, shift_down, ctrl_only);
+                        needs_paint = true;
+                    } else if vk == VK_RIGHT.0 {
+                        inner
+                            .state
+                            .translate
+                            .move_cursor_horizontal(1, shift_down, ctrl_only);
+                        needs_paint = true;
+                    } else if vk == VK_HOME.0 {
+                        inner.state.translate.move_cursor_home(shift_down);
+                        needs_paint = true;
+                    } else if vk == VK_END.0 {
+                        inner.state.translate.move_cursor_end(shift_down);
+                        needs_paint = true;
+                    }
+
+                    if needs_paint && inner.timer_interval_ms.is_none() {
+                        hide_hwnd = render_now_or_fault(hwnd, inner);
+                    }
+                    return;
+                }
+                if inner.state.mode == NotchMode::AskGemini {
+                    let ctrl_down =
+                        (unsafe { GetKeyState(VK_CONTROL.0 as i32) } as u16 & 0x8000) != 0;
+                    let shift_down =
+                        (unsafe { GetKeyState(VK_SHIFT.0 as i32) } as u16 & 0x8000) != 0;
+                    let alt_down =
+                        (unsafe { GetKeyState(VK_MENU.0 as i32) } as u16 & 0x8000) != 0;
+                    let ctrl_only = ctrl_down && !alt_down;
+                    let mut needs_paint = false;
+
+                    if vk == VK_ESCAPE.0 {
+                        exit_ask_gemini_mode(hwnd, inner, true);
+                        return;
+                    } else if vk == VK_RETURN.0 {
+                        if shift_down {
+                            if inner.state.chat.insert_newline() {
+                                inner.state.sync_ask_gemini_height();
+                                sync_inner_window_region(hwnd, inner);
+                                sync_anim_timer(hwnd, inner);
+                                needs_paint = true;
+                            }
+                        } else if let Some((req_id, turns)) =
+                            inner.state.chat.submit_prompt(format_chat_timestamp_ampm())
+                        {
+                            dispatch_chat_turns(inner, req_id, turns);
+                            inner.state.sync_ask_gemini_height();
+                            sync_inner_window_region(hwnd, inner);
+                            sync_anim_timer(hwnd, inner);
+                            needs_paint = true;
+                        }
+                    } else if ctrl_only && vk == VK_A.0 {
+                        inner.state.chat.select_all();
+                        needs_paint = true;
+                    } else if ctrl_only && vk == VK_C.0 {
+                        let text = inner
+                            .state
+                            .chat
+                            .selected_text()
+                            .unwrap_or_else(|| inner.state.chat.input_text.clone());
+                        if !text.is_empty() {
+                            let _ = copy_text_to_clipboard(&text);
+                        }
+                    } else if ctrl_only && vk == VK_X.0 {
+                        let text = inner
+                            .state
+                            .chat
+                            .selected_text()
+                            .unwrap_or_else(|| inner.state.chat.input_text.clone());
+                        if !text.is_empty() && copy_text_to_clipboard(&text) {
+                            if inner.state.chat.selected_char_range().is_none() {
+                                inner.state.chat.select_all();
+                            }
+                            if inner.state.chat.backspace(false) {
+                                inner.state.sync_ask_gemini_height();
+                                sync_inner_window_region(hwnd, inner);
+                                sync_anim_timer(hwnd, inner);
+                                needs_paint = true;
+                            }
+                        }
+                    } else if ctrl_only && vk == VK_V.0 {
+                        if let Some(clip) = read_clipboard_text() {
+                            if inner.state.chat.paste_text(&clip) {
+                                inner.state.sync_ask_gemini_height();
+                                sync_inner_window_region(hwnd, inner);
+                                sync_anim_timer(hwnd, inner);
+                                needs_paint = true;
+                            }
+                        }
+                    } else if vk == VK_BACK.0 {
+                        if inner.state.chat.backspace(ctrl_only) {
+                            inner.state.sync_ask_gemini_height();
+                            sync_inner_window_region(hwnd, inner);
+                            sync_anim_timer(hwnd, inner);
+                            needs_paint = true;
+                        }
+                    } else if vk == VK_DELETE.0 {
+                        if inner.state.chat.delete_forward(ctrl_only) {
+                            inner.state.sync_ask_gemini_height();
+                            sync_inner_window_region(hwnd, inner);
+                            sync_anim_timer(hwnd, inner);
+                            needs_paint = true;
+                        }
+                    } else if vk == VK_LEFT.0 {
+                        inner.state.chat.move_left(ctrl_only, shift_down);
+                        needs_paint = true;
+                    } else if vk == VK_RIGHT.0 {
+                        inner.state.chat.move_right(ctrl_only, shift_down);
+                        needs_paint = true;
+                    } else if vk == VK_HOME.0 {
+                        inner.state.chat.move_home(shift_down);
+                        needs_paint = true;
+                    } else if vk == VK_END.0 {
+                        inner.state.chat.move_end(shift_down);
+                        needs_paint = true;
+                    }
+
+                    if needs_paint && inner.timer_interval_ms.is_none() {
+                        hide_hwnd = render_now_or_fault(hwnd, inner);
                     }
                     return;
                 }
@@ -2602,11 +4150,53 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     && inner.state.active_slide == NotchSlide::Notepad
                     && inner.state.notepad_editing
                 {
-                    if code >= 0x20 {
+                    if code >= 0x20 && code != 0x7F {
                         if let Some(ch) = char::from_u32(code) {
                             inner.state.notepad_push_char(ch);
                             if inner.timer_interval_ms.is_none() {
                                 hide_hwnd = render_now_or_fault(hwnd, inner);
+                            }
+                        }
+                    }
+                    return;
+                }
+                // Translate slide: insert printable Unicode characters (suppressing Ctrl+* control codes, preserving AltGr).
+                if inner.state.mode == NotchMode::MediaExpanded
+                    && inner.state.active_slide == NotchSlide::Translate
+                    && inner.state.translate.editing
+                {
+                    let ctrl_down =
+                        (unsafe { GetKeyState(VK_CONTROL.0 as i32) } as u16 & 0x8000) != 0;
+                    let alt_down =
+                        (unsafe { GetKeyState(VK_MENU.0 as i32) } as u16 & 0x8000) != 0;
+                    let ctrl_only = ctrl_down && !alt_down;
+                    if !ctrl_only && code >= 0x20 && code != 0x7F {
+                        if let Some(ch) = char::from_u32(code) {
+                            if inner.state.translate.insert_char(ch) {
+                                schedule_translate_debounce(hwnd, inner);
+                                if inner.timer_interval_ms.is_none() {
+                                    hide_hwnd = render_now_or_fault(hwnd, inner);
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+                if inner.state.mode == NotchMode::AskGemini {
+                    let ctrl_down =
+                        (unsafe { GetKeyState(VK_CONTROL.0 as i32) } as u16 & 0x8000) != 0;
+                    let alt_down =
+                        (unsafe { GetKeyState(VK_MENU.0 as i32) } as u16 & 0x8000) != 0;
+                    let ctrl_only = ctrl_down && !alt_down;
+                    if !ctrl_only && code >= 0x20 && code != 0x7F {
+                        if let Some(ch) = char::from_u32(code) {
+                            if inner.state.chat.insert_char(ch) {
+                                inner.state.sync_ask_gemini_height();
+                                sync_inner_window_region(hwnd, inner);
+                                sync_anim_timer(hwnd, inner);
+                                if inner.timer_interval_ms.is_none() {
+                                    hide_hwnd = render_now_or_fault(hwnd, inner);
+                                }
                             }
                         }
                     }
@@ -2656,6 +4246,9 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                         if inner.state.mode == NotchMode::Spotlight {
                             // User clicked outside the notch; do NOT pull focus back (`restore_previous = false`).
                             exit_spotlight_mode(hwnd, inner, false);
+                        } else if inner.state.mode == NotchMode::AskGemini {
+                            // User clicked outside the Ask Gemini panel; close cleanly without stealing focus.
+                            exit_ask_gemini_mode(hwnd, inner, false);
                         } else if inner.state.is_adding_task {
                             inner.state.set_adding_task(false, &inner.config);
                             inner.focus_manager.exit_active_mode(false);
@@ -2664,6 +4257,32 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                             inner.state.notepad_editing = false;
                             inner.focus_manager.exit_active_mode(false);
                             sync_anim_timer(hwnd, inner);
+                        } else if inner.state.translate.editing {
+                            exit_translate_editing(hwnd, inner, false);
+                            let mut pt = POINT::default();
+                            let cursor_inside = unsafe { GetCursorPos(&mut pt) }.is_ok()
+                                && unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool()
+                                && inner
+                                    .state
+                                    .hover_hit_rect(inner.width_px as f32, inner.dpi_scale)
+                                    .contains_px(pt.x, pt.y);
+                            if !cursor_inside {
+                                if NotchState::collapse_delay_ms(&inner.config).is_none() {
+                                    stop_auto_collapse_timer(hwnd, inner);
+                if inner.opened_via_shortcut {
+                    reset_shortcut_auto_close_timer(hwnd, inner);
+                }
+                                    inner
+                                        .state
+                                        .on_mouse_leave(&inner.config, inner.current_occlusion);
+                                } else {
+                                    start_auto_collapse_timer(hwnd, inner);
+                                }
+                            }
+                            sync_anim_timer(hwnd, inner);
+                            if inner.timer_interval_ms.is_none() {
+                                let _ = render_now_or_fault(hwnd, inner);
+                            }
                         }
                     }
                 });
@@ -2777,6 +4396,18 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                 }
 
                 stop_auto_collapse_timer(hwnd, inner);
+                if inner.opened_via_shortcut {
+                    reset_shortcut_auto_close_timer(hwnd, inner);
+                }
+
+                if matches!(
+                    inner.state.mode,
+                    NotchMode::MediaExpanded | NotchMode::LyricsSplit | NotchMode::AskGemini
+                ) && !inner.state.expanded_hovered
+                {
+                    inner.state.expanded_hovered = true;
+                    sync_anim_timer(hwnd, inner);
+                }
 
                 if inner.state.mode == NotchMode::Hidden {
                     // In PeekBar or InvisibleHoverable mode, arm the 250ms hover-to-reveal delay.
@@ -2784,8 +4415,59 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                 } else if matches!(inner.state.mode, NotchMode::Compact | NotchMode::LyricsSingle) {
                     if inner.config.expand_on_hover && !inner.state.suppress_hover_expand_until_leave {
                         inner.state.on_hover_enter(&inner.config);
+                        sync_inner_window_region(hwnd, inner);
                         sync_anim_timer(hwnd, inner);
                         sync_lyrics_timer(hwnd, inner);
+                    }
+                } else if inner.state.mode == NotchMode::WhatsAppToast {
+                    let hovered = inner
+                        .state
+                        .hover_hit_rect(inner.width_px as f32, inner.dpi_scale)
+                        .contains_px(client_x, client_y);
+                    if hovered != inner.state.whatsapp_toast_hovered {
+                        inner.state.whatsapp_toast_hovered = hovered;
+                        if inner.timer_interval_ms.is_none() {
+                            hide_hwnd = render_now_or_fault(hwnd, inner);
+                        }
+                    }
+                } else if inner.state.mode == NotchMode::UrgencyPeek {
+                    let pill = inner
+                        .state
+                        .current_pill_rect(inner.width_px as f32, inner.dpi_scale);
+                    let layout = UrgencyPeekLayout::compute(pill, &inner.state, inner.dpi_scale);
+                    let hit = layout.hit_test(pill, client_x, client_y);
+                    let link_hover = hit == Some(UrgencyPeekHit::OpenGoogleTasks);
+                    if hit != inner.state.hovered_peek_hit
+                        || link_hover != inner.state.google_tasks_link_hovered
+                    {
+                        inner.state.hovered_peek_hit = hit;
+                        inner.state.google_tasks_link_hovered = link_hover;
+                        if inner.timer_interval_ms.is_none() {
+                            hide_hwnd = render_now_or_fault(hwnd, inner);
+                        }
+                    }
+                } else if inner.state.mode == NotchMode::AskGemini {
+                    let pill = inner
+                        .state
+                        .current_pill_rect(inner.width_px as f32, inner.dpi_scale);
+                    let layout = AskGeminiLayout::compute(pill, &inner.state, inner.dpi_scale);
+                    let back_hovered = layout.back_btn_rect.contains_px(client_x, client_y);
+                    let hit = if back_hovered {
+                        None
+                    } else {
+                        inner
+                            .renderer
+                            .hit_test_chat_action(client_x, client_y)
+                            .or_else(|| layout.hit_test_chrome(client_x, client_y))
+                    };
+                    if hit != inner.state.chat.hovered_hit
+                        || back_hovered != inner.state.ask_gemini_back_hovered
+                    {
+                        inner.state.chat.hovered_hit = hit;
+                        inner.state.ask_gemini_back_hovered = back_hovered;
+                        if inner.timer_interval_ms.is_none() {
+                            hide_hwnd = render_now_or_fault(hwnd, inner);
+                        }
                     }
                 } else if inner.state.mode == NotchMode::Spotlight {
                     let hovered = inner.state.hit_test_spotlight_row(
@@ -2841,13 +4523,31 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                                 .state
                                 .seek_layout(inner.width_px as f32, inner.dpi_scale)
                                 .is_some_and(|l| l.seek_hit_rect.contains_px(client_x, client_y));
-                        let cal_toggle_hover = !is_media_slide
-                            && inner.state.active_slide == NotchSlide::Tasks
-                            && slide_nav_hover.is_none()
-                            && TasksPaneLayout::compute(pill, &inner.state, inner.dpi_scale)
-                                .calendar_icon_rect
-                                .contains_px(client_x, client_y);
-                        let (timer_hover, clip_hover, file_hover, note_hover) = if slide_nav_hover.is_none() {
+                        let (cal_toggle_hover, gcal_link_hover, gtasks_link_hover) =
+                            if !is_media_slide
+                                && inner.state.active_slide == NotchSlide::Tasks
+                                && slide_nav_hover.is_none()
+                            {
+                                let tlayout =
+                                    TasksPaneLayout::compute(pill, &inner.state, inner.dpi_scale);
+                                (
+                                    tlayout.calendar_icon_rect.contains_px(client_x, client_y),
+                                    tlayout.gcal_link_rect.contains_px(client_x, client_y),
+                                    tlayout
+                                        .google_tasks_link_rect
+                                        .is_some_and(|r| r.contains_px(client_x, client_y)),
+                                )
+                            } else {
+                                (false, false, false)
+                            };
+                        let (
+                            timer_hover,
+                            clip_hover,
+                            file_hover,
+                            note_hover,
+                            translate_hover,
+                            screen_time_hover,
+                        ) = if slide_nav_hover.is_none() {
                             match inner.state.active_slide {
                                 NotchSlide::Timer => (
                                     TimerPaneLayout::compute(pill, inner.dpi_scale)
@@ -2855,6 +4555,8 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                                     None,
                                     None,
                                     false,
+                                    None,
+                                    None,
                                 ),
                                 NotchSlide::Clipboard => {
                                     let layout = ClipboardPaneLayout::compute(
@@ -2867,6 +4569,8 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                                         layout.hit_test_row(client_x, client_y),
                                         layout.hit_test_file_row(client_x, client_y),
                                         false,
+                                        None,
+                                        None,
                                     )
                                 }
                                 NotchSlide::Notepad => (
@@ -2876,29 +4580,82 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                                     NotepadPaneLayout::compute(pill, inner.dpi_scale)
                                         .body_rect
                                         .contains_px(client_x, client_y),
+                                    None,
+                                    None,
                                 ),
-                                _ => (None, None, None, false),
+                                NotchSlide::Translate => {
+                                    let tlayout =
+                                        TranslatePaneLayout::compute(pill, inner.dpi_scale);
+                                    if inner.state.translate.open_dropdown.is_some() {
+                                        let dd_hover = tlayout.hit_test_dropdown(
+                                            pill,
+                                            &inner.state.translate,
+                                            inner.dpi_scale,
+                                            client_x,
+                                            client_y,
+                                        );
+                                        if dd_hover != inner.state.translate.dropdown_hovered_idx {
+                                            inner.state.translate.dropdown_hovered_idx = dd_hover;
+                                            if inner.timer_interval_ms.is_none() {
+                                                hide_hwnd = render_now_or_fault(hwnd, inner);
+                                            }
+                                        }
+                                        (None, None, None, false, None, None)
+                                    } else {
+                                        (
+                                            None,
+                                            None,
+                                            None,
+                                            false,
+                                            tlayout.hit_test(client_x, client_y),
+                                            None,
+                                        )
+                                    }
+                                }
+                                NotchSlide::ScreenTime => (
+                                    None,
+                                    None,
+                                    None,
+                                    false,
+                                    None,
+                                    ScreenTimePaneLayout::compute(pill, inner.dpi_scale)
+                                        .hit_test(client_x, client_y),
+                                ),
+                                _ => (None, None, None, false, None, None),
                             }
                         } else {
-                            (None, None, None, false)
+                            (None, None, None, false, None, None)
                         };
+                        let search_corner_hovered =
+                            crate::notch::state::spotlight_corner_btn_rect(pill, inner.dpi_scale)
+                                .contains_px(client_x, client_y);
                         if hovered != inner.state.hovered_button
                             || seek_hover != inner.state.seek_hover
                             || slide_nav_hover != inner.state.hovered_slide_nav
                             || cal_toggle_hover != inner.state.calendar_toggle_hovered
+                            || gcal_link_hover != inner.state.gcal_header_link_hovered
+                            || gtasks_link_hover != inner.state.google_tasks_link_hovered
                             || timer_hover != inner.state.hovered_timer_btn
                             || clip_hover != inner.state.clipboard_hovered
                             || file_hover != inner.state.file_shelf_hovered
                             || note_hover != inner.state.notepad_body_hovered
+                            || translate_hover != inner.state.translate.hovered_hit
+                            || screen_time_hover != inner.state.hovered_screen_time_hit
+                            || search_corner_hovered != inner.state.spotlight_corner_hovered
                         {
                             inner.state.hovered_button = hovered;
                             inner.state.seek_hover = seek_hover;
                             inner.state.hovered_slide_nav = slide_nav_hover;
                             inner.state.calendar_toggle_hovered = cal_toggle_hover;
+                            inner.state.gcal_header_link_hovered = gcal_link_hover;
+                            inner.state.google_tasks_link_hovered = gtasks_link_hover;
                             inner.state.hovered_timer_btn = timer_hover;
                             inner.state.clipboard_hovered = clip_hover;
                             inner.state.file_shelf_hovered = file_hover;
                             inner.state.notepad_body_hovered = note_hover;
+                            inner.state.translate.hovered_hit = translate_hover;
+                            inner.state.hovered_screen_time_hit = screen_time_hover;
+                            inner.state.spotlight_corner_hovered = search_corner_hovered;
                             if inner.timer_interval_ms.is_none() {
                                 hide_hwnd = render_now_or_fault(hwnd, inner);
                             }
@@ -2923,29 +4680,52 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                 inner.state.hovered_button = None;
                 stop_peek_reveal_timer(hwnd, inner);
 
-                if inner.state.is_seeking || inner.state.is_adding_task || inner.state.notepad_editing
+                if inner.state.is_seeking
+                    || inner.state.is_adding_task
+                    || inner.state.notepad_editing
+                    || inner.state.translate.editing
                 {
-                    // Keep notch open while the user is dragging the seek bar or typing a task/note.
+                    inner.state.translate.hovered_hit = None;
+                    // Keep notch open while the user is dragging the seek bar or typing in Tasks/Notepad/Translate.
                     return;
                 }
                 inner.state.seek_hover = false;
                 inner.state.hovered_slide_nav = None;
                 inner.state.calendar_toggle_hovered = false;
+                inner.state.gcal_header_link_hovered = false;
+                inner.state.google_tasks_link_hovered = false;
+                inner.state.hovered_peek_hit = None;
                 inner.state.hovered_timer_btn = None;
                 inner.state.clipboard_hovered = None;
                 inner.state.file_shelf_hovered = None;
                 inner.state.notepad_body_hovered = false;
+                inner.state.translate.hovered_hit = None;
+                inner.state.hovered_screen_time_hit = None;
+                inner.state.chat.hovered_hit = None;
+                inner.state.ask_gemini_back_hovered = false;
+                inner.state.spotlight_corner_hovered = false;
+                if inner.state.expanded_hovered {
+                    inner.state.expanded_hovered = false;
+                    sync_anim_timer(hwnd, inner);
+                }
+                if inner.state.whatsapp_toast_hovered {
+                    inner.state.whatsapp_toast_hovered = false;
+                    if inner.timer_interval_ms.is_none() {
+                        let _ = render_now_or_fault(hwnd, inner);
+                    }
+                }
 
                 if inner.state.faulted || !inner.config.enabled {
                     return;
                 }
 
-                // Keep the File Shelf visible briefly after a successful drop so the
-                // confirmation and newly added paths remain visible while the pointer leaves.
-                if inner
-                    .state
-                    .drag_drop_hold_until
-                    .is_some_and(|until| Instant::now() < until)
+                // Keep the File Shelf open while an OLE file drag is hovering over the notch,
+                // or briefly after a successful drop so confirmation remains visible.
+                if inner.state.drag_hover_active
+                    || inner
+                        .state
+                        .drag_drop_hold_until
+                        .is_some_and(|until| Instant::now() < until)
                 {
                     return;
                 }
@@ -2972,12 +4752,22 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     inner.state.mode,
                     NotchMode::MediaExpanded | NotchMode::LyricsSplit
                 ) {
+                    if inner.opened_via_shortcut
+                        && inner.config.shortcut_auto_close_mode == ShortcutAutoCloseMode::EscOnly
+                    {
+                        // In `esc_only` mode after Ctrl+Alt+N, ignore mouse-leave auto-collapse.
+                        return;
+                    }
                     // `0` ms (`Instant`) collapses immediately; positive delays arm `AUTO_COLLAPSE_TIMER_ID`.
                     if NotchState::collapse_delay_ms(&inner.config).is_none() {
                         stop_auto_collapse_timer(hwnd, inner);
+                if inner.opened_via_shortcut {
+                    reset_shortcut_auto_close_timer(hwnd, inner);
+                }
                         inner
                             .state
                             .on_mouse_leave(&inner.config, inner.current_occlusion);
+                        sync_inner_window_region(hwnd, inner);
                         sync_anim_timer(hwnd, inner);
                         sync_lyrics_timer(hwnd, inner);
                     } else {
@@ -2996,13 +4786,19 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                         return;
                     };
                     let inner = &mut *inner_guard;
-                    if inner.state.faulted
-                        || !inner.config.enabled
-                        || !matches!(
-                            inner.state.mode,
-                            NotchMode::MediaExpanded | NotchMode::LyricsSplit
-                        )
-                    {
+                    if inner.state.faulted || !inner.config.enabled {
+                        return;
+                    }
+                    if inner.state.mode == NotchMode::AskGemini {
+                        if delta < 0 {
+                            return_from_ask_gemini_to_notch(hwnd, inner);
+                        }
+                        return;
+                    }
+                    if !matches!(
+                        inner.state.mode,
+                        NotchMode::MediaExpanded | NotchMode::LyricsSplit
+                    ) {
                         return;
                     }
                     if inner.state.is_adding_task {
@@ -3011,6 +4807,9 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     if inner.state.notepad_editing {
                         inner.state.notepad_editing = false;
                         inner.focus_manager.exit_active_mode(true);
+                    }
+                    if inner.state.translate.editing {
+                        exit_translate_editing(hwnd, inner, true);
                     }
                     if delta > 0 {
                         inner.state.next_slide(&inner.config);
@@ -3021,6 +4820,9 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                         refresh_clipboard_history(inner);
                     }
                     stop_auto_collapse_timer(hwnd, inner);
+                if inner.opened_via_shortcut {
+                    reset_shortcut_auto_close_timer(hwnd, inner);
+                }
                     sync_anim_timer(hwnd, inner);
                 });
             }
@@ -3043,6 +4845,16 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     let inner = &mut *inner_guard;
                     if !inner.state.faulted
                         && inner.config.enabled
+                        && inner.state.mode == NotchMode::AskGemini
+                    {
+                        if delta > 0 {
+                            return_from_ask_gemini_to_notch(hwnd, inner);
+                        }
+                        handled_slide = true;
+                        return;
+                    }
+                    if !inner.state.faulted
+                        && inner.config.enabled
                         && matches!(
                             inner.state.mode,
                             NotchMode::MediaExpanded | NotchMode::LyricsSplit
@@ -3055,6 +4867,9 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                             inner.state.notepad_editing = false;
                             inner.focus_manager.exit_active_mode(true);
                         }
+                        if inner.state.translate.editing {
+                            exit_translate_editing(hwnd, inner, true);
+                        }
                         if delta < 0 {
                             inner.state.next_slide(&inner.config);
                         } else {
@@ -3064,6 +4879,9 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                             refresh_clipboard_history(inner);
                         }
                         stop_auto_collapse_timer(hwnd, inner);
+                if inner.opened_via_shortcut {
+                    reset_shortcut_auto_close_timer(hwnd, inner);
+                }
                         sync_anim_timer(hwnd, inner);
                         handled_slide = true;
                     }
@@ -3071,6 +4889,44 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                 if handled_slide {
                     return LRESULT(0);
                 }
+            }
+
+            // Vertical scroll inside Ask Gemini scrolls the multi-turn conversation history.
+            let mut handled_chat_scroll = false;
+            let mut hide_hwnd_chat = false;
+            let _ = with_window_inner(hwnd, |rc| {
+                let Ok(mut inner_guard) = rc.try_borrow_mut() else {
+                    return;
+                };
+                let inner = &mut *inner_guard;
+                if !inner.state.faulted
+                    && inner.config.enabled
+                    && inner.state.mode == NotchMode::AskGemini
+                    && inner.state.chat.has_conversation()
+                {
+                    let max_s = inner.renderer.last_chat_max_scroll_px().max(0.0);
+                    if max_s > 0.5 {
+                        let base = if inner.state.chat.auto_scroll_to_bottom {
+                            max_s
+                        } else {
+                            inner.state.chat.scroll_px.clamp(0.0, max_s)
+                        };
+                        let step = -(delta as f32 / (WHEEL_DELTA as f32)) * 34.0 * inner.dpi_scale;
+                        let next_s = (base + step).clamp(0.0, max_s);
+                        inner.state.chat.scroll_px = next_s;
+                        inner.state.chat.auto_scroll_to_bottom = (max_s - next_s) <= 2.0;
+                        if inner.timer_interval_ms.is_none() {
+                            hide_hwnd_chat = render_now_or_fault(hwnd, inner);
+                        }
+                    }
+                    handled_chat_scroll = true;
+                }
+            });
+            if hide_hwnd_chat {
+                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+            }
+            if handled_chat_scroll {
+                return LRESULT(0);
             }
 
             // Vertical scroll inside Slide 2 (`TodoList`) scrolls the task list instead of volume.
@@ -3086,7 +4942,7 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     && inner.state.mode == NotchMode::MediaExpanded
                     && inner.state.active_slide == NotchSlide::Tasks
                 {
-                    let total = inner.state.visible_tasks().len();
+                    let total = inner.state.visible_agenda_items().len();
                     let max_off = total.saturating_sub(1);
                     if delta < 0 {
                         inner.state.task_scroll_offset =
@@ -3168,6 +5024,72 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                 return LRESULT(0);
             }
 
+            // Vertical scroll inside the Translate slide scrolls the hovered input/output card.
+            let mut handled_translate_scroll = false;
+            let mut hide_hwnd_translate = false;
+            let _ = with_window_inner(hwnd, |rc| {
+                let Ok(mut inner_guard) = rc.try_borrow_mut() else {
+                    return;
+                };
+                let inner = &mut *inner_guard;
+                if !inner.state.faulted
+                    && inner.config.enabled
+                    && inner.state.mode == NotchMode::MediaExpanded
+                    && inner.state.active_slide == NotchSlide::Translate
+                {
+                    let screen_x = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let screen_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let mut cursor = POINT {
+                        x: screen_x,
+                        y: screen_y,
+                    };
+                    if unsafe { ScreenToClient(hwnd, &mut cursor) }.as_bool() {
+                        let pill = inner
+                            .state
+                            .current_pill_rect(inner.width_px as f32, inner.dpi_scale);
+                        let layout = TranslatePaneLayout::compute(pill, inner.dpi_scale);
+                        if let Some(side) = inner.state.translate.open_dropdown {
+                            let (_, row_h, visible_rows) =
+                                layout.dropdown_geometry(pill, side, inner.dpi_scale);
+                            let total =
+                                crate::notch::translate::TranslateState::dropdown_indices(side)
+                                    .len();
+                            let max_scroll_px =
+                                (total.saturating_sub(visible_rows) as f32 * row_h).max(0.0);
+                            let delta_px =
+                                -(delta as f32 / (WHEEL_DELTA as f32)) * (row_h * 1.45);
+                            inner
+                                .state
+                                .translate
+                                .scroll_dropdown_px(delta_px, max_scroll_px);
+                            sync_anim_timer(hwnd, inner);
+                            handled_translate_scroll = true;
+                        } else {
+                            let step =
+                                -(delta as f32 / (WHEEL_DELTA as f32)) * 26.0 * inner.dpi_scale;
+                            if layout.input_card_rect.contains_px(cursor.x, cursor.y) {
+                                inner.state.translate.input_scroll_px =
+                                    (inner.state.translate.input_scroll_px + step).max(0.0);
+                                handled_translate_scroll = true;
+                            } else if layout.output_card_rect.contains_px(cursor.x, cursor.y) {
+                                inner.state.translate.output_scroll_px =
+                                    (inner.state.translate.output_scroll_px + step).max(0.0);
+                                handled_translate_scroll = true;
+                            }
+                        }
+                        if handled_translate_scroll && inner.timer_interval_ms.is_none() {
+                            hide_hwnd_translate = render_now_or_fault(hwnd, inner);
+                        }
+                    }
+                }
+            });
+            if hide_hwnd_translate {
+                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+            }
+            if handled_translate_scroll {
+                return LRESULT(0);
+            }
+
             let screen_x = (lparam.0 & 0xFFFF) as i16 as i32;
             let screen_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let mut pt = POINT {
@@ -3221,6 +5143,7 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
             let client_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let mut capture_mouse = false;
             let mut hide_hwnd = false;
+            let mut url_to_open: Option<&'static str> = None;
 
             let _ = with_window_inner(hwnd, |rc| {
                 let Ok(mut inner_guard) = rc.try_borrow_mut() else {
@@ -3231,8 +5154,139 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     return;
                 }
 
-                // 1. Carousel navigation (`‹` Prev, `›` Next, pagination dots) takes strict priority
-                //    so clicking slide controls never triggers seek drag or collapses the notch.
+                // 0a. Ask Gemini floating panel interactions (`‹` Back, `×` Close, Copy, Regenerate, Clear, Input caret).
+                if inner.state.mode == NotchMode::AskGemini {
+                    let pill = inner
+                        .state
+                        .current_pill_rect(inner.width_px as f32, inner.dpi_scale);
+                    let layout = AskGeminiLayout::compute(pill, &inner.state, inner.dpi_scale);
+                    if layout.back_btn_rect.contains_px(client_x, client_y) {
+                        return_from_ask_gemini_to_notch(hwnd, inner);
+                        return;
+                    }
+                    let hit = inner
+                        .renderer
+                        .hit_test_chat_action(client_x, client_y)
+                        .or_else(|| layout.hit_test_chrome(client_x, client_y));
+                    if let Some(target) = hit {
+                        match target {
+                            ChatHit::Close => {
+                                exit_ask_gemini_mode(hwnd, inner, true);
+                                return;
+                            }
+                            ChatHit::CopyMessage(idx) => {
+                                if let Some(msg) = inner.state.chat.messages.get(idx) {
+                                    if copy_text_to_clipboard(&msg.raw_text) {
+                                        inner.state.chat.copied_msg =
+                                            Some((idx, Instant::now()));
+                                    }
+                                }
+                            }
+                            ChatHit::Regenerate(idx) => {
+                                if let Some((req_id, turns)) =
+                                    inner.state.chat.regenerate_from(idx)
+                                {
+                                    dispatch_chat_turns(inner, req_id, turns);
+                                    inner.state.sync_ask_gemini_height();
+                                    sync_inner_window_region(hwnd, inner);
+                                    sync_anim_timer(hwnd, inner);
+                                }
+                            }
+                            ChatHit::ClearChat => {
+                                inner.state.chat.clear_conversation();
+                                if let Some(ref req) = inner.chat_req {
+                                    req.cancel_inflight(inner.state.chat.active_request_id);
+                                }
+                                inner.state.sync_ask_gemini_height();
+                                sync_inner_window_region(hwnd, inner);
+                                sync_anim_timer(hwnd, inner);
+                            }
+                            ChatHit::InputBox => {
+                                let in_box = layout.input_text_rect;
+                                let rel_x = (client_x as f32 - in_box.left).max(0.0);
+                                let rel_y = (client_y as f32 - in_box.top).max(0.0);
+                                let shift_down = (unsafe { GetKeyState(VK_SHIFT.0 as i32) } as u16
+                                    & 0x8000)
+                                    != 0;
+                                if let Some((pos_u16, trailing)) = inner.renderer.hit_test_chat_caret(
+                                    &inner.state.chat.input_text,
+                                    in_box.width(),
+                                    rel_x,
+                                    rel_y,
+                                ) {
+                                    let target_u16 =
+                                        if trailing { pos_u16.saturating_add(1) } else { pos_u16 };
+                                    inner
+                                        .state
+                                        .chat
+                                        .set_cursor_from_utf16(target_u16, shift_down);
+                                }
+                                inner.focus_manager.enter_active_mode();
+                            }
+                        }
+                        if inner.timer_interval_ms.is_none() {
+                            hide_hwnd = render_now_or_fault(hwnd, inner);
+                        }
+                    }
+                    return;
+                }
+
+                // 0b. Dynamic Island toast click:
+                //     - Timer Done: closes toast, stops alarm, and resets finished state.
+                //     - WhatsApp toast: focuses/launches WhatsApp Desktop.
+                //     - Battery toast: simply dismisses cleanly.
+                if inner.state.mode == NotchMode::WhatsAppToast {
+                    let (is_whatsapp, _is_timer, aumid) = inner
+                        .state
+                        .dismiss_whatsapp_toast(inner.current_occlusion, &inner.config);
+                    sync_inner_window_region(hwnd, inner);
+                    sync_anim_timer(hwnd, inner);
+                    sync_lyrics_timer(hwnd, inner);
+                    if is_whatsapp {
+                        focus_or_launch_whatsapp(aumid);
+                    }
+                    return;
+                }
+
+                // 0. Urgency Peek Banner interactions: checkbox, clickable `Google Tasks` link,
+                //    or clicking anywhere else on the banner opens the Todo/Calendar slide.
+                if inner.state.mode == NotchMode::UrgencyPeek {
+                    let pill = inner
+                        .state
+                        .current_pill_rect(inner.width_px as f32, inner.dpi_scale);
+                    let layout = UrgencyPeekLayout::compute(pill, &inner.state, inner.dpi_scale);
+                    if let Some(hit) = layout.hit_test(pill, client_x, client_y) {
+                        stop_auto_collapse_timer(hwnd, inner);
+                if inner.opened_via_shortcut {
+                    reset_shortcut_auto_close_timer(hwnd, inner);
+                }
+                        match hit {
+                            UrgencyPeekHit::CheckItem(key) => {
+                                let _ = inner.state.check_agenda_item(&key, false, &inner.config);
+                                inner.last_urgency_tick = Instant::now();
+                                sync_inner_window_region(hwnd, inner);
+                                sync_anim_timer(hwnd, inner);
+                                if inner.timer_interval_ms.is_none() {
+                                    hide_hwnd = render_now_or_fault(hwnd, inner);
+                                }
+                            }
+                            UrgencyPeekHit::OpenGoogleTasks => {
+                                url_to_open = Some(GOOGLE_TASKS_URL);
+                            }
+                            UrgencyPeekHit::OpenTasksTab => {
+                                inner.state.set_slide(NotchSlide::Tasks, &inner.config);
+                                inner.state.set_mode(NotchMode::MediaExpanded, &inner.config);
+                                sync_inner_window_region(hwnd, inner);
+                                sync_anim_timer(hwnd, inner);
+                                sync_lyrics_timer(hwnd, inner);
+                            }
+                        }
+                    }
+                    return;
+                }
+
+                // 1. Carousel navigation (`‹` Prev, `›` Next, pagination dots) and corner Search
+                //    button take strict priority so clicking controls never collapses the notch.
                 if matches!(
                     inner.state.mode,
                     NotchMode::MediaExpanded | NotchMode::LyricsSplit
@@ -3240,6 +5294,13 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     let pill = inner
                         .state
                         .current_pill_rect(inner.width_px as f32, inner.dpi_scale);
+                    if crate::notch::state::spotlight_corner_btn_rect(pill, inner.dpi_scale)
+                        .contains_px(client_x, client_y)
+                    {
+                        inner.state.spotlight_corner_hovered = false;
+                        enter_spotlight_mode(hwnd, inner);
+                        return;
+                    }
                     if let Some(nav_hit) =
                         SlideNavLayout::compute(pill, inner.dpi_scale).hit_test(client_x, client_y)
                     {
@@ -3250,15 +5311,25 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                             inner.state.notepad_editing = false;
                             inner.focus_manager.exit_active_mode(true);
                         }
+                        if inner.state.translate.editing {
+                            exit_translate_editing(hwnd, inner, true);
+                        }
                         match nav_hit {
                             SlideNavHit::Prev => inner.state.prev_slide(&inner.config),
                             SlideNavHit::Next => inner.state.next_slide(&inner.config),
                             SlideNavHit::Dot(slide) => inner.state.set_slide(slide, &inner.config),
+                            SlideNavHit::AskGemini => {
+                                enter_ask_gemini_mode(hwnd, inner);
+                                return;
+                            }
                         }
                         if inner.state.active_slide == NotchSlide::Clipboard {
                             refresh_clipboard_history(inner);
                         }
                         stop_auto_collapse_timer(hwnd, inner);
+                if inner.opened_via_shortcut {
+                    reset_shortcut_auto_close_timer(hwnd, inner);
+                }
                         sync_anim_timer(hwnd, inner);
                         sync_lyrics_timer(hwnd, inner);
                         return;
@@ -3271,6 +5342,9 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                         let layout = TasksPaneLayout::compute(pill, &inner.state, inner.dpi_scale);
                         if let Some(hit) = layout.hit_test(&inner.state, client_x, client_y) {
                             stop_auto_collapse_timer(hwnd, inner);
+                if inner.opened_via_shortcut {
+                    reset_shortcut_auto_close_timer(hwnd, inner);
+                }
                             match hit {
                                 TasksHit::ToggleAdd => {
                                     let next_adding = !inner.state.is_adding_task;
@@ -3289,17 +5363,30 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                                     inner.state.toggle_calendar(&inner.config);
                                     sync_anim_timer(hwnd, inner);
                                 }
+                                TasksHit::OpenGoogleCalendar => {
+                                    url_to_open = Some(GOOGLE_CALENDAR_URL);
+                                }
+                                TasksHit::OpenGoogleTasks => {
+                                    url_to_open = Some(GOOGLE_TASKS_URL);
+                                }
                                 TasksHit::SetCalendarView(view_mode) => {
                                     inner.state.calendar_view_mode = view_mode;
                                 }
-                                TasksHit::ToggleTask(id) => {
-                                    let _ = inner.state.tasks.toggle_done(id);
+                                TasksHit::CheckAgendaItem(key) => {
+                                    let _ =
+                                        inner.state.check_agenda_item(&key, true, &inner.config);
+                                    inner.last_urgency_tick = Instant::now();
                                 }
-                                TasksHit::DeleteTask(id) => {
-                                    let _ = inner.state.tasks.remove_task(id);
+                                TasksHit::DeleteLocalTask(id) => {
+                                    if inner.state.tasks.remove_task(id) {
+                                        inner.state.refresh_urgency_cache(&inner.config);
+                                    }
                                 }
                                 TasksHit::SelectColor(idx) => {
                                     inner.state.new_task_color_index = idx;
+                                }
+                                TasksHit::ToggleNoDate => {
+                                    inner.state.toggle_new_task_no_date();
                                 }
                                 TasksHit::DatePrev => inner.state.shift_new_task_date(-1),
                                 TasksHit::DateNext => inner.state.shift_new_task_date(1),
@@ -3361,22 +5448,20 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                                     .hit_test(client_x, client_y)
                             {
                                 stop_auto_collapse_timer(hwnd, inner);
+                if inner.opened_via_shortcut {
+                    reset_shortcut_auto_close_timer(hwnd, inner);
+                }
                                 match hit {
                                     TimerHit::Preset(secs) => {
-                                        stop_timer_alarm();
                                         inner.state.timer_set_preset(secs);
                                     }
                                     TimerHit::Adjust(delta) => {
-                                        if inner.state.timer_adjust_secs(delta) {
-                                            stop_timer_alarm();
-                                        }
+                                        let _ = inner.state.timer_adjust_secs(delta);
                                     }
                                     TimerHit::StartPause => {
-                                        stop_timer_alarm();
                                         inner.state.timer_toggle();
                                     }
                                     TimerHit::Reset => {
-                                        stop_timer_alarm();
                                         inner.state.timer_reset();
                                     }
                                 }
@@ -3391,6 +5476,9 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                             let layout = NotepadPaneLayout::compute(pill, inner.dpi_scale);
                             if layout.body_rect.contains_px(client_x, client_y) {
                                 stop_auto_collapse_timer(hwnd, inner);
+                if inner.opened_via_shortcut {
+                    reset_shortcut_auto_close_timer(hwnd, inner);
+                }
                                 if !inner.state.notepad_editing {
                                     inner.state.notepad_editing = true;
                                     // Notepad typing needs real keyboard focus; FocusManager
@@ -3408,6 +5496,9 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                                 ClipboardPaneLayout::compute(pill, &inner.state, inner.dpi_scale);
                             if layout.clear_rect.contains_px(client_x, client_y) {
                                 stop_auto_collapse_timer(hwnd, inner);
+                if inner.opened_via_shortcut {
+                    reset_shortcut_auto_close_timer(hwnd, inner);
+                }
                                 inner.state.clipboard_history.clear();
                                 inner.state.clipboard_scroll = 0;
                                 inner.state.clipboard_copied = None;
@@ -3422,6 +5513,9 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                             }
                             if let Some(idx) = layout.hit_test_file_remove(client_x, client_y) {
                                 stop_auto_collapse_timer(hwnd, inner);
+                if inner.opened_via_shortcut {
+                    reset_shortcut_auto_close_timer(hwnd, inner);
+                }
                                 inner.state.remove_file_shelf_item(idx);
                                 if inner.timer_interval_ms.is_none() {
                                     hide_hwnd = render_now_or_fault(hwnd, inner);
@@ -3430,6 +5524,9 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                             }
                             if let Some(idx) = layout.hit_test_file_row(client_x, client_y) {
                                 stop_auto_collapse_timer(hwnd, inner);
+                if inner.opened_via_shortcut {
+                    reset_shortcut_auto_close_timer(hwnd, inner);
+                }
                                 if let Some(item) = inner.state.file_shelf.get(idx) {
                                     if !item.path.exists() {
                                         inner.state.file_shelf_feedback = Some((
@@ -3460,6 +5557,9 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                             }
                             if let Some(idx) = layout.hit_test_row(client_x, client_y) {
                                 stop_auto_collapse_timer(hwnd, inner);
+                if inner.opened_via_shortcut {
+                    reset_shortcut_auto_close_timer(hwnd, inner);
+                }
                                 if let Some(text) = inner.state.clipboard_history.get(idx).cloned()
                                 {
                                     if copy_text_to_clipboard(&text) {
@@ -3468,6 +5568,194 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                                 }
                                 if inner.timer_interval_ms.is_none() {
                                     hide_hwnd = render_now_or_fault(hwnd, inner);
+                                }
+                                return;
+                            }
+                        }
+                        NotchSlide::Translate => {
+                            let layout = TranslatePaneLayout::compute(pill, inner.dpi_scale);
+                            stop_auto_collapse_timer(hwnd, inner);
+                            if inner.opened_via_shortcut {
+                                reset_shortcut_auto_close_timer(hwnd, inner);
+                            }
+
+                            // 1) If a language dropdown is open, prioritize clicks inside it first.
+                            if let Some(side) = inner.state.translate.open_dropdown {
+                                if let Some(lang_idx) = layout.hit_test_dropdown(
+                                    pill,
+                                    &inner.state.translate,
+                                    inner.dpi_scale,
+                                    client_x,
+                                    client_y,
+                                ) {
+                                    match side {
+                                        crate::notch::translate::TranslateDropdown::Source => {
+                                            inner.state.translate.select_source_lang(lang_idx);
+                                        }
+                                        crate::notch::translate::TranslateDropdown::Target => {
+                                            inner.state.translate.select_target_lang(lang_idx);
+                                        }
+                                    }
+                                    trigger_translate_now(hwnd, inner);
+                                    sync_anim_timer(hwnd, inner);
+                                    if inner.timer_interval_ms.is_none() {
+                                        hide_hwnd = render_now_or_fault(hwnd, inner);
+                                    }
+                                    return;
+                                }
+                                // Clicked outside dropdown: if clicking a label pill, toggle/switch;
+                                // otherwise just close the dropdown cleanly.
+                                let outside_hit = layout.hit_test(client_x, client_y);
+                                if !matches!(
+                                    outside_hit,
+                                    Some(TranslateHit::SourceLabel | TranslateHit::TargetLabel)
+                                ) {
+                                    inner.state.translate.close_dropdown();
+                                    sync_anim_timer(hwnd, inner);
+                                    if inner.timer_interval_ms.is_none() {
+                                        hide_hwnd = render_now_or_fault(hwnd, inner);
+                                    }
+                                    return;
+                                }
+                            }
+
+                            match layout.hit_test(client_x, client_y) {
+                                Some(TranslateHit::Close) => {
+                                    inner.state.translate.close_dropdown();
+                                    exit_translate_editing(hwnd, inner, true);
+                                    inner.state.suppress_hover_expand_until_leave = true;
+                                    inner
+                                        .state
+                                        .on_mouse_leave(&inner.config, inner.current_occlusion);
+                                    sync_anim_timer(hwnd, inner);
+                                    sync_lyrics_timer(hwnd, inner);
+                                    return;
+                                }
+                                Some(TranslateHit::SourceLabel) => {
+                                    let (_, row_h, vis) = layout.dropdown_geometry(
+                                        pill,
+                                        crate::notch::translate::TranslateDropdown::Source,
+                                        inner.dpi_scale,
+                                    );
+                                    inner.state.translate.toggle_dropdown(
+                                        crate::notch::translate::TranslateDropdown::Source,
+                                        vis,
+                                        row_h,
+                                    );
+                                    sync_anim_timer(hwnd, inner);
+                                }
+                                Some(TranslateHit::TargetLabel) => {
+                                    let (_, row_h, vis) = layout.dropdown_geometry(
+                                        pill,
+                                        crate::notch::translate::TranslateDropdown::Target,
+                                        inner.dpi_scale,
+                                    );
+                                    inner.state.translate.toggle_dropdown(
+                                        crate::notch::translate::TranslateDropdown::Target,
+                                        vis,
+                                        row_h,
+                                    );
+                                    sync_anim_timer(hwnd, inner);
+                                }
+                                Some(TranslateHit::DropdownItem(_)) => {}
+                                Some(TranslateHit::SourcePrev) => {
+                                    inner.state.translate.close_dropdown();
+                                    inner.state.translate.cycle_source_lang(-1);
+                                    trigger_translate_now(hwnd, inner);
+                                }
+                                Some(TranslateHit::SourceNext) => {
+                                    inner.state.translate.close_dropdown();
+                                    inner.state.translate.cycle_source_lang(1);
+                                    trigger_translate_now(hwnd, inner);
+                                }
+                                Some(TranslateHit::TargetPrev) => {
+                                    inner.state.translate.close_dropdown();
+                                    inner.state.translate.cycle_target_lang(-1);
+                                    trigger_translate_now(hwnd, inner);
+                                }
+                                Some(TranslateHit::TargetNext) => {
+                                    inner.state.translate.close_dropdown();
+                                    inner.state.translate.cycle_target_lang(1);
+                                    trigger_translate_now(hwnd, inner);
+                                }
+                                Some(TranslateHit::SwapLanguages) => {
+                                    inner.state.translate.close_dropdown();
+                                    inner.state.translate.swap_languages();
+                                    trigger_translate_now(hwnd, inner);
+                                }
+                                Some(TranslateHit::CopyOutput) => {
+                                    if !inner.state.translate.output_text.is_empty()
+                                        && !matches!(
+                                            inner.state.translate.status,
+                                            TranslateStatus::Error(_)
+                                        )
+                                        && copy_text_to_clipboard(&inner.state.translate.output_text)
+                                    {
+                                        inner.state.translate.copied_at = Some(Instant::now());
+                                    }
+                                }
+                                Some(TranslateHit::InputCard) => {
+                                    let shift_down = (unsafe { GetKeyState(VK_SHIFT.0 as i32) }
+                                        as u16
+                                        & 0x8000)
+                                        != 0;
+                                    if !inner.state.translate.input_text.is_empty() {
+                                        let rel_x =
+                                            (client_x as f32 - layout.input_text_rect.left).max(0.0);
+                                        let rel_y = (client_y as f32 - layout.input_text_rect.top
+                                            + inner.state.translate.input_scroll_px)
+                                            .max(0.0);
+                                        if let Some((u16_pos, is_trailing)) =
+                                            inner.renderer.hit_test_translate_caret(
+                                                &inner.state.translate.input_text,
+                                                layout.input_text_rect.width(),
+                                                rel_x,
+                                                rel_y,
+                                            )
+                                        {
+                                            inner.state.translate.set_cursor_from_utf16_offset(
+                                                u16_pos,
+                                                is_trailing,
+                                                shift_down,
+                                            );
+                                        }
+                                    }
+                                    if !inner.state.translate.editing {
+                                        inner.state.translate.editing = true;
+                                        inner.state.translate.caret_visible = true;
+                                        start_translate_caret_timer(hwnd, inner);
+                                        inner.focus_manager.enter_active_mode();
+                                    }
+                                }
+                                None => {
+                                    if inner.state.translate.editing {
+                                        exit_translate_editing(hwnd, inner, true);
+                                    }
+                                }
+                            }
+                            if inner.timer_interval_ms.is_none() {
+                                hide_hwnd = render_now_or_fault(hwnd, inner);
+                            }
+                            return;
+                        }
+                        NotchSlide::ScreenTime => {
+                            if let Some(hit) =
+                                ScreenTimePaneLayout::compute(pill, inner.dpi_scale)
+                                    .hit_test(client_x, client_y)
+                            {
+                                stop_auto_collapse_timer(hwnd, inner);
+                                if inner.opened_via_shortcut {
+                                    reset_shortcut_auto_close_timer(hwnd, inner);
+                                }
+                                let next_range = match hit {
+                                    ScreenTimeHit::RangeToday => ActivityRange::Today,
+                                    ScreenTimeHit::RangeWeek => ActivityRange::Week,
+                                };
+                                if inner.state.activity_range != next_range {
+                                    inner.state.activity_range = next_range;
+                                    if inner.timer_interval_ms.is_none() {
+                                        hide_hwnd = render_now_or_fault(hwnd, inner);
+                                    }
                                 }
                                 return;
                             }
@@ -3495,6 +5783,9 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     );
                     if split.minimize_rect.contains_px(client_x, client_y) {
                         stop_auto_collapse_timer(hwnd, inner);
+                if inner.opened_via_shortcut {
+                    reset_shortcut_auto_close_timer(hwnd, inner);
+                }
                         inner.state.pin_lyrics_single(&inner.config);
                         let offset_ms = inner.config.effective_lyrics_offset_ms();
                         inner.state.sync_lyrics_line(Instant::now(), offset_ms);
@@ -3523,6 +5814,9 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                         inner.state.seek_hover = true;
                         inner.state.seek_preview_ms = Some(target_ms);
                         stop_auto_collapse_timer(hwnd, inner);
+                if inner.opened_via_shortcut {
+                    reset_shortcut_auto_close_timer(hwnd, inner);
+                }
                         capture_mouse = true;
                         hide_hwnd = render_now_or_fault(hwnd, inner);
                     }
@@ -3536,6 +5830,9 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
             }
             if hide_hwnd {
                 let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+            }
+            if let Some(url) = url_to_open {
+                open_url_in_default_browser(url);
             }
             LRESULT(0)
         }
@@ -3625,6 +5922,9 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                         && inner.state.on_compact_click(&inner.config)
                     {
                         stop_auto_collapse_timer(hwnd, inner);
+                if inner.opened_via_shortcut {
+                    reset_shortcut_auto_close_timer(hwnd, inner);
+                }
                         sync_anim_timer(hwnd, inner);
                         sync_lyrics_timer(hwnd, inner);
                         return;
@@ -3782,10 +6082,18 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                 // the notch and without stealing keyboard focus (`restore_previous = false`).
                 if matches!(
                     inner.state.mode,
-                    NotchMode::MediaExpanded | NotchMode::LyricsSplit | NotchMode::Spotlight
+                    NotchMode::MediaExpanded
+                        | NotchMode::LyricsSplit
+                        | NotchMode::Spotlight
+                        | NotchMode::AskGemini
                 ) {
                     stop_auto_collapse_timer(hwnd, inner);
+                if inner.opened_via_shortcut {
+                    reset_shortcut_auto_close_timer(hwnd, inner);
+                }
                     stop_spotlight_caret_timer(hwnd, inner);
+                    stop_translate_caret_timer(hwnd, inner);
+                    stop_chat_caret_timer(hwnd, inner);
                     inner.state.clear_spotlight();
                     inner.state.is_adding_task = false;
                     inner.state.new_task_title.clear();
@@ -3976,6 +6284,227 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
             LRESULT(0)
         }
 
+        WM_APP_NOTCH_TRANSLATE_EVENT => {
+            let mut hide_hwnd = false;
+            let _ = with_window_inner(hwnd, |rc| {
+                let Ok(mut inner_guard) = rc.try_borrow_mut() else {
+                    return;
+                };
+                let inner = &mut *inner_guard;
+
+                let mut drained: Vec<TranslateUpdate> = Vec::new();
+                if let Some(ref rx) = inner.translate_rx {
+                    while let Ok(upd) = rx.try_recv() {
+                        drained.push(upd);
+                    }
+                }
+
+                if drained.is_empty() || inner.state.faulted {
+                    return;
+                }
+
+                let mut changed = false;
+                for upd in drained {
+                    if inner.state.translate.apply_update(upd) {
+                        changed = true;
+                    }
+                }
+
+                if changed && inner.config.enabled {
+                    sync_anim_timer(hwnd, inner);
+                    if !should_hide_hwnd_after_settle(inner) && inner.timer_interval_ms.is_none() {
+                        hide_hwnd = render_now_or_fault(hwnd, inner);
+                    }
+                }
+            });
+
+            if hide_hwnd {
+                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+            }
+            LRESULT(0)
+        }
+
+        WM_APP_NOTCH_CHAT_EVENT => {
+            let mut hide_hwnd = false;
+            let _ = with_window_inner(hwnd, |rc| {
+                let Ok(mut inner_guard) = rc.try_borrow_mut() else {
+                    return;
+                };
+                let inner = &mut *inner_guard;
+
+                let mut drained: Vec<ChatUpdate> = Vec::new();
+                if let Some(ref rx) = inner.chat_rx {
+                    while let Ok(upd) = rx.try_recv() {
+                        drained.push(upd);
+                    }
+                }
+
+                if drained.is_empty() || inner.state.faulted {
+                    return;
+                }
+
+                let mut changed = false;
+                let ts = format_chat_timestamp_ampm();
+                for upd in drained {
+                    if inner.state.chat.apply_update(upd, ts.clone()) {
+                        changed = true;
+                    }
+                }
+
+                if changed && inner.config.enabled {
+                    inner.state.sync_ask_gemini_height();
+                    sync_inner_window_region(hwnd, inner);
+                    sync_anim_timer(hwnd, inner);
+                    if !should_hide_hwnd_after_settle(inner) && inner.timer_interval_ms.is_none() {
+                        hide_hwnd = render_now_or_fault(hwnd, inner);
+                    }
+                }
+            });
+
+            if hide_hwnd {
+                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+            }
+            LRESULT(0)
+        }
+
+        WM_APP_NOTCH_ICS_EVENT => {
+            let mut show_hwnd = false;
+            let mut hide_hwnd = false;
+            let _ = with_window_inner(hwnd, |rc| {
+                let Ok(mut inner_guard) = rc.try_borrow_mut() else {
+                    return;
+                };
+                let inner = &mut *inner_guard;
+
+                let mut latest: Option<IcsUpdate> = None;
+                if let Some(ref rx) = inner.ics_rx {
+                    while let Ok(upd) = rx.try_recv() {
+                        latest = Some(upd);
+                    }
+                }
+                let Some(upd) = latest else {
+                    return;
+                };
+                if inner.state.faulted || !inner.config.enabled {
+                    return;
+                }
+
+                inner.state.apply_ics_update(upd, &inner.config);
+                if !inner.startup_peek_evaluated {
+                    inner.startup_peek_evaluated = true;
+                    let _ = unsafe { KillTimer(Some(hwnd), STARTUP_PEEK_TIMER_ID) };
+                    inner.last_urgency_tick = Instant::now();
+                    if inner
+                        .state
+                        .try_trigger_startup_or_wake_peek(Instant::now(), &inner.config)
+                    {
+                        show_hwnd = true;
+                    }
+                }
+
+                sync_inner_window_region(hwnd, inner);
+                sync_anim_timer(hwnd, inner);
+                if !should_hide_hwnd_after_settle(inner) && inner.timer_interval_ms.is_none() {
+                    hide_hwnd = render_now_or_fault(hwnd, inner);
+                }
+            });
+
+            if hide_hwnd {
+                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+            } else if show_hwnd {
+                let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+            }
+            LRESULT(0)
+        }
+
+        WM_APP_NOTCH_NOTIF_EVENT => {
+            let mut show_hwnd = false;
+            let mut hide_hwnd = false;
+            let _ = with_window_inner(hwnd, |rc| {
+                let Ok(mut inner_guard) = rc.try_borrow_mut() else {
+                    return;
+                };
+                let inner = &mut *inner_guard;
+
+                let mut latest: Option<WhatsAppNotification> = None;
+                if let Some(ref rx) = inner.notif_rx {
+                    while let Ok(item) = rx.try_recv() {
+                        latest = Some(item);
+                    }
+                }
+                let Some(notif) = latest else {
+                    return;
+                };
+                if inner.state.faulted || !inner.config.enabled {
+                    return;
+                }
+
+                if inner.state.show_whatsapp_toast(notif, &inner.config) {
+                    inner.last_urgency_tick = Instant::now();
+                    show_hwnd = true;
+                    sync_inner_window_region(hwnd, inner);
+                    sync_anim_timer(hwnd, inner);
+                    if !should_hide_hwnd_after_settle(inner) && inner.timer_interval_ms.is_none() {
+                        hide_hwnd = render_now_or_fault(hwnd, inner);
+                    }
+                }
+            });
+
+            if hide_hwnd {
+                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+            } else if show_hwnd {
+                let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+                let _ = unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    )
+                };
+            }
+            LRESULT(0)
+        }
+
+        WM_APP_NOTCH_ACTIVITY_EVENT => {
+            let mut hide_hwnd = false;
+            let _ = with_window_inner(hwnd, |rc| {
+                let Ok(mut inner_guard) = rc.try_borrow_mut() else {
+                    return;
+                };
+                let inner = &mut *inner_guard;
+
+                let mut latest: Option<ActivitySnapshot> = None;
+                if let Some(ref rx) = inner.activity_rx {
+                    while let Ok(snap) = rx.try_recv() {
+                        latest = Some(snap);
+                    }
+                }
+                let Some(snap) = latest else {
+                    return;
+                };
+                if inner.state.faulted || !inner.config.enabled {
+                    return;
+                }
+
+                inner.state.activity = snap;
+                if inner.state.mode == NotchMode::MediaExpanded
+                    && inner.state.active_slide == NotchSlide::ScreenTime
+                    && inner.timer_interval_ms.is_none()
+                {
+                    hide_hwnd = render_now_or_fault(hwnd, inner);
+                }
+            });
+
+            if hide_hwnd {
+                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+            }
+            LRESULT(0)
+        }
+
         WM_TIMER => {
             if wparam.0 == FILE_SHELF_DRAG_CLOSE_TIMER_ID {
                 let _ = with_window_inner(hwnd, |rc| {
@@ -4018,6 +6547,9 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     // In click-to-expand mode (`expand_on_hover == false`), clicking another
                     // foreground window collapses an open expanded tray immediately.
                     if !inner.config.expand_on_hover
+                        && !inner.state.translate.editing
+                        && !inner.state.notepad_editing
+                        && !inner.state.is_adding_task
                         && matches!(
                             inner.state.mode,
                             NotchMode::MediaExpanded | NotchMode::LyricsSplit
@@ -4032,6 +6564,9 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                                 .contains_px(pt.x, pt.y);
                         if !cursor_inside {
                             stop_auto_collapse_timer(hwnd, inner);
+                if inner.opened_via_shortcut {
+                    reset_shortcut_auto_close_timer(hwnd, inner);
+                }
                             inner
                                 .state
                                 .on_mouse_leave(&inner.config, inner.current_occlusion);
@@ -4058,16 +6593,26 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                         return;
                     }
 
-                    // Do not let background occlusion debounces interrupt an active Spotlight session.
-                    if inner.state.mode == NotchMode::Spotlight {
+                    // Do not let background occlusion debounces interrupt an active Spotlight,
+                    // Ask Gemini, or keyboard-focused editor session (Translate / Notepad / Add Task).
+                    if inner.state.mode == NotchMode::Spotlight
+                        || inner.state.mode == NotchMode::AskGemini
+                        || inner.state.translate.editing
+                        || inner.state.notepad_editing
+                        || inner.state.is_adding_task
+                    {
                         return;
                     }
 
                     inner.current_occlusion = occlusion;
 
-                    let next_hidden = resolve_occlusion_hidden_behavior(occlusion, &inner.config);
-                    inner.state.is_maximized_topbar =
-                        next_hidden == Some(HiddenBehavior::PeekBar);
+                    let prev_maximized_topbar = inner.state.is_maximized_topbar;
+                    let next_hidden =
+                        inner.state.effective_hidden_behavior(occlusion, &inner.config);
+                    inner.state.is_maximized_topbar = inner
+                        .state
+                        .should_force_non_floating_on_maximized(occlusion, next_hidden);
+                    let topbar_changed = prev_maximized_topbar != inner.state.is_maximized_topbar;
 
                     match next_hidden {
                         Some(behavior) => {
@@ -4100,6 +6645,13 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                                 sync_inner_window_region(hwnd, inner);
                                 sync_anim_timer(hwnd, inner);
                                 sync_lyrics_timer(hwnd, inner);
+                            } else if topbar_changed || prev_occlusion != occlusion {
+                                // Smoothly transition `floating <-> non-floating` offset when the
+                                // background window toggles between normal and maximized.
+                                let target_offset = inner.state.effective_floating_offset_y_dip();
+                                inner.state.offset_y.set_target(target_offset);
+                                sync_inner_window_region(hwnd, inner);
+                                sync_anim_timer(hwnd, inner);
                             }
                         }
                     }
@@ -4143,6 +6695,7 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                         if peek_rect.contains_px(pt.x, pt.y) {
                             let next = inner.state.hover_expand_mode();
                             inner.state.set_mode(next, &inner.config);
+                            sync_inner_window_region(hwnd, inner);
                             sync_anim_timer(hwnd, inner);
                             sync_lyrics_timer(hwnd, inner);
                         }
@@ -4151,7 +6704,43 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                 return LRESULT(0);
             }
 
+            if wparam.0 == STARTUP_PEEK_TIMER_ID {
+                let _ = unsafe { KillTimer(Some(hwnd), STARTUP_PEEK_TIMER_ID) };
+                let mut show_hwnd = false;
+                let mut hide_hwnd = false;
+                let _ = with_window_inner(hwnd, |rc| {
+                    let Ok(mut inner_guard) = rc.try_borrow_mut() else {
+                        return;
+                    };
+                    let inner = &mut *inner_guard;
+                    if inner.startup_peek_evaluated || inner.state.faulted || !inner.config.enabled
+                    {
+                        return;
+                    }
+                    inner.startup_peek_evaluated = true;
+                    inner.last_urgency_tick = Instant::now();
+                    if inner
+                        .state
+                        .try_trigger_startup_or_wake_peek(Instant::now(), &inner.config)
+                    {
+                        show_hwnd = true;
+                        sync_inner_window_region(hwnd, inner);
+                        sync_anim_timer(hwnd, inner);
+                        if inner.timer_interval_ms.is_none() {
+                            hide_hwnd = render_now_or_fault(hwnd, inner);
+                        }
+                    }
+                });
+                if hide_hwnd {
+                    let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+                } else if show_hwnd {
+                    let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+                }
+                return LRESULT(0);
+            }
+
             if wparam.0 == CLOCK_TIMER_ID {
+                let mut show_hwnd = false;
                 let mut hide_hwnd = false;
                 let _ = with_window_inner(hwnd, |rc| {
                     let Ok(mut inner_guard) = rc.try_borrow_mut() else {
@@ -4163,14 +6752,115 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                         return;
                     }
 
+                    let now = Instant::now();
                     let mut changed = inner.state.update_clock_text(format_local_clock_hhmm());
+                    if changed {
+                        // Refresh WIB H-x urgency badges on minute/day rollover.
+                        inner.state.refresh_urgency_cache(&inner.config);
+                    }
+
+                    // Daily WIB 12:00 / 18:00 scheduled Urgency Peek trigger (with anti-backlog & 10m cooldown).
+                    if inner.startup_peek_evaluated
+                        && inner.state.try_trigger_scheduled_slot_peek(now, &inner.config)
+                    {
+                        show_hwnd = true;
+                        changed = true;
+                        sync_inner_window_region(hwnd, inner);
+                        sync_anim_timer(hwnd, inner);
+                    }
+
+                    // Advance UrgencyPeek & `"Done · Update di Google Tasks"` timers, pausing when hovered.
+                    let dt_ms = now
+                        .saturating_duration_since(inner.last_urgency_tick)
+                        .as_millis()
+                        .min(2_000) as u64;
+                    inner.last_urgency_tick = now;
+                    if inner.state.mode == NotchMode::UrgencyPeek
+                        || inner.state.google_tasks_notice_remaining_ms > 0
+                    {
+                        let mut pt = POINT::default();
+                        let cursor_client = unsafe { GetCursorPos(&mut pt) }.is_ok()
+                            && unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool();
+                        let hover_paused = if cursor_client {
+                            let pill = inner
+                                .state
+                                .current_pill_rect(inner.width_px as f32, inner.dpi_scale);
+                            if inner.state.mode == NotchMode::UrgencyPeek {
+                                inner
+                                    .state
+                                    .hover_hit_rect(inner.width_px as f32, inner.dpi_scale)
+                                    .contains_px(pt.x, pt.y)
+                            } else if inner.state.mode == NotchMode::MediaExpanded
+                                && inner.state.active_slide == NotchSlide::Tasks
+                            {
+                                TasksPaneLayout::compute(pill, &inner.state, inner.dpi_scale)
+                                    .notice_bar_rect
+                                    .is_some_and(|r| r.contains_px(pt.x, pt.y))
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if inner.state.tick_urgency_timers(
+                            dt_ms,
+                            hover_paused,
+                            inner.current_occlusion,
+                            &inner.config,
+                        ) {
+                            changed = true;
+                            sync_inner_window_region(hwnd, inner);
+                            sync_anim_timer(hwnd, inner);
+                        }
+                    }
+
+                    if inner.state.mode == NotchMode::WhatsAppToast {
+                        let mut pt = POINT::default();
+                        let hover_paused = unsafe { GetCursorPos(&mut pt) }.is_ok()
+                            && unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool()
+                            && inner
+                                .state
+                                .hover_hit_rect(inner.width_px as f32, inner.dpi_scale)
+                                .contains_px(pt.x, pt.y);
+                        if inner.state.tick_whatsapp_toast_timer(
+                            dt_ms,
+                            hover_paused,
+                            inner.current_occlusion,
+                            &inner.config,
+                        ) {
+                            changed = true;
+                            sync_inner_window_region(hwnd, inner);
+                            sync_anim_timer(hwnd, inner);
+                            sync_lyrics_timer(hwnd, inner);
+                        }
+                    }
+
                     // 1 Hz utility upkeep: keep the countdown accurate even while the Timer
                     // page is not visible, and poll clipboard text only while its page is open.
-                    if inner.state.timer_tick(Instant::now()) {
+                    if inner.state.timer_tick(now) {
+                        inner.state.sync_compact_width(&inner.config);
+                        changed = true;
+                        sync_anim_timer(hwnd, inner);
+                        sync_inner_window_region(hwnd, inner);
+                    }
+                    if inner.state.mode == NotchMode::Compact
+                        && inner.state.has_active_idle_timer()
+                        && !inner.state.timer_running
+                    {
+                        inner.state.idle_timer_blink_phase = !inner.state.idle_timer_blink_phase;
                         changed = true;
                     }
                     if inner.state.take_timer_alarm() {
-                        play_timer_alarm();
+                        if inner
+                            .state
+                            .show_timer_toast(inner.state.timer_total_secs, &inner.config)
+                        {
+                            inner.last_urgency_tick = now;
+                            show_hwnd = true;
+                            sync_inner_window_region(hwnd, inner);
+                        } else {
+                            inner.state.sync_compact_width(&inner.config);
+                        }
                         sync_anim_timer(hwnd, inner);
                         changed = true;
                     }
@@ -4181,8 +6871,20 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                         changed = true;
                     }
                     if let Some((_, at)) = inner.state.clipboard_copied {
-                        if Instant::now().duration_since(at).as_millis() >= 1200 {
+                        if now.duration_since(at).as_millis() >= 1200 {
                             inner.state.clipboard_copied = None;
+                            changed = true;
+                        }
+                    }
+                    if let Some(at) = inner.state.translate.copied_at {
+                        if now.saturating_duration_since(at).as_millis() >= 1500 {
+                            inner.state.translate.copied_at = None;
+                            changed = true;
+                        }
+                    }
+                    if let Some((_, at)) = inner.state.chat.copied_msg {
+                        if now.saturating_duration_since(at).as_millis() >= 1200 {
+                            inner.state.chat.copied_msg = None;
                             changed = true;
                         }
                     }
@@ -4196,11 +6898,25 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
 
                 if hide_hwnd {
                     let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+                } else if show_hwnd {
+                    let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+                    let _ = unsafe {
+                        SetWindowPos(
+                            hwnd,
+                            Some(HWND_TOPMOST),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        )
+                    };
                 }
                 return LRESULT(0);
             }
 
             if wparam.0 == BATTERY_TIMER_ID {
+                let mut show_hwnd = false;
                 let mut hide_hwnd = false;
                 let _ = with_window_inner(hwnd, |rc| {
                     let Ok(mut inner_guard) = rc.try_borrow_mut() else {
@@ -4212,7 +6928,16 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                         return;
                     }
 
-                    let changed = inner.state.update_battery(read_battery_snapshot());
+                    let snap = read_battery_snapshot();
+                    inner.state.low_battery_threshold_pct = read_low_battery_threshold_pct();
+                    let changed = inner.state.update_battery(snap);
+                    if let Some(evt) = inner.state.evaluate_battery_toast(snap) {
+                        if inner.state.show_battery_toast(evt, &inner.config) {
+                            inner.last_urgency_tick = Instant::now();
+                            show_hwnd = true;
+                            sync_inner_window_region(hwnd, inner);
+                        }
+                    }
                     inner.state.sync_compact_width(&inner.config);
                     sync_anim_timer(hwnd, inner);
                     if changed
@@ -4225,6 +6950,19 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
 
                 if hide_hwnd {
                     let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+                } else if show_hwnd {
+                    let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+                    let _ = unsafe {
+                        SetWindowPos(
+                            hwnd,
+                            Some(HWND_TOPMOST),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        )
+                    };
                 }
                 return LRESULT(0);
             }
@@ -4236,9 +6974,16 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     };
                     let inner = &mut *inner_guard;
                     stop_auto_collapse_timer(hwnd, inner);
+                if inner.opened_via_shortcut {
+                    reset_shortcut_auto_close_timer(hwnd, inner);
+                }
                     if inner.state.faulted
                         || !inner.config.enabled
                         || inner.state.overview_active
+                        || inner.state.drag_hover_active
+                        || inner.state.translate.editing
+                        || inner.state.notepad_editing
+                        || inner.state.is_adding_task
                         || !matches!(
                             inner.state.mode,
                             NotchMode::MediaExpanded | NotchMode::LyricsSplit
@@ -4257,12 +7002,43 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                             .contains_px(pt.x, pt.y);
 
                     if !still_inside {
+                        inner.opened_via_shortcut = false;
+                        stop_shortcut_auto_close_timer(hwnd, inner);
                         inner
                             .state
                             .on_mouse_leave(&inner.config, inner.current_occlusion);
+                        sync_inner_window_region(hwnd, inner);
                         sync_anim_timer(hwnd, inner);
                         sync_lyrics_timer(hwnd, inner);
                     }
+                });
+                return LRESULT(0);
+            }
+
+            if wparam.0 == SHORTCUT_AUTO_CLOSE_TIMER_ID {
+                let _ = with_window_inner(hwnd, |rc| {
+                    let Ok(mut inner_guard) = rc.try_borrow_mut() else {
+                        return;
+                    };
+                    let inner = &mut *inner_guard;
+                    stop_shortcut_auto_close_timer(hwnd, inner);
+                    if inner.state.faulted
+                        || !inner.config.enabled
+                        || inner.state.overview_active
+                        || inner.state.drag_hover_active
+                        || !inner.opened_via_shortcut
+                        || inner.config.shortcut_auto_close_mode != ShortcutAutoCloseMode::AutoClose5s
+                        || inner.state.translate.editing
+                        || inner.state.notepad_editing
+                        || inner.state.is_adding_task
+                        || !matches!(
+                            inner.state.mode,
+                            NotchMode::MediaExpanded | NotchMode::LyricsSplit
+                        )
+                    {
+                        return;
+                    }
+                    collapse_notch_from_shortcut(hwnd, inner);
                 });
                 return LRESULT(0);
             }
@@ -4296,6 +7072,7 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                         inner
                             .state
                             .on_mouse_leave(&inner.config, inner.current_occlusion);
+                        sync_inner_window_region(hwnd, inner);
                         sync_anim_timer(hwnd, inner);
                         sync_lyrics_timer(hwnd, inner);
                     } else if !inner.tracking_mouse {
@@ -4362,6 +7139,76 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                 return LRESULT(0);
             }
 
+            if wparam.0 == TRANSLATE_DEBOUNCE_TIMER_ID {
+                let mut hide_hwnd = false;
+                let _ = with_window_inner(hwnd, |rc| {
+                    let Ok(mut inner_guard) = rc.try_borrow_mut() else {
+                        return;
+                    };
+                    let inner = &mut *inner_guard;
+                    stop_translate_debounce_timer(hwnd, inner);
+                    if inner.state.faulted || !inner.config.enabled {
+                        return;
+                    }
+                    trigger_translate_now(hwnd, inner);
+                    if inner.timer_interval_ms.is_none() {
+                        hide_hwnd = render_now_or_fault(hwnd, inner);
+                    }
+                });
+                if hide_hwnd {
+                    let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+                }
+                return LRESULT(0);
+            }
+
+            if wparam.0 == TRANSLATE_CARET_TIMER_ID {
+                let mut hide_hwnd = false;
+                let _ = with_window_inner(hwnd, |rc| {
+                    let Ok(mut inner_guard) = rc.try_borrow_mut() else {
+                        return;
+                    };
+                    let inner = &mut *inner_guard;
+                    if inner.state.faulted
+                        || inner.state.mode != NotchMode::MediaExpanded
+                        || inner.state.active_slide != NotchSlide::Translate
+                        || !inner.state.translate.editing
+                    {
+                        stop_translate_caret_timer(hwnd, inner);
+                        return;
+                    }
+                    inner.state.translate.caret_visible = !inner.state.translate.caret_visible;
+                    if inner.timer_interval_ms.is_none() {
+                        hide_hwnd = render_now_or_fault(hwnd, inner);
+                    }
+                });
+                if hide_hwnd {
+                    let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+                }
+                return LRESULT(0);
+            }
+
+            if wparam.0 == CHAT_CARET_TIMER_ID {
+                let mut hide_hwnd = false;
+                let _ = with_window_inner(hwnd, |rc| {
+                    let Ok(mut inner_guard) = rc.try_borrow_mut() else {
+                        return;
+                    };
+                    let inner = &mut *inner_guard;
+                    if inner.state.faulted || inner.state.mode != NotchMode::AskGemini {
+                        stop_chat_caret_timer(hwnd, inner);
+                        return;
+                    }
+                    inner.state.chat.caret_visible = !inner.state.chat.caret_visible;
+                    if inner.timer_interval_ms.is_none() {
+                        hide_hwnd = render_now_or_fault(hwnd, inner);
+                    }
+                });
+                if hide_hwnd {
+                    let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+                }
+                return LRESULT(0);
+            }
+
             if wparam.0 != ANIM_TIMER_ID {
                 return LRESULT(0);
             }
@@ -4389,7 +7236,13 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                 let _animating = inner.state.tick(dt);
                 inner.state.timer_tick(now);
                 if inner.state.take_timer_alarm() {
-                    play_timer_alarm();
+                    if inner
+                        .state
+                        .show_timer_toast(inner.state.timer_total_secs, &inner.config)
+                    {
+                        inner.last_urgency_tick = now;
+                        sync_inner_window_region(hwnd, inner);
+                    }
                 }
                 if inner.state.should_animate_spectrum() {
                     inner.state.advance_spectrum(dt);
@@ -4419,6 +7272,25 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
             LRESULT(0)
         }
 
+        WM_DROPFILES => {
+            let hdrop = HDROP(wparam.0 as *mut c_void);
+            let _finish_guard = HdropFinishGuard(hdrop);
+            dnd_diag_log(&format!("WM_DROPFILES: hwnd={hwnd:?}"));
+            match query_dropped_paths(hdrop) {
+                Ok(paths) if !paths.is_empty() => {
+                    let _ = begin_file_drag_hover(hwnd);
+                    add_dropped_paths_to_shelf(hwnd, paths);
+                }
+                Ok(_) => {
+                    set_file_shelf_feedback(hwnd, "Could not read dropped files");
+                }
+                Err(message) => {
+                    set_file_shelf_feedback(hwnd, message);
+                }
+            }
+            LRESULT(0)
+        }
+
         WM_DESTROY => {
             let _ = unsafe { KillTimer(Some(hwnd), ANIM_TIMER_ID) };
             let _ = unsafe { KillTimer(Some(hwnd), FULLSCREEN_DEBOUNCE_TIMER_ID) };
@@ -4430,6 +7302,11 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
             let _ = unsafe { KillTimer(Some(hwnd), AUTO_COLLAPSE_TIMER_ID) };
             let _ = unsafe { KillTimer(Some(hwnd), FILE_SHELF_DRAG_CLOSE_TIMER_ID) };
             let _ = unsafe { KillTimer(Some(hwnd), SPOTLIGHT_CARET_TIMER_ID) };
+            let _ = unsafe { KillTimer(Some(hwnd), TRANSLATE_DEBOUNCE_TIMER_ID) };
+            let _ = unsafe { KillTimer(Some(hwnd), TRANSLATE_CARET_TIMER_ID) };
+            let _ = unsafe { KillTimer(Some(hwnd), CHAT_CARET_TIMER_ID) };
+            let _ = unsafe { KillTimer(Some(hwnd), SHORTCUT_AUTO_CLOSE_TIMER_ID) };
+            let _ = unsafe { KillTimer(Some(hwnd), STARTUP_PEEK_TIMER_ID) };
             let _ = with_window_inner(hwnd, |rc| {
                 if let Ok(mut inner) = rc.try_borrow_mut() {
                     if inner.drop_target_registered {
@@ -4442,6 +7319,15 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                         let _ = unsafe { UnregisterHotKey(Some(hwnd), SPOTLIGHT_HOTKEY_ID) };
                         inner.spotlight_hotkey_registered = false;
                     }
+                    if inner.ask_gemini_hotkey_registered {
+                        let _ = unsafe { UnregisterHotKey(Some(hwnd), ASK_GEMINI_HOTKEY_ID) };
+                        inner.ask_gemini_hotkey_registered = false;
+                    }
+                    if inner.notch_toggle_hotkey_registered {
+                        let _ = unsafe { UnregisterHotKey(Some(hwnd), NOTCH_TOGGLE_HOTKEY_ID) };
+                        inner.notch_toggle_hotkey_registered = false;
+                    }
+                    unregister_dynamic_notch_hotkeys(hwnd, &mut inner);
                     if let Some(mut indexer) = inner.spotlight_indexer.take() {
                         indexer.shutdown();
                     }
@@ -4456,11 +7342,18 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     inner.peek_reveal_pending = false;
                     inner.auto_collapse_pending = false;
                     inner.lyrics_timer_active = false;
+                    inner.translate_caret_timer_active = false;
+                    inner.translate_debounce_pending = false;
+                    inner.chat_caret_timer_active = false;
                     inner.tracking_mouse = false;
                     inner.event_rx = None;
                     inner.cmd_tx = None;
                     inner.lyrics_rx = None;
                     inner.lyrics_req = None;
+                    inner.translate_rx = None;
+                    inner.translate_req = None;
+                    inner.ics_rx = None;
+                    inner.ics_req = None;
                 }
             });
             LRESULT(0)
@@ -4719,3 +7612,10 @@ mod tests {
         );
     }
 }
+
+
+
+
+
+
+

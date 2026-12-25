@@ -1,6 +1,5 @@
-import { useEffect, useId, useMemo, useState } from "react";
-import { AlertCircle, Check, Layers, RotateCcw } from "lucide-react";
-import { UnsavedChangesBar } from "../components/UnsavedChangesBar";
+import { useId } from "react";
+import { AlertCircle, Layers } from "lucide-react";
 import {
   SectionTitle,
   SegmentedControl,
@@ -56,15 +55,10 @@ const DOCK_THEMES: ReadonlyArray<{
       "High-contrast #F2F2F5 light surface (~85% opacity) with dark ink indicators.",
   },
   {
-    value: "frosted",
-    label: "Frosted",
-    summary:
-      "Live Win32 backdrop blur behind the dock pill with a subtle translucent tint and hairline border.",
-  },
-  {
     value: "acrylic",
     label: "Acrylic",
-    summary: "Translucent frosted tint with a top specular rim highlight.",
+    summary:
+      "Translucent frosted tint with a soft top inner highlight and subtle hairline border.",
   },
   {
     value: "translucent",
@@ -74,159 +68,58 @@ const DOCK_THEMES: ReadonlyArray<{
   },
 ];
 
-interface ShellDraft {
-  dockEnabled: boolean;
-  dockTheme: DockTheme;
-  dockMagnification: DockMagnification;
-  dockSize: DockSize;
-  switcherScrimEnabled: boolean;
-}
-
-function shellDraftFromConfig(config: ConfigPayload): ShellDraft {
-  return {
-    dockEnabled: config.dockEnabled,
-    dockTheme: config.dockTheme,
-    dockMagnification: config.dockMagnification ?? 50,
-    dockSize: config.dockSize ?? "small",
-    switcherScrimEnabled: config.switcherScrimEnabled,
-  };
-}
-
-function draftsEqual(a: ShellDraft, b: ShellDraft): boolean {
-  return (
-    a.dockEnabled === b.dockEnabled &&
-    a.dockTheme === b.dockTheme &&
-    a.dockMagnification === b.dockMagnification &&
-    a.dockSize === b.dockSize &&
-    a.switcherScrimEnabled === b.switcherScrimEnabled
-  );
-}
-
 interface ShellPageProps {
   config: ConfigPayload;
   moduleStatus: ModuleStatusPayload;
-  saving?: boolean;
   onUpdate: (patch: SaveConfigInput) => void;
 }
 
 export function ShellPage({
   config,
   moduleStatus,
-  saving = false,
   onUpdate,
 }: ShellPageProps) {
   const dockEnableLabelId = useId();
   const switcherScrimLabelId = useId();
-  const stageAutoRestoreLabelId = useId();
 
   const shellInstalled = moduleStatus.shellInstalled;
   const shellRunning = moduleStatus.shellRunning;
   const controlsLocked = !shellInstalled;
 
-  const savedDraft = useMemo(
-    () => shellDraftFromConfig(config),
-    [
-      config.dockEnabled,
-      config.dockTheme,
-      config.dockMagnification,
-      config.dockSize,
-      config.switcherScrimEnabled,
-    ],
-  );
-  const [draft, setDraft] = useState<ShellDraft>(savedDraft);
-
-  // Sync draft whenever config reloads from disk or after Apply succeeds.
-  useEffect(() => {
-    setDraft(savedDraft);
-  }, [savedDraft]);
-
-  const isDirty = !draftsEqual(draft, savedDraft);
-
-  const patchDraft = (patch: Partial<ShellDraft>) => {
-    setDraft((prev) => ({ ...prev, ...patch }));
-  };
-
-  const handleApply = () => {
-    if (!isDirty || saving || controlsLocked) return;
-    onUpdate({
-      dockEnabled: draft.dockEnabled,
-      dockTheme: draft.dockTheme,
-      dockMagnification: draft.dockMagnification,
-      dockSize: draft.dockSize,
-      switcherScrimEnabled: draft.switcherScrimEnabled,
-    });
-  };
-
-  const handleReset = () => {
-    if (!isDirty || saving) return;
-    setDraft(savedDraft);
-  };
-
+  const dockMagnification = config.dockMagnification ?? 50;
+  const dockSize = config.dockSize ?? "small";
   const activeThemeMeta =
-    DOCK_THEMES.find((t) => t.value === draft.dockTheme) ?? DOCK_THEMES[0];
+    DOCK_THEMES.find((t) => t.value === config.dockTheme) ?? DOCK_THEMES[0];
 
   return (
     <div className="space-y-6 pb-8">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2.5">
-            <h1 className="text-[18px] font-semibold tracking-tight text-[var(--text-primary)]">
-              Shell
-            </h1>
-            {!shellInstalled ? (
-              <span className="rounded-full border border-[var(--border-banner-warn)] bg-[var(--bg-banner-warn)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-banner-warn)]">
-                Not Installed
-              </span>
-            ) : shellRunning ? (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-500">
-                <span
-                  aria-hidden="true"
-                  className="h-1.5 w-1.5 rounded-full bg-emerald-500"
-                />
-                Running
-              </span>
-            ) : (
-              <span className="rounded-full border border-[var(--border-card)] bg-[var(--bg-badge)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
-                Stopped
-              </span>
-            )}
-          </div>
-          <p className="mt-0.5 text-[12.5px] text-[var(--text-secondary)]">
-            Configure Dock, App Switcher, and Stage Manager. Click Apply to save
-            and live-reload.
-          </p>
+      <div>
+        <div className="flex items-center gap-2.5">
+          <h1 className="text-[18px] font-semibold tracking-tight text-[var(--text-primary)]">
+            Shell
+          </h1>
+          {!shellInstalled ? (
+            <span className="rounded-full border border-[var(--border-banner-warn)] bg-[var(--bg-banner-warn)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-banner-warn)]">
+              Not Installed
+            </span>
+          ) : shellRunning ? (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-500">
+              <span
+                aria-hidden="true"
+                className="h-1.5 w-1.5 rounded-full bg-emerald-500"
+              />
+              Running
+            </span>
+          ) : (
+            <span className="rounded-full border border-[var(--border-card)] bg-[var(--bg-badge)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
+              Stopped
+            </span>
+          )}
         </div>
-
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            disabled={!isDirty || saving}
-            onClick={handleReset}
-            className={[
-              "inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-[12px] font-medium transition-colors duration-100",
-              isDirty && !saving
-                ? "cursor-pointer border-[var(--border-card)] bg-[var(--bg-card)] text-[var(--text-primary)] hover:bg-[var(--bg-nav-hover)]"
-                : "cursor-not-allowed border-[var(--border-subtle)] bg-transparent text-[var(--text-muted)] opacity-50",
-            ].join(" ")}
-          >
-            <RotateCcw size={12.5} aria-hidden="true" />
-            Reset
-          </button>
-          <button
-            type="button"
-            disabled={!isDirty || saving || controlsLocked}
-            onClick={handleApply}
-            className={[
-              "inline-flex h-8 items-center gap-1.5 rounded-lg px-3.5 text-[12px] font-semibold transition-all duration-100",
-              isDirty && !saving && !controlsLocked
-                ? "cursor-pointer bg-emerald-500 text-zinc-950 shadow-sm hover:bg-emerald-400"
-                : "cursor-not-allowed border border-[var(--border-subtle)] bg-[var(--bg-badge)] text-[var(--text-muted)] opacity-60",
-            ].join(" ")}
-          >
-            <Check size={13} strokeWidth={2.4} aria-hidden="true" />
-            {saving ? "Applying…" : "Apply"}
-          </button>
-        </div>
+        <p className="mt-0.5 text-[12.5px] text-[var(--text-secondary)]">
+          Configure Dock, App Switcher, and Stage Manager. Changes apply live
+          and save automatically.
+        </p>
       </div>
 
       {/* Not Installed Banner */}
@@ -255,12 +148,7 @@ export function ShellPage({
           controlsLocked ? "opacity-60" : "",
         ].join(" ")}
       >
-        <SectionTitle
-          title="Dock"
-          badge={
-            shellInstalled && !shellRunning ? "Applies on launch" : undefined
-          }
-        />
+        <SectionTitle title="Dock" />
         <SettingCard>
           <div className="flex items-start justify-between gap-4 px-4 py-3.5">
             <div>
@@ -273,17 +161,16 @@ export function ShellPage({
               <p className="mt-1 text-[12px] leading-relaxed text-[var(--text-secondary)]">
                 Replaces the Windows Taskbar with the Intellihide Floating
                 Bottom Dock. Turning this off automatically restores the native
-                Windows Taskbar and adjusts Control Panel &amp; Hidden Icons
-                popup positions to the native anchor.
+                Windows Taskbar and adjusts tray popup anchors.
               </p>
             </div>
             <div className="pt-0.5">
               <ToggleSwitch
                 id="shell-dock-enabled-switch"
                 labelledBy={dockEnableLabelId}
-                checked={draft.dockEnabled}
+                checked={config.dockEnabled}
                 disabled={controlsLocked}
-                onChange={(next) => patchDraft({ dockEnabled: next })}
+                onChange={(next) => onUpdate({ dockEnabled: next })}
               />
             </div>
           </div>
@@ -307,13 +194,13 @@ export function ShellPage({
               <SegmentedControl
                 ariaLabel="Dock Theme"
                 options={DOCK_THEMES}
-                value={draft.dockTheme}
+                value={config.dockTheme}
                 disabled={controlsLocked}
-                onChange={(next) => patchDraft({ dockTheme: next })}
+                onChange={(next) => onUpdate({ dockTheme: next })}
               />
             </div>
 
-            <div className="mt-3.5 flex items-center justify-between gap-4 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card-subtle)] px-3.5 py-3">
+            <div className="mt-3 flex items-center justify-between gap-4 px-0.5 pt-1">
               <p className="text-[12px] leading-relaxed text-[var(--text-secondary)]">
                 {activeThemeMeta.summary}
               </p>
@@ -322,15 +209,13 @@ export function ShellPage({
                 aria-hidden="true"
                 className={[
                   "flex h-9 shrink-0 items-center gap-2 rounded-lg px-3 transition-colors duration-150",
-                  draft.dockTheme === "dark" &&
+                  config.dockTheme === "dark" &&
                     "border border-white/[0.12] bg-[#141416]/95",
-                  draft.dockTheme === "light" &&
+                  config.dockTheme === "light" &&
                     "border border-black/15 bg-[#F2F2F5]",
-                  draft.dockTheme === "frosted" &&
-                    "border border-white/[0.18] bg-[#18181B]/70 backdrop-blur-md shadow-sm",
-                  draft.dockTheme === "acrylic" &&
-                    "border-x border-b border-t border-x-white/20 border-b-white/15 border-t-white/40 bg-zinc-700/55",
-                  draft.dockTheme === "translucent" &&
+                  config.dockTheme === "acrylic" &&
+                    "border border-white/[0.16] bg-zinc-800/60",
+                  config.dockTheme === "translucent" &&
                     "border border-dashed border-[var(--border-strong)] bg-transparent",
                 ]
                   .filter(Boolean)
@@ -341,9 +226,9 @@ export function ShellPage({
                     <span
                       className={[
                         "h-3.5 w-3.5 rounded-[4px]",
-                        draft.dockTheme === "light"
+                        config.dockTheme === "light"
                           ? "bg-zinc-800"
-                          : draft.dockTheme === "translucent"
+                          : config.dockTheme === "translucent"
                             ? "bg-[var(--text-primary)]"
                             : "bg-zinc-200",
                       ].join(" ")}
@@ -352,9 +237,9 @@ export function ShellPage({
                       className={[
                         "h-1 w-1 rounded-full",
                         dot === 0
-                          ? draft.dockTheme === "light"
+                          ? config.dockTheme === "light"
                             ? "bg-zinc-900"
-                            : draft.dockTheme === "translucent"
+                            : config.dockTheme === "translucent"
                               ? "bg-[var(--text-primary)]"
                               : "bg-white"
                           : "opacity-0",
@@ -380,10 +265,10 @@ export function ShellPage({
               <SegmentedControl
                 ariaLabel="Dock Magnification"
                 options={DOCK_MAGNIFICATIONS}
-                value={String(draft.dockMagnification) as DockMagnificationKey}
+                value={String(dockMagnification) as DockMagnificationKey}
                 disabled={controlsLocked}
                 onChange={(next) =>
-                  patchDraft({
+                  onUpdate({
                     dockMagnification: Number(next) as DockMagnification,
                   })
                 }
@@ -404,9 +289,9 @@ export function ShellPage({
               <SegmentedControl
                 ariaLabel="Dock Size"
                 options={DOCK_SIZES}
-                value={draft.dockSize}
+                value={dockSize}
                 disabled={controlsLocked}
-                onChange={(next) => patchDraft({ dockSize: next })}
+                onChange={(next) => onUpdate({ dockSize: next })}
               />
             </div>
           </div>
@@ -422,12 +307,7 @@ export function ShellPage({
           controlsLocked ? "opacity-60" : "",
         ].join(" ")}
       >
-        <SectionTitle
-          title="App Switcher"
-          badge={
-            shellInstalled && !shellRunning ? "Applies on launch" : undefined
-          }
-        />
+        <SectionTitle title="App Switcher" />
         <SettingCard>
           <div className="flex items-start justify-between gap-4 px-4 py-3.5">
             <div>
@@ -447,11 +327,9 @@ export function ShellPage({
               <ToggleSwitch
                 id="shell-switcher-scrim-switch"
                 labelledBy={switcherScrimLabelId}
-                checked={draft.switcherScrimEnabled}
+                checked={config.switcherScrimEnabled}
                 disabled={controlsLocked}
-                onChange={(next) =>
-                  patchDraft({ switcherScrimEnabled: next })
-                }
+                onChange={(next) => onUpdate({ switcherScrimEnabled: next })}
               />
             </div>
           </div>
@@ -467,61 +345,30 @@ export function ShellPage({
           controlsLocked ? "opacity-60" : "",
         ].join(" ")}
       >
-        <SectionTitle title="Stage Manager" badge="Runtime" />
+        <SectionTitle title="Stage Manager" />
         <SettingCard>
-          <div className="flex items-start justify-between gap-4 px-4 py-3.5">
-            <div className="flex items-start gap-3">
-              <Layers
-                size={16}
-                className="mt-0.5 shrink-0 text-[var(--text-secondary)]"
-                aria-hidden="true"
-              />
-              <div>
-                <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
-                  Dual-Swap Window Staging
-                </div>
-                <p className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
-                  Toggle Stage Manager anytime via{" "}
-                  <kbd className="rounded border border-[var(--border-card)] bg-[var(--bg-kbd)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-primary)]">
-                    Ctrl+Shift+Alt+S
-                  </kbd>{" "}
-                  or the Dock right-click menu. Staged windows persist safely to
-                  disk and restore automatically on exit or crash recovery.
-                </p>
-              </div>
-            </div>
-          </div>
-
-          <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+          <div className="flex items-start gap-3 px-4 py-3.5">
+            <Layers
+              size={16}
+              className="mt-0.5 shrink-0 text-[var(--text-secondary)]"
+              aria-hidden="true"
+            />
             <div>
-              <div
-                id={stageAutoRestoreLabelId}
-                className="text-[13px] font-medium text-[var(--text-primary)]"
-              >
-                Auto-restore staged windows on exit
+              <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                Dual-Swap Window Staging
               </div>
-              <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
-                Always enabled by design to guarantee zero orphaned off-screen
-                windows. Additional Stage Manager options will appear here.
+              <p className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
+                Toggle Stage Manager anytime via{" "}
+                <kbd className="rounded border border-[var(--border-card)] bg-[var(--bg-kbd)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-primary)]">
+                  Ctrl+Shift+Alt+S
+                </kbd>{" "}
+                or the Dock right-click menu. Staged windows persist safely to
+                disk and restore automatically on exit or crash recovery.
               </p>
             </div>
-            <ToggleSwitch
-              id="stage-manager-auto-restore-switch"
-              labelledBy={stageAutoRestoreLabelId}
-              checked={true}
-              disabled
-            />
           </div>
         </SettingCard>
       </section>
-
-      <UnsavedChangesBar
-        visible={isDirty}
-        message="You have unsaved Shell changes."
-        saving={saving}
-        onReset={handleReset}
-        onApply={handleApply}
-      />
     </div>
   );
 }

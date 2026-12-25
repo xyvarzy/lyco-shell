@@ -14,15 +14,17 @@ use windows::Win32::Foundation::{
     LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
     D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ROUNDED_RECT,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Image,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
+    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1Bitmap1, ID2D1DeviceContext,
+    ID2D1Image, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
+use windows::Foundation::Numerics::Vector2;
 use windows::Win32::Graphics::DirectComposition::{IDCompositionTarget, IDCompositionVisual};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -34,8 +36,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmFlush,
-    DwmSetWindowAttribute,
+    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_CLOAKED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmFlush, DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN,
@@ -237,6 +239,12 @@ const TIMER_ID_PREVIEW_WATCH: usize = 19;
 
 const EDGE_POLL_INTERVAL_MS: u32 = 28;
 const APPS_SYNC_INTERVAL_MS: u32 = 1_500;
+/// Short re-check window after `EVENT_SYSTEM_FOREGROUND` (`DesktopChanged`) so Start Menu /
+/// Search activation is never missed if `GetForegroundWindow()` settles ~50-150 ms later.
+const START_MENU_RECHECK_WINDOW: Duration = Duration::from_millis(220);
+const START_MENU_RECHECK_INTERVAL: Duration = Duration::from_millis(55);
+/// Lightweight poll interval while fullscreen/suppressed or Start Menu is open.
+const START_MENU_POLL_INTERVAL: Duration = Duration::from_millis(110);
 const TRAY_CLOCK_INTERVAL_MS: u32 = 1_000;
 const TRAY_STATUS_INTERVAL_MS: u32 = 1_500;
 const TASKBAR_WATCHDOG_INTERVAL_MS: u32 = 100;
@@ -1441,7 +1449,7 @@ impl DockRenderer {
                 // Configure foreground/dot/divider/tooltip brush palette for the active theme.
                 match theme {
                     DockTheme::Light => {
-                        self.divider_brush.SetColor(&rgba_u8(0x14, 0x16, 0x1E, 0.14));
+                        self.divider_brush.SetColor(&rgba_u8(0x14, 0x16, 0x1E, 0.34));
                         self.hover_brush.SetColor(&rgba_u8(0x14, 0x16, 0x1E, 0.08));
                         self.fallback_tile_brush
                             .SetColor(&rgba_u8(0x14, 0x16, 0x1E, 0.10));
@@ -1460,11 +1468,8 @@ impl DockRenderer {
                         self.tooltip_border_brush
                             .SetColor(&rgba_u8(0x18, 0x18, 0x1E, 0.16));
                     }
-                    DockTheme::Dark
-                    | DockTheme::Frosted
-                    | DockTheme::Acrylic
-                    | DockTheme::Translucent => {
-                        self.divider_brush.SetColor(&rgba_u8(0xFF, 0xFF, 0xFF, 0.14));
+                    DockTheme::Dark | DockTheme::Acrylic | DockTheme::Translucent => {
+                        self.divider_brush.SetColor(&rgba_u8(0xFF, 0xFF, 0xFF, 0.38));
                         self.hover_brush.SetColor(&rgba_u8(0xFF, 0xFF, 0xFF, 0.10));
                         self.fallback_tile_brush
                             .SetColor(&rgba_u8(0xFF, 0xFF, 0xFF, 0.14));
@@ -1566,17 +1571,55 @@ impl DockRenderer {
                                 None::<&ID2D1StrokeStyle>,
                             );
                         }
-                        DockTheme::Frosted => {
-                            // Keep D2D tint light when the dedicated rounded backdrop HWND is
-                            // actively blurring behind the pill so the live backdrop shines through;
-                            // fall back cleanly to a richer semi-transparent tint if unavailable.
-                            let tint_alpha = if frosted_backdrop_active { 0.22 } else { 0.72 };
+                        DockTheme::Acrylic => {
+                            // Translucent acrylic glass (pure Direct2D inside `WS_EX_NOREDIRECTIONBITMAP`
+                            // so rounded corners stay crisp with zero rectangular blur bleed or 144fps stutter):
+                            // 1. Neutral translucent frosted tint readable over both light & dark wallpapers.
                             self.pill_transparent_brush
-                                .SetColor(&rgba_u8(0x18, 0x18, 0x1B, tint_alpha));
+                                .SetColor(&rgba_u8(0x1C, 0x1E, 0x26, 0.56));
                             self.pill_transparent_brush.SetOpacity(vis);
                             self.d2d_context
                                 .FillRoundedRectangle(&pill_rr, &self.pill_transparent_brush);
 
+                            // 2. Soft top-edge inner highlight gradient (white ~11% -> 0% over top 36% height),
+                            // replacing the harsh mid-height glossy split.
+                            let top_h = (pill_rc.bottom - pill_rc.top) * 0.36;
+                            let stops = [
+                                D2D1_GRADIENT_STOP {
+                                    position: 0.0,
+                                    color: rgba_u8(0xFF, 0xFF, 0xFF, 0.11 * vis),
+                                },
+                                D2D1_GRADIENT_STOP {
+                                    position: 1.0,
+                                    color: rgba_u8(0xFF, 0xFF, 0xFF, 0.0),
+                                },
+                            ];
+                            if let Ok(stop_col) = ID2D1RenderTarget::CreateGradientStopCollection(
+                                &self.d2d_context,
+                                &stops,
+                                D2D1_GAMMA_2_2,
+                                D2D1_EXTEND_MODE_CLAMP,
+                            ) {
+                                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                                    startPoint: Vector2 {
+                                        x: pill_rc.left,
+                                        y: pill_rc.top,
+                                    },
+                                    endPoint: Vector2 {
+                                        x: pill_rc.left,
+                                        y: pill_rc.top + top_h,
+                                    },
+                                };
+                                if let Ok(grad_brush) = self
+                                    .d2d_context
+                                    .CreateLinearGradientBrush(&props, None, &stop_col)
+                                {
+                                    self.d2d_context
+                                        .FillRoundedRectangle(&pill_rr, &grad_brush);
+                                }
+                            }
+
+                            // 3. Soft 1px hairline outer border (white ~16% opacity).
                             self.border_transparent_brush
                                 .SetColor(&rgba_u8(0xFF, 0xFF, 0xFF, 0.16));
                             self.border_transparent_brush.SetOpacity(vis);
@@ -1586,78 +1629,6 @@ impl DockRenderer {
                                 1.0,
                                 None::<&ID2D1StrokeStyle>,
                             );
-                        }
-                        DockTheme::Acrylic => {
-                            // Liquid Glass / Frosted Glass (pure Direct2D inside `WS_EX_NOREDIRECTIONBITMAP`
-                            // so rounded corners stay crisp with zero rectangular blur bleed or 144fps stutter):
-                            // 1. Neutral translucent frosted tint readable over both light & dark wallpapers.
-                            self.pill_transparent_brush
-                                .SetColor(&rgba_u8(0x1C, 0x1E, 0x26, 0.56));
-                            self.pill_transparent_brush.SetOpacity(vis);
-                            self.d2d_context
-                                .FillRoundedRectangle(&pill_rr, &self.pill_transparent_brush);
-
-                            // 2. Upper-half frosted luminous sheen clipped strictly inside the top half.
-                            let mid_y = pill_rc.top + (pill_rc.bottom - pill_rc.top) * 0.48;
-                            let top_half_clip = D2D_RECT_F {
-                                left: pill_rc.left,
-                                top: pill_rc.top,
-                                right: pill_rc.right,
-                                bottom: mid_y,
-                            };
-                            self.d2d_context.PushAxisAlignedClip(
-                                &top_half_clip,
-                                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                            );
-                            self.pill_transparent_brush
-                                .SetColor(&rgba_u8(0xFF, 0xFF, 0xFF, 0.09));
-                            self.pill_transparent_brush.SetOpacity(vis);
-                            self.d2d_context
-                                .FillRoundedRectangle(&pill_rr, &self.pill_transparent_brush);
-                            self.d2d_context.PopAxisAlignedClip();
-
-                            // 3. Outer subtle dark contrast hairline + frosted glass perimeter border.
-                            self.border_solid_brush
-                                .SetColor(&rgba_u8(0x00, 0x00, 0x00, 0.18));
-                            self.border_solid_brush.SetOpacity(vis);
-                            self.d2d_context.DrawRoundedRectangle(
-                                &pill_rr,
-                                &self.border_solid_brush,
-                                1.0,
-                                None::<&ID2D1StrokeStyle>,
-                            );
-
-                            self.border_transparent_brush
-                                .SetColor(&rgba_u8(0xFF, 0xFF, 0xFF, 0.24));
-                            self.border_transparent_brush.SetOpacity(vis);
-                            self.d2d_context.DrawRoundedRectangle(
-                                &border_rr,
-                                &self.border_transparent_brush,
-                                1.0,
-                                None::<&ID2D1StrokeStyle>,
-                            );
-
-                            // 4. Crisp Liquid Glass top specular rim highlight along the upper edge.
-                            let top_rim_clip = D2D_RECT_F {
-                                left: pill_rc.left,
-                                top: pill_rc.top,
-                                right: pill_rc.right,
-                                bottom: pill_rc.top + 10.0,
-                            };
-                            self.d2d_context.PushAxisAlignedClip(
-                                &top_rim_clip,
-                                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                            );
-                            self.border_transparent_brush
-                                .SetColor(&rgba_u8(0xFF, 0xFF, 0xFF, 0.44));
-                            self.border_transparent_brush.SetOpacity(vis);
-                            self.d2d_context.DrawRoundedRectangle(
-                                &border_rr,
-                                &self.border_transparent_brush,
-                                1.0,
-                                None::<&ID2D1StrokeStyle>,
-                            );
-                            self.d2d_context.PopAxisAlignedClip();
                         }
                         DockTheme::Translucent => {}
                     }
@@ -1671,13 +1642,28 @@ impl DockRenderer {
 
                 // Fixed bottom baseline inside pill so magnified icons rise smoothly above pill.
                 let icon_base_size = layout.metrics.icon_base_size;
-                let icon_baseline_y = pill_rc.bottom
-                    - (((pill_rc.bottom - pill_rc.top) - icon_base_size) * 0.5 + 1.0);
-                let div_top = pill_rc.top + 10.0;
-                let div_bottom = pill_rc.bottom - 10.0;
+                let pill_h = (pill_rc.bottom - pill_rc.top).max(16.0);
+                let icon_baseline_y = pill_rc.bottom - ((pill_h - icon_base_size) * 0.5 + 1.0);
+                let div_pad_y = (pill_h * 0.20).clamp(9.0, 14.0);
+                let div_top = pill_rc.top + div_pad_y;
+                let div_bottom = pill_rc.bottom - div_pad_y;
+                let div_w = 1.25_f32;
+                let draw_divider = |ctx: &ID2D1DeviceContext, x: f32, brush: &ID2D1SolidColorBrush| {
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: x,
+                            top: div_top,
+                            right: x + div_w,
+                            bottom: div_bottom,
+                        },
+                        radiusX: div_w * 0.5,
+                        radiusY: div_w * 0.5,
+                    };
+                    ctx.FillRoundedRectangle(&rr, brush);
+                };
                 let mut tooltip_anchor: Option<(f32, f32, &[u16])> = None;
 
-                // --- 0. Windows 11 Start Button (2x2 vector grid) + 1px Hairline Divider ---
+                // --- 0. Windows 11 Start Button (blue 2x2 vector gradient) + Divider ---
                 {
                     let start_cx = (layout.start_rect.left + layout.start_rect.right) * 0.5;
                     let start_base_size = icon_base_size * start_scale;
@@ -1690,12 +1676,13 @@ impl DockRenderer {
                         right: start_cx + start_draw_size * 0.5,
                         bottom: start_cy + start_draw_size * 0.5,
                     };
-                    let start_brush = if start_hover_progress > 0.25 {
-                        &self.text_bright_brush
-                    } else {
-                        &self.text_primary_brush
-                    };
-                    draw_windows_start_logo(&self.d2d_context, start_icon_rc, start_brush);
+                    draw_windows_start_logo(
+                        &self.d2d_context,
+                        start_icon_rc,
+                        start_hover_progress,
+                        vis,
+                        &self.text_bright_brush,
+                    );
 
                     if tooltip_item == Some(TooltipItem::Start) {
                         const START_LABEL_UTF16: &[u16] = &[
@@ -1708,26 +1695,12 @@ impl DockRenderer {
                         tooltip_anchor = Some((start_cx, start_base_top, START_LABEL_UTF16));
                     }
 
-                    let start_div = D2D_RECT_F {
-                        left: layout.start_divider_x,
-                        top: div_top,
-                        right: layout.start_divider_x + 1.0,
-                        bottom: div_bottom,
-                    };
-                    self.d2d_context
-                        .FillRectangle(&start_div, &self.divider_brush);
+                    draw_divider(&self.d2d_context, layout.start_divider_x, &self.divider_brush);
                 }
 
                 // --- 1. Pinned Apps + optional Divider + Unpinned Running Apps ---
                 if let Some(pin_div_x) = layout.pinned_divider_x {
-                    let pin_div = D2D_RECT_F {
-                        left: pin_div_x,
-                        top: div_top,
-                        right: pin_div_x + 1.0,
-                        bottom: div_bottom,
-                    };
-                    self.d2d_context
-                        .FillRectangle(&pin_div, &self.divider_brush);
+                    draw_divider(&self.d2d_context, pin_div_x, &self.divider_brush);
                 }
 
                 for (idx, (app, &slot_rc)) in apps.iter().zip(layout.app_rects.iter()).enumerate() {
@@ -1761,59 +1734,6 @@ impl DockRenderer {
                     } else {
                         base_alpha
                     };
-
-                    // Windows 11-style stacked card plate peeking behind the right edge when > 1 window.
-                    if app.windows.len() > 1 {
-                        let peek_x = (3.5 * app.scale * app.click_scale).clamp(2.5, 5.0);
-                        let inset_y = (draw_size * 0.08).clamp(1.5, 3.5);
-                        let card_rc = D2D_RECT_F {
-                            left: icon_rc.left + peek_x,
-                            top: icon_rc.top + inset_y,
-                            right: icon_rc.right + peek_x,
-                            bottom: icon_rc.bottom - inset_y,
-                        };
-                        let card_r = (draw_size * 0.22).clamp(5.0, 8.0);
-                        let card_rr = D2D1_ROUNDED_RECT {
-                            rect: card_rc,
-                            radiusX: card_r,
-                            radiusY: card_r,
-                        };
-                        let (fill_col, stroke_col) = match theme {
-                            DockTheme::Dark => (
-                                rgba_u8(0xFF, 0xFF, 0xFF, 0.14),
-                                rgba_u8(0xFF, 0xFF, 0xFF, 0.24),
-                            ),
-                            DockTheme::Light => (
-                                rgba_u8(0x18, 0x18, 0x1E, 0.12),
-                                rgba_u8(0x18, 0x18, 0x1E, 0.22),
-                            ),
-                            DockTheme::Frosted => (
-                                rgba_u8(0xFF, 0xFF, 0xFF, 0.16),
-                                rgba_u8(0xFF, 0xFF, 0xFF, 0.26),
-                            ),
-                            DockTheme::Acrylic => (
-                                rgba_u8(0xFF, 0xFF, 0xFF, 0.18),
-                                rgba_u8(0xFF, 0xFF, 0xFF, 0.30),
-                            ),
-                            DockTheme::Translucent => (
-                                rgba_u8(0x16, 0x16, 0x1B, 0.38),
-                                rgba_u8(0xFF, 0xFF, 0xFF, 0.26),
-                            ),
-                        };
-                        self.shadow_brush.SetColor(&fill_col);
-                        self.shadow_brush.SetOpacity(base_alpha);
-                        self.d2d_context
-                            .FillRoundedRectangle(&card_rr, &self.shadow_brush);
-                        self.border_solid_brush.SetColor(&stroke_col);
-                        self.border_solid_brush.SetOpacity(base_alpha);
-                        self.d2d_context.DrawRoundedRectangle(
-                            &card_rr,
-                            &self.border_solid_brush,
-                            1.0,
-                            None::<&ID2D1StrokeStyle>,
-                        );
-                        self.shadow_brush.SetColor(&rgba_u8(0, 0, 0, 0.25));
-                    }
 
                     // Icon lookup priority: AUMID Shell image (UWP/Store) -> Pinned exe/.lnk path -> HWND icon.
                     let aumid_bmp = app
@@ -1866,39 +1786,40 @@ impl DockRenderer {
                         self.text_primary_brush.SetOpacity(vis);
                     }
 
-                    // Running indicator dot: drawn ONLY when the app is currently running (`hwnd.is_some()`).
+                    // Multi-Dot running indicator beneath the icon: 1 dot (1 window), 2 dots (2 windows),
+                    // or max 3 dots (3+ windows), centered horizontally and tracking hover magnification.
                     if app.hwnd.is_some() {
-                        let dot_y = pill_rc.bottom - 4.5;
-                        if app.is_foreground {
-                            self.active_dot_brush.SetOpacity(base_alpha);
-                            let active_pill = D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F {
-                                    left: icon_cx - 5.0,
-                                    top: dot_y - 1.25,
-                                    right: icon_cx + 5.0,
-                                    bottom: dot_y + 1.25,
-                                },
-                                radiusX: 1.25,
-                                radiusY: 1.25,
-                            };
-                            self.d2d_context
-                                .FillRoundedRectangle(&active_pill, &self.active_dot_brush);
-                        } else {
-                            let dot_opacity = (0.68 + 0.30 * hp) * base_alpha;
-                            self.inactive_dot_brush.SetOpacity(dot_opacity);
-                            let dot_r = 1.75_f32;
+                        let dot_count = app.windows.len().clamp(1, 3);
+                        let dot_y = pill_rc.bottom - 5.5;
+                        let dot_r = 1.8_f32; // 3.6 px diameter
+                        let dot_gap = 3.4_f32;
+                        let step = dot_r * 2.0 + dot_gap;
+                        let total_w = (dot_count as f32 - 1.0) * step;
+                        let start_x = icon_cx - total_w * 0.5;
+                        let active_idx = if dot_count == 3 { 1 } else { 0 };
+                        let dim_opacity = (0.48 + 0.14 * hp) * base_alpha;
+
+                        self.active_dot_brush.SetOpacity(base_alpha);
+                        self.inactive_dot_brush.SetOpacity(dim_opacity);
+
+                        for i in 0..dot_count {
+                            let dx = start_x + (i as f32) * step;
                             let dot = D2D1_ROUNDED_RECT {
                                 rect: D2D_RECT_F {
-                                    left: icon_cx - dot_r,
+                                    left: dx - dot_r,
                                     top: dot_y - dot_r,
-                                    right: icon_cx + dot_r,
+                                    right: dx + dot_r,
                                     bottom: dot_y + dot_r,
                                 },
                                 radiusX: dot_r,
                                 radiusY: dot_r,
                             };
-                            self.d2d_context
-                                .FillRoundedRectangle(&dot, &self.inactive_dot_brush);
+                            let brush = if app.is_foreground && i == active_idx {
+                                &self.active_dot_brush
+                            } else {
+                                &self.inactive_dot_brush
+                            };
+                            self.d2d_context.FillRoundedRectangle(&dot, brush);
                         }
                     }
                 }
@@ -1906,14 +1827,8 @@ impl DockRenderer {
                 // Reset hover brush opacity for chevron & tray buttons.
                 self.hover_brush.SetOpacity(vis);
 
-                // --- 2. Vertical 1px Hairline Divider before Chevron ---
-                let div1 = D2D_RECT_F {
-                    left: layout.divider_x,
-                    top: div_top,
-                    right: layout.divider_x + 1.0,
-                    bottom: div_bottom,
-                };
-                self.d2d_context.FillRectangle(&div1, &self.divider_brush);
+                // --- 2. Vertical Divider before Chevron ---
+                draw_divider(&self.d2d_context, layout.divider_x, &self.divider_brush);
 
                 // --- 3. Chevron Toggle Button (Segoe Fluent Icons: `>` E76C / `<` E76B) ---
                 if hover == DockHoverTarget::Chevron {
@@ -2054,14 +1969,8 @@ impl DockRenderer {
                         );
                     }
 
-                    // 4c. Hairline vertical divider before Clock/Date + Notification Bell
-                    let div2 = D2D_RECT_F {
-                        left: layout.drawer_divider_x,
-                        top: div_top,
-                        right: layout.drawer_divider_x + 1.0,
-                        bottom: div_bottom,
-                    };
-                    self.d2d_context.FillRectangle(&div2, &self.divider_brush);
+                    // 4c. Vertical divider before Clock/Date + Notification Bell
+                    draw_divider(&self.d2d_context, layout.drawer_divider_x, &self.divider_brush);
 
                     // 4d. 2-line Clock/Date (`11:11` / `12/21/26`) + Notification Bell (`EA8F`, `Win + N`)
                     let cn_rc = layout.clock_notify_rect;
@@ -2227,7 +2136,7 @@ impl DockRenderer {
                                 DockTheme::Dark
                                 | DockTheme::Light
                                 | DockTheme::Translucent => &self.tooltip_bg_brush,
-                                DockTheme::Frosted | DockTheme::Acrylic => {
+                                DockTheme::Acrylic => {
                                     self.tooltip_bg_brush
                                         .SetColor(&rgba_u8(0x1C, 0x1E, 0x26, 0.78));
                                     &self.tooltip_bg_brush
@@ -2276,11 +2185,14 @@ impl DockRenderer {
     }
 }
 
-/// Crisp monochrome Windows 11 Start logo (symmetric 2x2 grid) drawn in Direct2D.
+/// Crisp Windows 11 blue Start logo (symmetric 2x2 grid with diagonal cyan-to-blue gradient)
+/// drawn in Direct2D so it stays razor-sharp at every DPI scale.
 unsafe fn draw_windows_start_logo(
     ctx: &ID2D1DeviceContext,
     icon_rc: D2D_RECT_F,
-    brush: &ID2D1SolidColorBrush,
+    hover_progress: f32,
+    opacity: f32,
+    fallback_brush: &ID2D1SolidColorBrush,
 ) {
     let w = (icon_rc.right - icon_rc.left).max(4.0);
     let h = (icon_rc.bottom - icon_rc.top).max(4.0);
@@ -2294,6 +2206,52 @@ unsafe fn draw_windows_start_logo(
     let cell_w = (grid_w - gap) * 0.5;
     let cell_h = (grid_h - gap) * 0.5;
     let radius = (cell_w * 0.14).clamp(1.0, 1.8);
+
+    let hp = hover_progress.clamp(0.0, 1.0);
+    let boost = (hp * 16.0).round() as u8;
+    let stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: rgba_u8(
+                0x4C_u8.saturating_add(boost),
+                0xC2_u8.saturating_add(boost),
+                0xFF,
+                opacity.clamp(0.0, 1.0),
+            ),
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: rgba_u8(
+                0x00_u8.saturating_add(boost / 2),
+                0x67_u8.saturating_add(boost),
+                0xC0_u8.saturating_add(boost),
+                opacity.clamp(0.0, 1.0),
+            ),
+        },
+    ];
+
+    let grad_brush = unsafe {
+        ID2D1RenderTarget::CreateGradientStopCollection(
+            ctx,
+            &stops,
+            D2D1_GAMMA_2_2,
+            D2D1_EXTEND_MODE_CLAMP,
+        )
+        .ok()
+        .and_then(|stop_col| {
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: Vector2 {
+                    x: grid_left,
+                    y: grid_top,
+                },
+                endPoint: Vector2 {
+                    x: grid_left + grid_w,
+                    y: grid_top + grid_h,
+                },
+            };
+            ctx.CreateLinearGradientBrush(&props, None, &stop_col).ok()
+        })
+    };
 
     for row in 0..2 {
         for col in 0..2 {
@@ -2309,7 +2267,11 @@ unsafe fn draw_windows_start_logo(
                 radiusX: radius,
                 radiusY: radius,
             };
-            unsafe { ctx.FillRoundedRectangle(&cell, brush) };
+            if let Some(ref gb) = grad_brush {
+                unsafe { ctx.FillRoundedRectangle(&cell, gb) };
+            } else {
+                unsafe { ctx.FillRoundedRectangle(&cell, fallback_brush) };
+            }
         }
     }
 }
@@ -2384,6 +2346,11 @@ pub struct FloatingDock {
     context_menu_open: bool,
     intellihide_obstructed: bool,
     fullscreen_active: bool,
+    start_menu_open: bool,
+    start_menu_recheck_until: Option<Instant>,
+    last_start_menu_poll: Option<Instant>,
+    last_fg_hwnd_checked: HWND,
+    last_fg_was_start_menu: bool,
     overview_active: bool,
     edge_revealed: bool,
     edge_dwell_start: Option<Instant>,
@@ -2580,6 +2547,11 @@ impl FloatingDock {
             context_menu_open: false,
             intellihide_obstructed: false,
             fullscreen_active: false,
+            start_menu_open: false,
+            start_menu_recheck_until: None,
+            last_start_menu_poll: None,
+            last_fg_hwnd_checked: HWND::default(),
+            last_fg_was_start_menu: false,
             overview_active: false,
             edge_revealed: false,
             edge_dwell_start: None,
@@ -2889,9 +2861,16 @@ impl FloatingDock {
     /// the main Dock `HWND` in Z-order. Never applies blur or `SetWindowRgn` to the full-width
     /// main Dock `HWND`.
     fn sync_frosted_backdrop(&mut self, force_zorder: bool) {
+        if let Some(backdrop) = self.frosted_backdrop.as_mut() {
+            backdrop.hide();
+        }
+        self.frosted_backdrop_active = false;
+        let _ = (self.hwnd(), self.layout.pill_rect);
+        return;
+        #[allow(unreachable_code)]
         let dock_hwnd = self.hwnd();
         let pill = self.layout.pill_rect;
-        let want_backdrop = self.theme == DockTheme::Frosted
+        let want_backdrop = false
             && self.dock_enabled
             && self.is_window_shown
             && !self.overview_active
@@ -3583,6 +3562,8 @@ impl FloatingDock {
             }
             DockEvent::DesktopChanged => {
                 enforce_windows_taskbar_hidden();
+                self.start_menu_recheck_until = Some(Instant::now() + START_MENU_RECHECK_WINDOW);
+                self.last_start_menu_poll = None;
                 let apps_changed = self.refresh_running_apps(overlay_hwnd, true);
                 self.evaluate_intellihide_immediate();
                 if apps_changed && !self.has_active_animation() {
@@ -4194,7 +4175,6 @@ impl FloatingDock {
         const CMD_THEME_LIGHT: usize = 21;
         const CMD_THEME_ACRYLIC: usize = 22;
         const CMD_THEME_TRANSLUCENT: usize = 23;
-        const CMD_THEME_FROSTED: usize = 24;
 
         let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
             return DockAction::None;
@@ -4251,15 +4231,9 @@ impl FloatingDock {
                 );
                 let _ = AppendMenuW(
                     theme_menu,
-                    theme_flag(DockTheme::Frosted),
-                    CMD_THEME_FROSTED,
-                    w!("Frosted (Blur)"),
-                );
-                let _ = AppendMenuW(
-                    theme_menu,
                     theme_flag(DockTheme::Acrylic),
                     CMD_THEME_ACRYLIC,
-                    w!("Acrylic (Liquid Glass)"),
+                    w!("Acrylic"),
                 );
                 let _ = AppendMenuW(
                     theme_menu,
@@ -4325,10 +4299,6 @@ impl FloatingDock {
             }
             CMD_THEME_LIGHT => {
                 self.set_theme(DockTheme::Light);
-                DockAction::None
-            }
-            CMD_THEME_FROSTED => {
-                self.set_theme(DockTheme::Frosted);
                 DockAction::None
             }
             CMD_THEME_ACRYLIC => {
@@ -4930,12 +4900,87 @@ impl FloatingDock {
         changed || icons_loaded
     }
 
+    fn refresh_start_menu_state(&mut self) -> bool {
+        let fg = unsafe { GetForegroundWindow() };
+        let open_now = if fg == self.last_fg_hwnd_checked {
+            if self.last_fg_was_start_menu {
+                !fg.is_invalid()
+                    && unsafe { IsWindow(Some(fg)) }.as_bool()
+                    && unsafe { IsWindowVisible(fg) }.as_bool()
+                    && !unsafe { IsIconic(fg) }.as_bool()
+                    && !is_hwnd_cloaked(fg)
+            } else {
+                false
+            }
+        } else {
+            let matched = is_start_menu_or_search_window(fg);
+            self.last_fg_hwnd_checked = fg;
+            self.last_fg_was_start_menu = matched;
+            matched
+        };
+
+        if open_now == self.start_menu_open {
+            return false;
+        }
+
+        self.start_menu_open = open_now;
+        tracing::debug!(
+            start_menu_open = open_now,
+            ?fg,
+            fullscreen_active = self.fullscreen_active,
+            appbar_should_show = self.appbar_should_show,
+            "Start Menu / Search overlay visibility state changed"
+        );
+        true
+    }
+
+    fn poll_start_menu_override(&mut self) {
+        let now = Instant::now();
+        let in_recheck_window = match self.start_menu_recheck_until {
+            Some(deadline) if now <= deadline => true,
+            Some(_) => {
+                self.start_menu_recheck_until = None;
+                false
+            }
+            None => false,
+        };
+
+        let should_poll = in_recheck_window
+            || self.start_menu_open
+            || self.fullscreen_active
+            || !self.appbar_should_show;
+        if !should_poll {
+            return;
+        }
+
+        let interval = if in_recheck_window {
+            START_MENU_RECHECK_INTERVAL
+        } else {
+            START_MENU_POLL_INTERVAL
+        };
+        if let Some(last) = self.last_start_menu_poll {
+            if now.duration_since(last) < interval {
+                return;
+            }
+        }
+        self.last_start_menu_poll = Some(now);
+
+        if self.refresh_start_menu_state() {
+            let opening = self.start_menu_open;
+            self.evaluate_intellihide_immediate();
+            if opening && self.dock_enabled && !self.overview_active {
+                self.show_window_no_activate();
+            }
+        }
+    }
+
     fn evaluate_intellihide_immediate(&mut self) {
+        let start_menu_changed = self.refresh_start_menu_state();
         let (is_fullscreen, is_obstructed) = evaluate_foreground_obstruction(self.mon_rect);
         self.fullscreen_active = is_fullscreen;
         self.intellihide_obstructed = is_obstructed;
 
-        if is_fullscreen {
+        if is_fullscreen && !self.start_menu_open {
             self.close_preview_popup();
             self.edge_revealed = false;
             self.edge_dwell_start = None;
@@ -4948,11 +4993,23 @@ impl FloatingDock {
         }
 
         self.update_visibility_target();
+        if start_menu_changed && self.start_menu_open && self.dock_enabled && !self.overview_active
+        {
+            // Re-assert `HWND_TOPMOST` with `SWP_NOACTIVATE | SWP_SHOWWINDOW` so the Dock rises
+            // cleanly above borderless fullscreen windows without stealing Start Menu focus.
+            self.show_window_no_activate();
+        }
         self.sync_edge_poll_timer();
     }
 
     fn update_visibility_target(&mut self) {
-        let should_show = if !self.dock_enabled || self.overview_active || self.fullscreen_active {
+        let should_show = if !self.dock_enabled || self.overview_active {
+            false
+        } else if self.start_menu_open {
+            // Override fullscreen suppression and auto-hide while Windows Start Menu / Search
+            // is actively open so the Dock rises cleanly above fullscreen apps.
+            true
+        } else if self.fullscreen_active {
             false
         } else {
             match self.visibility_mode {
@@ -4996,6 +5053,10 @@ impl FloatingDock {
             self.set_click_through(true);
             return;
         }
+
+        // Re-check Start Menu / Search overlay state so pressing `Win` over a fullscreen app
+        // reliably overrides fullscreen suppression even if `GetForegroundWindow()` settled late.
+        self.poll_start_menu_override();
 
         // 1. Reposition newly opened Windows Hidden Icons overflow popup using the active anchor.
         if let Some(deadline) = self.pending_overflow_reposition_until {
@@ -6127,6 +6188,9 @@ fn evaluate_foreground_obstruction(mon_rect: RECT) -> (bool, bool) {
             return (false, false);
         }
     }
+    if is_start_menu_or_search_window(fg) {
+        return (false, false);
+    }
 
     let mut rect = RECT::default();
     if unsafe { GetWindowRect(fg, &mut rect) }.is_err()
@@ -6431,6 +6495,42 @@ fn set_window_frosted_blur(hwnd: HWND, enabled: bool) -> bool {
     };
 
     unsafe { set_wca(hwnd, &mut data) }.as_bool()
+}
+
+fn is_hwnd_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        )
+    }
+    .is_ok()
+        && cloaked != 0
+}
+
+fn is_start_menu_or_search_exe_name(exe_name_lower: &str) -> bool {
+    matches!(
+        exe_name_lower,
+        "startmenuexperiencehost.exe" | "searchhost.exe" | "shellexperiencehost.exe"
+    )
+}
+
+/// Returns `true` when `hwnd` is a visible, uncloaked Windows Start Menu or Search overlay
+/// (`StartMenuExperienceHost.exe`, `SearchHost.exe`, or `ShellExperienceHost.exe`).
+fn is_start_menu_or_search_window(hwnd: HWND) -> bool {
+    if hwnd.is_invalid()
+        || !unsafe { IsWindow(Some(hwnd)) }.as_bool()
+        || !unsafe { IsWindowVisible(hwnd) }.as_bool()
+        || unsafe { IsIconic(hwnd) }.as_bool()
+        || is_hwnd_cloaked(hwnd)
+    {
+        return false;
+    }
+    query_process_exe_path_string(hwnd)
+        .is_some_and(|path| is_start_menu_or_search_exe_name(&extract_exe_filename_lower(&path)))
 }
 
 fn is_ignored_shell_or_desktop_class(class_name: &str) -> bool {
@@ -7296,11 +7396,10 @@ mod tests {
     }
 
     #[test]
-    fn dock_theme_cycles_all_five_variants() {
+    fn dock_theme_cycles_all_four_variants() {
         assert_eq!(DockTheme::default(), DockTheme::Dark);
         assert_eq!(DockTheme::Dark.cycle(), DockTheme::Light);
-        assert_eq!(DockTheme::Light.cycle(), DockTheme::Frosted);
-        assert_eq!(DockTheme::Frosted.cycle(), DockTheme::Acrylic);
+        assert_eq!(DockTheme::Light.cycle(), DockTheme::Acrylic);
         assert_eq!(DockTheme::Acrylic.cycle(), DockTheme::Translucent);
         assert_eq!(DockTheme::Translucent.cycle(), DockTheme::Dark);
     }

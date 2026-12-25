@@ -25,9 +25,17 @@ const FALLBACK_CONFIG: ConfigPayload = {
     showBarOnFullscreen: false,
     expandOnHover: true,
     floatingPill: false,
+    surfaceStyle: "light",
+    borderRim: true,
     autoCollapseDelayMs: 2000,
     batteryDisplay: "icon_and_percent",
     compactDateFormat: "day_month_short",
+    shortcutAutoCloseMode: "auto_close_5s",
+    whatsappNotifPrivacy: "sender_only",
+    batteryAlertsEnabled: true,
+    lycoPalet: "default",
+    geminiApiKey: "",
+    calendarIcsUrl: "",
     monitorIndex: 0,
   },
 };
@@ -92,6 +100,9 @@ export async function persistConfig(
           input.notch?.expandOnHover ?? FALLBACK_CONFIG.notch.expandOnHover,
         floatingPill:
           input.notch?.floatingPill ?? FALLBACK_CONFIG.notch.floatingPill,
+        surfaceStyle:
+          input.notch?.surfaceStyle ?? FALLBACK_CONFIG.notch.surfaceStyle,
+        borderRim: input.notch?.borderRim ?? FALLBACK_CONFIG.notch.borderRim,
         autoCollapseDelayMs:
           input.notch?.autoCollapseDelayMs ??
           FALLBACK_CONFIG.notch.autoCollapseDelayMs,
@@ -100,6 +111,20 @@ export async function persistConfig(
         compactDateFormat:
           input.notch?.compactDateFormat ??
           FALLBACK_CONFIG.notch.compactDateFormat,
+        shortcutAutoCloseMode:
+          input.notch?.shortcutAutoCloseMode ??
+          FALLBACK_CONFIG.notch.shortcutAutoCloseMode,
+        whatsappNotifPrivacy:
+          input.notch?.whatsappNotifPrivacy ??
+          FALLBACK_CONFIG.notch.whatsappNotifPrivacy,
+        batteryAlertsEnabled:
+          input.notch?.batteryAlertsEnabled ??
+          FALLBACK_CONFIG.notch.batteryAlertsEnabled,
+        lycoPalet: input.notch?.lycoPalet ?? FALLBACK_CONFIG.notch.lycoPalet,
+        geminiApiKey:
+          input.notch?.geminiApiKey ?? FALLBACK_CONFIG.notch.geminiApiKey,
+        calendarIcsUrl:
+          input.notch?.calendarIcsUrl ?? FALLBACK_CONFIG.notch.calendarIcsUrl,
       },
     };
   }
@@ -120,6 +145,42 @@ export async function launchModule(
     return FALLBACK_MODULE_STATUS;
   }
   return invoke<ModuleStatusPayload>("launch_module", { module: moduleName });
+}
+
+export async function fetchAutostartEnabled(): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    return false;
+  }
+  return invoke<boolean>("get_autostart_enabled");
+}
+
+export async function persistAutostartEnabled(
+  enabled: boolean,
+): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    return enabled;
+  }
+  return invoke<boolean>("set_autostart_enabled", { enabled });
+}
+
+export async function openConfigFolder(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>("open_config_folder");
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    window.open(url, "_blank", "noopener,noreferrer");
+    return;
+  }
+  await invoke<void>("open_external_url", { url });
+}
+
+export async function resetConfigToDefaults(): Promise<ConfigPayload> {
+  if (!isTauriRuntime()) {
+    return FALLBACK_CONFIG;
+  }
+  return invoke<ConfigPayload>("reset_config_to_defaults");
 }
 
 export async function minimizeAppWindow(): Promise<void> {

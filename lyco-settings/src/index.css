@@ -3,6 +3,49 @@
 @tailwind utilities;
 
 @layer base {
+  html.pitch {
+    color-scheme: dark;
+    font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+
+    --bg-canvas: #000000;
+    --bg-sidebar: #000000;
+    --bg-card: #0c0c0e;
+    --bg-card-subtle: #060608;
+    --bg-card-hover: #141418;
+    --bg-control: #16161a;
+    --bg-control-hover: #202026;
+    --bg-control-disabled: rgba(255, 255, 255, 0.02);
+    --bg-segment-track: #070709;
+    --bg-segment-active: #1c1c21;
+    --bg-nav-active: rgba(255, 255, 255, 0.09);
+    --bg-nav-hover: rgba(255, 255, 255, 0.045);
+    --bg-subnav-active: rgba(255, 255, 255, 0.06);
+    --bg-subnav-hover: rgba(255, 255, 255, 0.03);
+    --bg-badge: rgba(255, 255, 255, 0.05);
+    --bg-kbd: #09090b;
+    --bg-banner-warn: rgba(245, 158, 11, 0.09);
+
+    --border-card: rgba(255, 255, 255, 0.1);
+    --border-subtle: rgba(255, 255, 255, 0.07);
+    --border-strong: rgba(255, 255, 255, 0.16);
+    --border-banner-warn: rgba(245, 158, 11, 0.3);
+
+    --text-primary: #fafafa;
+    --text-secondary: #a1a1aa;
+    --text-muted: #71717a;
+    --text-banner-warn: #fde68a;
+
+    --accent-indicator: #fafafa;
+    --switch-on-bg: #fafafa;
+    --switch-on-border: #e4e4e7;
+    --switch-on-thumb: #000000;
+    --switch-off-bg: #1e1e23;
+    --switch-off-thumb: #d4d4d8;
+
+    --scrollbar-thumb: rgba(255, 255, 255, 0.16);
+    --scrollbar-thumb-hover: rgba(255, 255, 255, 0.28);
+  }
+
   :root,
   html.dark {
     color-scheme: dark;
@@ -12,6 +55,7 @@
     --bg-sidebar: #0d0d0f;
     --bg-card: #18181b;
     --bg-card-subtle: #131316;
+    --bg-card-hover: #222227;
     --bg-control: #202024;
     --bg-control-hover: #27272c;
     --bg-control-disabled: rgba(255, 255, 255, 0.02);
@@ -54,6 +98,7 @@
     --bg-sidebar: #ebebef;
     --bg-card: #ffffff;
     --bg-card-subtle: #f4f4f6;
+    --bg-card-hover: #ececef;
     --bg-control: #f4f4f5;
     --bg-control-hover: #e4e4e7;
     --bg-control-disabled: rgba(0, 0, 0, 0.025);
@@ -103,7 +148,7 @@
   }
 }
 
-/* Native-style slim scrollbar adapting to Dark / Light theme */
+/* Native-style slim scrollbar adapting to Pitch Black / Dark / Light theme */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;

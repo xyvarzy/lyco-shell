@@ -1,16 +1,13 @@
-import { useEffect, useId, useMemo, useState } from "react";
+import { useId } from "react";
 import {
   AppWindow,
+  BatteryCharging,
   Check,
-  CheckSquare,
   Eye,
   Maximize2,
   MousePointerClick,
   PanelTop,
-  RotateCcw,
-  Square,
 } from "lucide-react";
-import { UnsavedChangesBar } from "../components/UnsavedChangesBar";
 import {
   SectionTitle,
   SegmentedControl,
@@ -21,29 +18,51 @@ import type {
   BatteryDisplayMode,
   CompactDateFormat,
   ConfigPayload,
+  LycoPalette,
   ModuleStatusPayload,
+  NotchSurfaceStyle,
   SaveConfigInput,
+  ShortcutAutoCloseMode,
+  WhatsAppNotifPrivacy,
 } from "../types";
 
-const NOTCH_SIZES = [
-  { value: "auto", label: "Auto" },
-  { value: "100", label: "100%" },
-  { value: "115", label: "115%" },
-  { value: "130", label: "130%" },
-  { value: "150", label: "150%" },
-] as const;
-
-const NOTCH_THEMES = [
+const NOTCH_SURFACE_OPTIONS: readonly {
+  value: NotchSurfaceStyle;
+  label: string;
+}[] = [
   { value: "pitch", label: "Pitch Black" },
   { value: "dark", label: "Dark" },
-  { value: "acrylic", label: "Acrylic" },
-] as const;
+  { value: "light", label: "Light" },
+];
+
+const LYCO_PALETTE_OPTIONS: readonly {
+  value: LycoPalette;
+  label: string;
+  hex?: string;
+}[] = [
+  { value: "default", label: "Default" },
+  { value: "merah", label: "Merah", hex: "#EF4444" },
+  { value: "kuning", label: "Kuning", hex: "#EAB308" },
+  { value: "hijau", label: "Hijau", hex: "#10B981" },
+  { value: "biru", label: "Biru", hex: "#3B82F6" },
+  { value: "ungu", label: "Ungu", hex: "#8B5CF6" },
+  { value: "pink", label: "Pink", hex: "#EC4899" },
+  { value: "orange", label: "Orange", hex: "#F97316" },
+];
 
 const COLLAPSE_DELAYS = [
   { value: "0", label: "Instant" },
   { value: "1000", label: "1s" },
   { value: "2000", label: "2s" },
 ] as const;
+
+const SHORTCUT_AUTO_CLOSE_OPTIONS: readonly {
+  value: ShortcutAutoCloseMode;
+  label: string;
+}[] = [
+  { value: "auto_close_5s", label: "Auto-close 5s" },
+  { value: "esc_only", label: "Esc Only" },
+];
 
 const BATTERY_DISPLAY_OPTIONS: readonly {
   value: BatteryDisplayMode;
@@ -62,463 +81,590 @@ const COMPACT_DATE_OPTIONS: readonly {
   { value: "day_month_numeric", label: "23/12" },
 ];
 
-interface NotchDraft {
-  enabled: boolean;
-  autoHideMaximized: boolean;
-  autoHideFullscreen: boolean;
-  allowHoverOnFullscreen: boolean;
-  showBarOnFullscreen: boolean;
-  expandOnHover: boolean;
-  floatingPill: boolean;
-  autoCollapseDelayMs: number;
-  batteryDisplay: BatteryDisplayMode;
-  compactDateFormat: CompactDateFormat;
-}
-
-function notchDraftFromConfig(notch: ConfigPayload["notch"]): NotchDraft {
-  const allowHover = notch.allowHoverOnFullscreen ?? false;
-  return {
-    enabled: notch.enabled,
-    autoHideMaximized: notch.autoHideMaximized ?? true,
-    autoHideFullscreen: notch.autoHideFullscreen,
-    allowHoverOnFullscreen: allowHover,
-    showBarOnFullscreen: allowHover ? (notch.showBarOnFullscreen ?? false) : false,
-    expandOnHover: notch.expandOnHover ?? true,
-    floatingPill: notch.floatingPill ?? false,
-    autoCollapseDelayMs: notch.autoCollapseDelayMs ?? 2000,
-    batteryDisplay: notch.batteryDisplay ?? "icon_and_percent",
-    compactDateFormat: notch.compactDateFormat ?? "day_month_short",
-  };
-}
-
-function draftsEqual(a: NotchDraft, b: NotchDraft): boolean {
-  return (
-    a.enabled === b.enabled &&
-    a.autoHideMaximized === b.autoHideMaximized &&
-    a.autoHideFullscreen === b.autoHideFullscreen &&
-    a.allowHoverOnFullscreen === b.allowHoverOnFullscreen &&
-    a.showBarOnFullscreen === b.showBarOnFullscreen &&
-    a.expandOnHover === b.expandOnHover &&
-    a.floatingPill === b.floatingPill &&
-    a.autoCollapseDelayMs === b.autoCollapseDelayMs &&
-    a.batteryDisplay === b.batteryDisplay &&
-    a.compactDateFormat === b.compactDateFormat
-  );
-}
+const WHATSAPP_PRIVACY_OPTIONS: readonly {
+  value: WhatsAppNotifPrivacy;
+  label: string;
+}[] = [
+  { value: "count_only", label: "Notif Only" },
+  { value: "sender_only", label: "Sender" },
+  { value: "full", label: "Full" },
+];
 
 interface NotchPageProps {
   config: ConfigPayload;
   moduleStatus: ModuleStatusPayload;
-  launchingNotch: boolean;
-  saving?: boolean;
-  onLaunchNotch: () => void;
   onUpdate: (patch: SaveConfigInput) => void;
 }
 
 export function NotchPage({
   config,
   moduleStatus,
-  saving = false,
   onUpdate,
 }: NotchPageProps) {
   const enableNotchLabelId = useId();
+  const floatingPillLabelId = useId();
   const autoHideMaxLabelId = useId();
-  const autoHideFsTopLabelId = useId();
+  const autoHideFsLabelId = useId();
   const allowHoverFsLabelId = useId();
   const showBarFsLabelId = useId();
-  const minimalLabelId = useId();
-  const rimLabelId = useId();
-  const hideFullscreenLabelId = useId();
   const hoverExpandLabelId = useId();
-  const floatingPillLabelId = useId();
-  const todoEnabledLabelId = useId();
-  const todoBadgeLabelId = useId();
+  const batteryAlertsLabelId = useId();
+  const rimLabelId = useId();
 
-  // Preview state for Phase 2 / Phase 3 controls.
-  const [size, setSize] =
-    useState<(typeof NOTCH_SIZES)[number]["value"]>("auto");
-  const [minimalNotch, setMinimalNotch] = useState(false);
-  const [surfaceTheme, setSurfaceTheme] =
-    useState<(typeof NOTCH_THEMES)[number]["value"]>("pitch");
-  const [borderRim, setBorderRim] = useState(true);
-  const [todoEnabled, setTodoEnabled] = useState(true);
-  const [todoBadge, setTodoBadge] = useState(false);
-
-  const savedDraft = useMemo(
-    () => notchDraftFromConfig(config.notch),
-    [config.notch],
-  );
-  const [draft, setDraft] = useState<NotchDraft>(savedDraft);
-
-  // Sync draft whenever `config.notch` is refreshed from disk or after Apply succeeds.
-  useEffect(() => {
-    setDraft(savedDraft);
-  }, [savedDraft]);
-
-  const isDirty = !draftsEqual(draft, savedDraft);
-
-  const patchDraft = (patch: Partial<NotchDraft>) => {
-    setDraft((prev) => {
-      const next = { ...prev, ...patch };
-      if (!next.allowHoverOnFullscreen) {
-        next.showBarOnFullscreen = false;
-      }
-      return next;
-    });
-  };
-
-  const handleApply = () => {
-    if (!isDirty || saving) return;
-    onUpdate({ notch: draft });
-  };
-
-  const handleReset = () => {
-    if (!isDirty || saving) return;
-    setDraft(savedDraft);
-  };
-
-  const notchEnabled = draft.enabled;
-  const autoHideMaximized = draft.autoHideMaximized;
-  const autoHideFullscreen = draft.autoHideFullscreen;
-  const allowHoverOnFullscreen = draft.allowHoverOnFullscreen;
+  const notch = config.notch;
+  const notchEnabled = notch.enabled;
+  const floatingPill = notch.floatingPill ?? false;
+  const autoHideMaximized = notch.autoHideMaximized ?? true;
+  const autoHideFullscreen = notch.autoHideFullscreen;
+  const allowHoverOnFullscreen = notch.allowHoverOnFullscreen ?? false;
   const showBarOnFullscreen = allowHoverOnFullscreen
-    ? draft.showBarOnFullscreen
+    ? (notch.showBarOnFullscreen ?? false)
     : false;
-  const expandOnHover = draft.expandOnHover;
-  const floatingPill = draft.floatingPill;
+  const expandOnHover = notch.expandOnHover ?? true;
+  const borderRim = notch.borderRim ?? true;
+  const autoCollapseDelayMs = notch.autoCollapseDelayMs ?? 2000;
   const collapseDelay: (typeof COLLAPSE_DELAYS)[number]["value"] =
-    draft.autoCollapseDelayMs <= 0
+    autoCollapseDelayMs <= 0
       ? "0"
-      : draft.autoCollapseDelayMs <= 1500
+      : autoCollapseDelayMs <= 1500
         ? "1000"
         : "2000";
-  const batteryDisplay = draft.batteryDisplay;
-  const compactDateFormat = draft.compactDateFormat;
+  const shortcutAutoCloseMode: ShortcutAutoCloseMode =
+    notch.shortcutAutoCloseMode ?? "auto_close_5s";
+  const whatsappNotifPrivacy: WhatsAppNotifPrivacy =
+    notch.whatsappNotifPrivacy ?? "sender_only";
+  const batteryAlertsEnabled = notch.batteryAlertsEnabled ?? true;
+  const batteryDisplay: BatteryDisplayMode =
+    notch.batteryDisplay ?? "icon_and_percent";
+  const compactDateFormat: CompactDateFormat =
+    notch.compactDateFormat ?? "day_month_short";
+  const currentSurfaceStyle: NotchSurfaceStyle =
+    notch.surfaceStyle === "pitch" ||
+    notch.surfaceStyle === "dark" ||
+    notch.surfaceStyle === "light"
+      ? notch.surfaceStyle
+      : "dark";
+  const currentPalette: LycoPalette = notch.lycoPalet ?? "default";
+
   const showBarControlDisabled =
     !notchEnabled || !autoHideFullscreen || !allowHoverOnFullscreen;
-  const notchActive = savedDraft.enabled && moduleStatus.shellRunning;
-  const previewLocked = true;
+  const notchActive = notchEnabled && moduleStatus.shellRunning;
 
   return (
     <div className="space-y-6 pb-8">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2.5">
-            <h1 className="text-[18px] font-semibold tracking-tight text-[var(--text-primary)]">
-              Notch (Dynamic Island)
-            </h1>
-            {notchActive ? (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-500">
-                <span
-                  aria-hidden="true"
-                  className="h-1.5 w-1.5 rounded-full bg-emerald-500"
-                />
-                Active
-              </span>
-            ) : savedDraft.enabled ? (
-              <span className="rounded-full border border-[var(--border-card)] bg-[var(--bg-badge)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
-                Enabled (Shell Stopped)
-              </span>
-            ) : (
-              <span className="rounded-full border border-[var(--border-card)] bg-[var(--bg-badge)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
-                Disabled
-              </span>
-            )}
-          </div>
-          <p className="mt-0.5 text-[12.5px] text-[var(--text-secondary)]">
-            Top-edge DirectComposition media &amp; interactive capsule integrated
-            inside <code className="font-mono">lyco-shell</code>.
-          </p>
+      <div>
+        <div className="flex items-center gap-2.5">
+          <h1 className="text-[18px] font-semibold tracking-tight text-[var(--text-primary)]">
+            Notch (Dynamic Island)
+          </h1>
+          {notchActive ? (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-500">
+              <span
+                aria-hidden="true"
+                className="h-1.5 w-1.5 rounded-full bg-emerald-500"
+              />
+              Active
+            </span>
+          ) : notchEnabled ? (
+            <span className="rounded-full border border-[var(--border-card)] bg-[var(--bg-badge)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
+              Enabled (Shell Stopped)
+            </span>
+          ) : (
+            <span className="rounded-full border border-[var(--border-card)] bg-[var(--bg-badge)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
+              Disabled
+            </span>
+          )}
         </div>
-
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            disabled={!isDirty || saving}
-            onClick={handleReset}
-            className={[
-              "inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-[12px] font-medium transition-colors duration-100",
-              isDirty && !saving
-                ? "cursor-pointer border-[var(--border-card)] bg-[var(--bg-card)] text-[var(--text-primary)] hover:bg-[var(--bg-nav-hover)]"
-                : "cursor-not-allowed border-[var(--border-subtle)] bg-transparent text-[var(--text-muted)] opacity-50",
-            ].join(" ")}
-          >
-            <RotateCcw size={12.5} aria-hidden="true" />
-            Reset
-          </button>
-          <button
-            type="button"
-            disabled={!isDirty || saving}
-            onClick={handleApply}
-            className={[
-              "inline-flex h-8 items-center gap-1.5 rounded-lg px-3.5 text-[12px] font-semibold transition-all duration-100",
-              isDirty && !saving
-                ? "cursor-pointer bg-emerald-500 text-zinc-950 shadow-sm hover:bg-emerald-400"
-                : "cursor-not-allowed border border-[var(--border-subtle)] bg-[var(--bg-badge)] text-[var(--text-muted)] opacity-60",
-            ].join(" ")}
-          >
-            <Check size={13} strokeWidth={2.4} aria-hidden="true" />
-            {saving ? "Applying…" : "Apply"}
-          </button>
-        </div>
+        <p className="mt-0.5 text-[12.5px] text-[var(--text-secondary)]">
+          Top-edge DirectComposition interactive capsule inside{" "}
+          <code className="font-mono">lyco-shell</code>. Changes apply live.
+        </p>
       </div>
 
-      {/* Live MVP Card: Notch (Dynamic Island) */}
-      <SettingCard>
-        <div className="flex items-start justify-between gap-4 px-4 py-3.5">
-          <div className="flex items-start gap-3">
-            <PanelTop
-              size={16}
-              className="mt-0.5 shrink-0 text-[var(--text-secondary)]"
-              aria-hidden="true"
-            />
-            <div className="min-w-0">
-              <div
-                id={enableNotchLabelId}
-                className="text-[13.5px] font-medium text-[var(--text-primary)]"
-              >
-                Enable lyco-notch
-              </div>
-              <p className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
-                Display the top-center OLED capsule with spring transitions and
-                Windows SMTC media playback controls.
-              </p>
-            </div>
-          </div>
-
-          <div className="pt-0.5">
-            <ToggleSwitch
-              id="enable-notch-switch"
-              labelledBy={enableNotchLabelId}
-              checked={notchEnabled}
-              onChange={(next) => patchDraft({ enabled: next })}
-            />
-          </div>
-        </div>
-
-        <div className="flex items-start justify-between gap-4 border-t border-[var(--border-subtle)] px-4 py-3.5">
-          <div className="flex items-start gap-3">
-            <AppWindow
-              size={15}
-              className="mt-0.5 shrink-0 text-[var(--text-secondary)]"
-              aria-hidden="true"
-            />
-            <div className="min-w-0">
-              <div
-                id={autoHideMaxLabelId}
-                className="text-[13.5px] font-medium text-[var(--text-primary)]"
-              >
-                Shrink on Maximized Windows
-              </div>
-              <p className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
-                Collapse the notch into a slim top-edge peek bar when a standard
-                application window is maximized (hover to reveal).
-              </p>
-            </div>
-          </div>
-
-          <div className="pt-0.5">
-            <ToggleSwitch
-              id="notch-autohide-maximized-switch"
-              labelledBy={autoHideMaxLabelId}
-              checked={autoHideMaximized}
-              disabled={!notchEnabled}
-              onChange={(next) => patchDraft({ autoHideMaximized: next })}
-            />
-          </div>
-        </div>
-
-        <div className="flex items-start justify-between gap-4 border-t border-[var(--border-subtle)] px-4 py-3.5">
-          <div className="flex items-start gap-3">
-            <Maximize2
-              size={15}
-              className="mt-0.5 shrink-0 text-[var(--text-secondary)]"
-              aria-hidden="true"
-            />
-            <div className="min-w-0">
-              <div
-                id={autoHideFsTopLabelId}
-                className="text-[13.5px] font-medium text-[var(--text-primary)]"
-              >
-                Auto-hide in Fullscreen
-              </div>
-              <p className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
-                Automatically retract the notch when fullscreen games, videos,
-                or presentations occupy the target monitor.
-              </p>
-            </div>
-          </div>
-
-          <div className="pt-0.5">
-            <ToggleSwitch
-              id="notch-autohide-fullscreen-switch"
-              labelledBy={autoHideFsTopLabelId}
-              checked={autoHideFullscreen}
-              disabled={!notchEnabled}
-              onChange={(next) => patchDraft({ autoHideFullscreen: next })}
-            />
-          </div>
-        </div>
-
-        <div
-          className={[
-            "flex items-start justify-between gap-4 border-t border-[var(--border-subtle)] px-4 py-3.5",
-            !notchEnabled || !autoHideFullscreen ? "opacity-50" : "",
-          ].join(" ")}
-        >
-          <div className="flex items-start gap-3">
-            <MousePointerClick
-              size={15}
-              className="mt-0.5 shrink-0 text-[var(--text-secondary)]"
-              aria-hidden="true"
-            />
-            <div className="min-w-0">
-              <div
-                id={allowHoverFsLabelId}
-                className="text-[13.5px] font-medium text-[var(--text-primary)]"
-              >
-                Allow Hover on Fullscreen
-              </div>
-              <p className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
-                Keep a slim top-center hover trigger active during true
-                fullscreen apps. Turn off for zero-interference gaming.
-              </p>
-            </div>
-          </div>
-
-          <div className="pt-0.5">
-            <ToggleSwitch
-              id="notch-allow-hover-fullscreen-switch"
-              labelledBy={allowHoverFsLabelId}
-              checked={allowHoverOnFullscreen}
-              disabled={!notchEnabled || !autoHideFullscreen}
-              onChange={(next) =>
-                patchDraft(
-                  next
-                    ? { allowHoverOnFullscreen: true }
-                    : {
-                        allowHoverOnFullscreen: false,
-                        showBarOnFullscreen: false,
-                      },
-                )
-              }
-            />
-          </div>
-        </div>
-
-        <div
-          aria-disabled={showBarControlDisabled}
-          className={[
-            "flex items-start justify-between gap-4 border-t border-[var(--border-subtle)] px-4 py-3.5 pl-9",
-            showBarControlDisabled ? "opacity-50" : "",
-          ].join(" ")}
-        >
-          <div className="flex items-start gap-3">
-            <Eye
-              size={15}
-              className="mt-0.5 shrink-0 text-[var(--text-secondary)]"
-              aria-hidden="true"
-            />
-            <div className="min-w-0">
-              <div
-                id={showBarFsLabelId}
-                className="text-[13.5px] font-medium text-[var(--text-primary)]"
-              >
-                Show Peek Bar on Fullscreen
-              </div>
-              <p className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
-                Render the subtle white top handle during true fullscreen apps
-                (requires Allow Hover on Fullscreen).
-              </p>
-            </div>
-          </div>
-
-          <div className="pt-0.5">
-            <ToggleSwitch
-              id="notch-show-bar-fullscreen-switch"
-              labelledBy={showBarFsLabelId}
-              checked={showBarOnFullscreen}
-              disabled={showBarControlDisabled}
-              onChange={(next) => patchDraft({ showBarOnFullscreen: next })}
-            />
-          </div>
-        </div>
-      </SettingCard>
-
-      {/* Section 1: Layout & Size */}
-      <section
-        id="notch-layout-size"
-        aria-disabled={previewLocked}
-        className="scroll-mt-5 space-y-2.5 opacity-60"
-      >
-        <SectionTitle title="Layout & Size" badge="Preview" />
+      {/* Section 1: Visibility & Fullscreen */}
+      <section id="notch-visibility" className="scroll-mt-5 space-y-2.5">
+        <SectionTitle title="Visibility & Fullscreen" />
         <SettingCard>
-          <div className="p-4">
-            <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
-              Size
+          <div className="flex items-start justify-between gap-4 px-4 py-3.5">
+            <div className="flex items-start gap-3">
+              <PanelTop
+                size={16}
+                className="mt-0.5 shrink-0 text-[var(--text-secondary)]"
+                aria-hidden="true"
+              />
+              <div className="min-w-0">
+                <div
+                  id={enableNotchLabelId}
+                  className="text-[13.5px] font-medium text-[var(--text-primary)]"
+                >
+                  Enable lyco-notch
+                </div>
+                <p className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
+                  Display the top-center capsule with media controls, timers,
+                  notes, clipboard, screen time, and Spotlight.
+                </p>
+              </div>
             </div>
-            <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
-              Scale the top notch capsule relative to your primary display DPI.
-            </p>
-            <div className="mt-3">
+
+            <div className="pt-0.5">
+              <ToggleSwitch
+                id="enable-notch-switch"
+                labelledBy={enableNotchLabelId}
+                checked={notchEnabled}
+                onChange={(next) => onUpdate({ notch: { enabled: next } })}
+              />
+            </div>
+          </div>
+
+          <div
+            className={[
+              "flex items-center justify-between gap-4 px-4 py-3.5",
+              !notchEnabled ? "opacity-50" : "",
+            ].join(" ")}
+          >
+            <div>
+              <div
+                id={floatingPillLabelId}
+                className="text-[13.5px] font-medium text-[var(--text-primary)]"
+              >
+                Floating detached pill
+              </div>
+              <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
+                Detach the capsule slightly below the top bezel. Turn off for a
+                flush top-edge silhouette.
+              </p>
+            </div>
+            <ToggleSwitch
+              id="notch-floating-pill-switch"
+              labelledBy={floatingPillLabelId}
+              checked={floatingPill}
+              disabled={!notchEnabled}
+              onChange={(next) => onUpdate({ notch: { floatingPill: next } })}
+            />
+          </div>
+
+          <div
+            className={[
+              "flex items-start justify-between gap-4 px-4 py-3.5",
+              !notchEnabled ? "opacity-50" : "",
+            ].join(" ")}
+          >
+            <div className="flex items-start gap-3">
+              <AppWindow
+                size={15}
+                className="mt-0.5 shrink-0 text-[var(--text-secondary)]"
+                aria-hidden="true"
+              />
+              <div className="min-w-0">
+                <div
+                  id={autoHideMaxLabelId}
+                  className="text-[13.5px] font-medium text-[var(--text-primary)]"
+                >
+                  Shrink on Maximized Windows
+                </div>
+                <p className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
+                  Collapse the notch into a slim top-edge peek bar when a
+                  standard application window is maximized (hover to reveal).
+                </p>
+              </div>
+            </div>
+
+            <div className="pt-0.5">
+              <ToggleSwitch
+                id="notch-autohide-maximized-switch"
+                labelledBy={autoHideMaxLabelId}
+                checked={autoHideMaximized}
+                disabled={!notchEnabled}
+                onChange={(next) =>
+                  onUpdate({ notch: { autoHideMaximized: next } })
+                }
+              />
+            </div>
+          </div>
+
+          <div
+            className={[
+              "flex items-start justify-between gap-4 px-4 py-3.5",
+              !notchEnabled ? "opacity-50" : "",
+            ].join(" ")}
+          >
+            <div className="flex items-start gap-3">
+              <Maximize2
+                size={15}
+                className="mt-0.5 shrink-0 text-[var(--text-secondary)]"
+                aria-hidden="true"
+              />
+              <div className="min-w-0">
+                <div
+                  id={autoHideFsLabelId}
+                  className="text-[13.5px] font-medium text-[var(--text-primary)]"
+                >
+                  Auto-hide in Fullscreen
+                </div>
+                <p className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
+                  Automatically retract the notch when fullscreen games, videos,
+                  or presentations occupy the target monitor.
+                </p>
+              </div>
+            </div>
+
+            <div className="pt-0.5">
+              <ToggleSwitch
+                id="notch-autohide-fullscreen-switch"
+                labelledBy={autoHideFsLabelId}
+                checked={autoHideFullscreen}
+                disabled={!notchEnabled}
+                onChange={(next) =>
+                  onUpdate({ notch: { autoHideFullscreen: next } })
+                }
+              />
+            </div>
+          </div>
+
+          <div
+            className={[
+              "flex items-start justify-between gap-4 px-4 py-3.5",
+              !notchEnabled || !autoHideFullscreen ? "opacity-50" : "",
+            ].join(" ")}
+          >
+            <div className="flex items-start gap-3">
+              <MousePointerClick
+                size={15}
+                className="mt-0.5 shrink-0 text-[var(--text-secondary)]"
+                aria-hidden="true"
+              />
+              <div className="min-w-0">
+                <div
+                  id={allowHoverFsLabelId}
+                  className="text-[13.5px] font-medium text-[var(--text-primary)]"
+                >
+                  Allow Hover on Fullscreen
+                </div>
+                <p className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
+                  Keep a slim top-center hover trigger active during true
+                  fullscreen apps. Turn off for zero-interference gaming.
+                </p>
+              </div>
+            </div>
+
+            <div className="pt-0.5">
+              <ToggleSwitch
+                id="notch-allow-hover-fullscreen-switch"
+                labelledBy={allowHoverFsLabelId}
+                checked={allowHoverOnFullscreen}
+                disabled={!notchEnabled || !autoHideFullscreen}
+                onChange={(next) =>
+                  onUpdate({
+                    notch: next
+                      ? { allowHoverOnFullscreen: true }
+                      : {
+                          allowHoverOnFullscreen: false,
+                          showBarOnFullscreen: false,
+                        },
+                  })
+                }
+              />
+            </div>
+          </div>
+
+          <div
+            aria-disabled={showBarControlDisabled}
+            className={[
+              "flex items-start justify-between gap-4 px-4 py-3.5 pl-9",
+              showBarControlDisabled ? "opacity-50" : "",
+            ].join(" ")}
+          >
+            <div className="flex items-start gap-3">
+              <Eye
+                size={15}
+                className="mt-0.5 shrink-0 text-[var(--text-secondary)]"
+                aria-hidden="true"
+              />
+              <div className="min-w-0">
+                <div
+                  id={showBarFsLabelId}
+                  className="text-[13.5px] font-medium text-[var(--text-primary)]"
+                >
+                  Show Peek Bar on Fullscreen
+                </div>
+                <p className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
+                  Render the subtle top handle during true fullscreen apps
+                  (requires Allow Hover on Fullscreen).
+                </p>
+              </div>
+            </div>
+
+            <div className="pt-0.5">
+              <ToggleSwitch
+                id="notch-show-bar-fullscreen-switch"
+                labelledBy={showBarFsLabelId}
+                checked={showBarOnFullscreen}
+                disabled={showBarControlDisabled}
+                onChange={(next) =>
+                  onUpdate({ notch: { showBarOnFullscreen: next } })
+                }
+              />
+            </div>
+          </div>
+        </SettingCard>
+      </section>
+
+      {/* Section 2: Interaction */}
+      <section
+        id="notch-behavior"
+        className={[
+          "scroll-mt-5 space-y-2.5",
+          !notchEnabled ? "opacity-50" : "",
+        ].join(" ")}
+      >
+        <SectionTitle title="Interaction" />
+        <SettingCard>
+          <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+            <div>
+              <div
+                id={hoverExpandLabelId}
+                className="text-[13.5px] font-medium text-[var(--text-primary)]"
+              >
+                Expand on hover
+              </div>
+              <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
+                Smoothly expand the notch when the cursor rests on the compact
+                capsule. Turn off to open on click instead.
+              </p>
+            </div>
+            <ToggleSwitch
+              id="notch-hover-expand-switch"
+              labelledBy={hoverExpandLabelId}
+              checked={expandOnHover}
+              disabled={!notchEnabled}
+              onChange={(next) => onUpdate({ notch: { expandOnHover: next } })}
+            />
+          </div>
+
+          <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+            <div>
+              <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                Auto-collapse delay
+              </div>
+              <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
+                Delay before returning to compact mode after the pointer leaves.
+              </p>
+            </div>
+            <div className="w-[196px] shrink-0">
               <SegmentedControl
-                ariaLabel="Notch Size"
-                options={NOTCH_SIZES}
-                value={size}
-                disabled={previewLocked}
-                onChange={setSize}
+                ariaLabel="Auto-collapse delay"
+                options={COLLAPSE_DELAYS}
+                value={collapseDelay}
+                disabled={!notchEnabled}
+                onChange={(next) =>
+                  onUpdate({ notch: { autoCollapseDelayMs: Number(next) } })
+                }
               />
             </div>
           </div>
 
           <div className="flex items-center justify-between gap-4 px-4 py-3.5">
             <div>
-              <div
-                id={minimalLabelId}
-                className="text-[13.5px] font-medium text-[var(--text-primary)]"
-              >
-                Minimal notch
+              <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                Shortcut auto-close
               </div>
               <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
-                Collapse into a slim idle capsule until hovered or triggered by
-                active media or timers.
+                Behavior when the notch is opened using{" "}
+                <kbd className="rounded border border-[var(--border-card)] bg-[var(--bg-kbd)] px-1 py-0.5 font-mono text-[10.5px] text-[var(--text-primary)]">
+                  Ctrl+Alt+N
+                </kbd>
+                .
               </p>
             </div>
-            <ToggleSwitch
-              id="notch-minimal-switch"
-              labelledBy={minimalLabelId}
-              checked={minimalNotch}
-              disabled={previewLocked}
-              onChange={setMinimalNotch}
-            />
+            <div className="w-[216px] shrink-0">
+              <SegmentedControl
+                ariaLabel="Shortcut auto-close"
+                options={SHORTCUT_AUTO_CLOSE_OPTIONS}
+                value={shortcutAutoCloseMode}
+                disabled={!notchEnabled}
+                onChange={(next) =>
+                  onUpdate({ notch: { shortcutAutoCloseMode: next } })
+                }
+              />
+            </div>
           </div>
         </SettingCard>
       </section>
 
-      {/* Section 2: Appearance */}
+      {/* Section 3: Notifications */}
       <section
-        id="notch-appearance"
-        aria-disabled={previewLocked}
-        className="scroll-mt-5 space-y-2.5 opacity-60"
+        id="notch-notifications"
+        className={[
+          "scroll-mt-5 space-y-2.5",
+          !notchEnabled ? "opacity-50" : "",
+        ].join(" ")}
       >
-        <SectionTitle title="Appearance" badge="Preview" />
+        <SectionTitle title="Notifications" />
         <SettingCard>
+          <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+            <div>
+              <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                WhatsApp toast privacy
+              </div>
+              <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
+                Choose how incoming WhatsApp notifications appear on the idle
+                notch pill.
+              </p>
+            </div>
+            <div className="w-[236px] shrink-0">
+              <SegmentedControl
+                ariaLabel="WhatsApp toast privacy"
+                options={WHATSAPP_PRIVACY_OPTIONS}
+                value={whatsappNotifPrivacy}
+                disabled={!notchEnabled}
+                onChange={(next) =>
+                  onUpdate({ notch: { whatsappNotifPrivacy: next } })
+                }
+              />
+            </div>
+          </div>
+
+          <div className="flex items-start justify-between gap-4 px-4 py-3.5">
+            <div className="flex items-start gap-3">
+              <BatteryCharging
+                size={15}
+                className="mt-0.5 shrink-0 text-[var(--text-secondary)]"
+                aria-hidden="true"
+              />
+              <div>
+                <div
+                  id={batteryAlertsLabelId}
+                  className="text-[13.5px] font-medium text-[var(--text-primary)]"
+                >
+                  Battery alerts
+                </div>
+                <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
+                  Show notch toasts for charging, unplugged, and system low
+                  battery events.
+                </p>
+              </div>
+            </div>
+            <div className="pt-0.5">
+              <ToggleSwitch
+                id="notch-battery-alerts-switch"
+                labelledBy={batteryAlertsLabelId}
+                checked={batteryAlertsEnabled}
+                disabled={!notchEnabled}
+                onChange={(next) =>
+                  onUpdate({ notch: { batteryAlertsEnabled: next } })
+                }
+              />
+            </div>
+          </div>
+        </SettingCard>
+      </section>
+
+      {/* Section 4: Display & Surface */}
+      <section
+        id="notch-display"
+        className={[
+          "scroll-mt-5 space-y-2.5",
+          !notchEnabled ? "opacity-50" : "",
+        ].join(" ")}
+      >
+        <SectionTitle title="Display & Surface" />
+        <SettingCard>
+          <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+            <div>
+              <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                Notch theme
+              </div>
+              <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
+                Surface style applied independently to the Notch and Spotlight,
+                separate from Settings and Dock themes.
+              </p>
+            </div>
+            <div className="w-[248px] shrink-0">
+              <SegmentedControl
+                ariaLabel="Notch theme"
+                options={NOTCH_SURFACE_OPTIONS}
+                value={currentSurfaceStyle}
+                disabled={!notchEnabled}
+                onChange={(next) => onUpdate({ notch: { surfaceStyle: next } })}
+              />
+            </div>
+          </div>
+
           <div className="p-4">
             <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
-              Surface Style
+              Lyco Palette
             </div>
             <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
-              Choose between pure OLED pitch black or translucent monochrome
-              surface finishes.
+              Ambient aura color for expanded Notch tabs and Spotlight. Ask
+              Gemini, Translate, and notification toasts keep their dedicated
+              semantic colors.
             </p>
-            <div className="mt-3">
-              <SegmentedControl
-                ariaLabel="Notch Surface Style"
-                options={NOTCH_THEMES}
-                value={surfaceTheme}
-                disabled={previewLocked}
-                onChange={setSurfaceTheme}
-              />
+            <div
+              role="radiogroup"
+              aria-label="Lyco Palette"
+              className="mt-3 flex flex-wrap items-center gap-2.5"
+            >
+              {LYCO_PALETTE_OPTIONS.map((opt) => {
+                const active = currentPalette === opt.value;
+                if (opt.value === "default") {
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      disabled={!notchEnabled}
+                      onClick={() =>
+                        onUpdate({ notch: { lycoPalet: opt.value } })
+                      }
+                      className={[
+                        "inline-flex cursor-pointer items-center gap-2 rounded-full border px-3 py-1.5 text-[12px] font-medium transition-all disabled:cursor-not-allowed",
+                        active
+                          ? "border-[var(--text-primary)] bg-[var(--bg-card-hover)] text-[var(--text-primary)] ring-2 ring-[var(--text-primary)]/20"
+                          : "border-[var(--border-subtle)] bg-[var(--bg-card-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]",
+                      ].join(" ")}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className="h-3.5 w-3.5 rounded-full"
+                        style={{
+                          background:
+                            "conic-gradient(#10B981, #3B82F6, #8B5CF6, #EC4899, #F59E0B, #10B981)",
+                        }}
+                      />
+                      Default
+                    </button>
+                  );
+                }
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    role="radio"
+                    aria-label={opt.label}
+                    title={opt.label}
+                    aria-checked={active}
+                    disabled={!notchEnabled}
+                    onClick={() =>
+                      onUpdate({ notch: { lycoPalet: opt.value } })
+                    }
+                    className={[
+                      "flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border transition-transform hover:scale-105 disabled:cursor-not-allowed",
+                      active
+                        ? "scale-105 border-[var(--text-primary)] ring-2 ring-[var(--text-primary)]/35"
+                        : "border-white/15",
+                    ].join(" ")}
+                    style={{ backgroundColor: opt.hex }}
+                  >
+                    {active ? (
+                      <Check
+                        aria-hidden="true"
+                        className="h-3.5 w-3.5 text-white drop-shadow"
+                      />
+                    ) : null}
+                  </button>
+                );
+              })}
             </div>
           </div>
 
@@ -539,109 +685,12 @@ export function NotchPage({
               id="notch-rim-switch"
               labelledBy={rimLabelId}
               checked={borderRim}
-              disabled={previewLocked}
-              onChange={setBorderRim}
+              disabled={!notchEnabled}
+              onChange={(next) => onUpdate({ notch: { borderRim: next } })}
             />
           </div>
-        </SettingCard>
-      </section>
 
-      {/* Section 3: Floating & Behavior */}
-      <section
-        id="notch-floating-behavior"
-        className="scroll-mt-5 space-y-2.5"
-      >
-        <SectionTitle title="Floating & Behavior" />
-        <SettingCard>
           <div className="flex items-center justify-between gap-4 px-4 py-3.5">
-            <div>
-              <div
-                id={hideFullscreenLabelId}
-                className="text-[13.5px] font-medium text-[var(--text-primary)]"
-              >
-                Hide in full screen
-              </div>
-              <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
-                Automatically retract the notch while fullscreen games or video
-                players occupy the target monitor.
-              </p>
-            </div>
-            <ToggleSwitch
-              id="notch-fullscreen-switch"
-              labelledBy={hideFullscreenLabelId}
-              checked={autoHideFullscreen}
-              disabled={!notchEnabled}
-              onChange={(next) => patchDraft({ autoHideFullscreen: next })}
-            />
-          </div>
-
-          <div className="flex items-center justify-between gap-4 border-t border-[var(--border-subtle)] px-4 py-3.5">
-            <div>
-              <div
-                id={hoverExpandLabelId}
-                className="text-[13.5px] font-medium text-[var(--text-primary)]"
-              >
-                Expand on hover
-              </div>
-              <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
-                Smoothly expand the tray widget when the cursor rests on the top
-                notch capsule. Turn off to open on click instead.
-              </p>
-            </div>
-            <ToggleSwitch
-              id="notch-hover-expand-switch"
-              labelledBy={hoverExpandLabelId}
-              checked={expandOnHover}
-              disabled={!notchEnabled}
-              onChange={(next) => patchDraft({ expandOnHover: next })}
-            />
-          </div>
-
-          <div className="flex items-center justify-between gap-4 border-t border-[var(--border-subtle)] px-4 py-3.5">
-            <div>
-              <div
-                id={floatingPillLabelId}
-                className="text-[13.5px] font-medium text-[var(--text-primary)]"
-              >
-                Floating detached pill
-              </div>
-              <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
-                Detach the capsule slightly from the top bezel for a Dynamic
-                Island-style floating silhouette.
-              </p>
-            </div>
-            <ToggleSwitch
-              id="notch-floating-pill-switch"
-              labelledBy={floatingPillLabelId}
-              checked={floatingPill}
-              disabled={!notchEnabled}
-              onChange={(next) => patchDraft({ floatingPill: next })}
-            />
-          </div>
-
-          <div className="flex items-center justify-between gap-4 border-t border-[var(--border-subtle)] px-4 py-3.5">
-            <div>
-              <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
-                Auto-collapse delay
-              </div>
-              <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
-                Delay before returning to compact mode after pointer leaves.
-              </p>
-            </div>
-            <div className="w-[196px] shrink-0">
-              <SegmentedControl
-                ariaLabel="Auto-collapse delay"
-                options={COLLAPSE_DELAYS}
-                value={collapseDelay}
-                disabled={!notchEnabled}
-                onChange={(next) =>
-                  patchDraft({ autoCollapseDelayMs: Number(next) })
-                }
-              />
-            </div>
-          </div>
-
-          <div className="flex items-center justify-between gap-4 border-t border-[var(--border-subtle)] px-4 py-3.5">
             <div>
               <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
                 Battery display
@@ -657,12 +706,14 @@ export function NotchPage({
                 options={BATTERY_DISPLAY_OPTIONS}
                 value={batteryDisplay}
                 disabled={!notchEnabled}
-                onChange={(next) => patchDraft({ batteryDisplay: next })}
+                onChange={(next) =>
+                  onUpdate({ notch: { batteryDisplay: next } })
+                }
               />
             </div>
           </div>
 
-          <div className="flex items-center justify-between gap-4 border-t border-[var(--border-subtle)] px-4 py-3.5">
+          <div className="flex items-center justify-between gap-4 px-4 py-3.5">
             <div>
               <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
                 Idle date format
@@ -678,94 +729,14 @@ export function NotchPage({
                 options={COMPACT_DATE_OPTIONS}
                 value={compactDateFormat}
                 disabled={!notchEnabled}
-                onChange={(next) => patchDraft({ compactDateFormat: next })}
+                onChange={(next) =>
+                  onUpdate({ notch: { compactDateFormat: next } })
+                }
               />
             </div>
           </div>
         </SettingCard>
       </section>
-
-      {/* Section 4: Todo List */}
-      <section
-        id="notch-todo-list"
-        aria-disabled={previewLocked}
-        className="scroll-mt-5 space-y-2.5 opacity-60"
-      >
-        <SectionTitle title="Todo List" badge="Preview" />
-        <SettingCard>
-          <div className="flex items-center justify-between gap-4 px-4 py-3.5">
-            <div>
-              <div
-                id={todoEnabledLabelId}
-                className="text-[13.5px] font-medium text-[var(--text-primary)]"
-              >
-                Enable quick checklist in notch
-              </div>
-              <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
-                Pin a lightweight local task list inside the expanded notch tray
-                for one-click checkoffs.
-              </p>
-            </div>
-            <ToggleSwitch
-              id="notch-todo-enabled-switch"
-              labelledBy={todoEnabledLabelId}
-              checked={todoEnabled}
-              disabled={previewLocked}
-              onChange={setTodoEnabled}
-            />
-          </div>
-
-          <div className="flex items-center justify-between gap-4 px-4 py-3.5">
-            <div>
-              <div
-                id={todoBadgeLabelId}
-                className="text-[13.5px] font-medium text-[var(--text-primary)]"
-              >
-                Show remaining count badge
-              </div>
-              <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
-                Display a subtle monochrome counter in the collapsed capsule
-                when tasks remain open.
-              </p>
-            </div>
-            <ToggleSwitch
-              id="notch-todo-badge-switch"
-              labelledBy={todoBadgeLabelId}
-              checked={todoBadge}
-              disabled={previewLocked}
-              onChange={setTodoBadge}
-            />
-          </div>
-
-          <div
-            data-sample="true"
-            className="space-y-2 bg-[var(--bg-card-subtle)] px-4 py-3 text-[12px] text-[var(--text-muted)]"
-          >
-            <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
-              Sample checklist preview
-            </div>
-            <div className="flex items-center gap-2">
-              <CheckSquare size={13} aria-hidden="true" />
-              <span className="line-through">
-                Wire live config.toml reload
-              </span>
-            </div>
-            <div className="flex items-center gap-2 text-[var(--text-secondary)]">
-              <Square size={13} aria-hidden="true" />
-              <span>Integrate lyco-notch DirectComposition surface</span>
-            </div>
-          </div>
-        </SettingCard>
-      </section>
-
-      {/* Sticky Bottom Apply Bar when unsaved changes exist */}
-      <UnsavedChangesBar
-        visible={isDirty}
-        message="You have unsaved Notch changes."
-        saving={saving}
-        onReset={handleReset}
-        onApply={handleApply}
-      />
     </div>
   );
 }

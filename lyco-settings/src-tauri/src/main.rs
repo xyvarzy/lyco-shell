@@ -27,7 +27,7 @@ pub enum DockTheme {
     #[default]
     Dark,
     Light,
-    Frosted,
+    #[serde(alias = "frosted")]
     Acrylic,
     Translucent,
 }
@@ -37,7 +37,6 @@ impl DockTheme {
         match self {
             Self::Dark => "dark",
             Self::Light => "light",
-            Self::Frosted => "frosted",
             Self::Acrylic => "acrylic",
             Self::Translucent => "translucent",
         }
@@ -88,6 +87,19 @@ const fn default_true() -> bool {
 
 const fn default_auto_collapse_delay_ms() -> u64 {
     2000
+}
+
+fn default_surface_style() -> String {
+    "light".to_string()
+}
+
+/// Restricts surface_style to the values understood by lyco-shell (pitch, dark, crylic).
+fn normalize_surface_style(value: &str) -> String {
+    match value {
+        "pitch" | "dark" | "light" => value.to_string(),
+        "acrylic" => "light".to_string(),
+        _ => default_surface_style(),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -151,6 +163,73 @@ fn default_pinned_apps() -> Vec<PinnedAppView> {
     }]
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShortcutAutoCloseMode {
+    #[default]
+    #[serde(rename = "auto_close_5s")]
+    AutoClose5s,
+    #[serde(rename = "esc_only")]
+    EscOnly,
+}
+
+impl ShortcutAutoCloseMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AutoClose5s => "auto_close_5s",
+            Self::EscOnly => "esc_only",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WhatsAppNotifPrivacy {
+    CountOnly,
+    #[default]
+    SenderOnly,
+    Full,
+}
+
+impl WhatsAppNotifPrivacy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CountOnly => "count_only",
+            Self::SenderOnly => "sender_only",
+            Self::Full => "full",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LycoPalette {
+    #[default]
+    Default,
+    Merah,
+    Kuning,
+    Hijau,
+    Biru,
+    Ungu,
+    Pink,
+    Orange,
+}
+
+impl LycoPalette {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Merah => "merah",
+            Self::Kuning => "kuning",
+            Self::Hijau => "hijau",
+            Self::Biru => "biru",
+            Self::Ungu => "ungu",
+            Self::Pink => "pink",
+            Self::Orange => "orange",
+        }
+    }
+}
+
 /// Mirrors `[notch]` in `lyco-shell`'s `config.toml` while preserving extra dimension keys.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredNotchConfig {
@@ -170,12 +249,28 @@ struct StoredNotchConfig {
     expand_on_hover: bool,
     #[serde(default)]
     floating_pill: bool,
+    #[serde(default = "default_surface_style")]
+    surface_style: String,
+    #[serde(default = "default_true")]
+    border_rim: bool,
     #[serde(default = "default_auto_collapse_delay_ms")]
     auto_collapse_delay_ms: u64,
     #[serde(default)]
     battery_display: BatteryDisplayMode,
     #[serde(default)]
     compact_date_format: CompactDateFormat,
+    #[serde(default)]
+    shortcut_auto_close_mode: ShortcutAutoCloseMode,
+    #[serde(default)]
+    whatsapp_notif_privacy: WhatsAppNotifPrivacy,
+    #[serde(default = "default_true")]
+    battery_alerts_enabled: bool,
+    #[serde(default, rename = "lyco-palet", alias = "lyco_palet")]
+    lyco_palet: LycoPalette,
+    #[serde(default)]
+    gemini_api_key: String,
+    #[serde(default, alias = "google_calendar_ics_url")]
+    calendar_ics_url: String,
     #[serde(flatten)]
     extra: toml::Table,
 }
@@ -191,9 +286,17 @@ impl Default for StoredNotchConfig {
             show_bar_on_fullscreen: false,
             expand_on_hover: true,
             floating_pill: false,
+            surface_style: default_surface_style(),
+            border_rim: true,
             auto_collapse_delay_ms: default_auto_collapse_delay_ms(),
             battery_display: BatteryDisplayMode::default(),
             compact_date_format: CompactDateFormat::default(),
+            shortcut_auto_close_mode: ShortcutAutoCloseMode::default(),
+            whatsapp_notif_privacy: WhatsAppNotifPrivacy::default(),
+            battery_alerts_enabled: true,
+            lyco_palet: LycoPalette::default(),
+            gemini_api_key: String::new(),
+            calendar_ics_url: String::new(),
             extra: toml::Table::new(),
         }
     }
@@ -204,6 +307,8 @@ impl Default for StoredNotchConfig {
 struct StoredConfig {
     #[serde(default = "default_true")]
     shell_enabled: bool,
+    #[serde(default = "default_surface_style")]
+    settings_theme: String,
     #[serde(default = "default_true")]
     dock_enabled: bool,
     #[serde(default)]
@@ -228,6 +333,7 @@ impl Default for StoredConfig {
     fn default() -> Self {
         Self {
             shell_enabled: true,
+            settings_theme: default_surface_style(),
             dock_enabled: true,
             dock_theme: DockTheme::Dark,
             dock_magnification: default_dock_magnification(),
@@ -251,9 +357,17 @@ pub struct NotchConfigPayload {
     pub show_bar_on_fullscreen: bool,
     pub expand_on_hover: bool,
     pub floating_pill: bool,
+    pub surface_style: String,
+    pub border_rim: bool,
     pub auto_collapse_delay_ms: u64,
     pub battery_display: BatteryDisplayMode,
     pub compact_date_format: CompactDateFormat,
+    pub shortcut_auto_close_mode: ShortcutAutoCloseMode,
+    pub whatsapp_notif_privacy: WhatsAppNotifPrivacy,
+    pub battery_alerts_enabled: bool,
+    pub lyco_palet: LycoPalette,
+    pub gemini_api_key: String,
+    pub calendar_ics_url: String,
     pub monitor_index: usize,
 }
 
@@ -264,6 +378,7 @@ pub struct ConfigPayload {
     pub config_path: String,
     pub file_exists: bool,
     pub shell_enabled: bool,
+    pub settings_theme: String,
     pub dock_enabled: bool,
     pub dock_theme: DockTheme,
     pub dock_magnification: u8,
@@ -284,9 +399,17 @@ pub struct NotchSaveInput {
     pub show_bar_on_fullscreen: Option<bool>,
     pub expand_on_hover: Option<bool>,
     pub floating_pill: Option<bool>,
+    pub surface_style: Option<String>,
+    pub border_rim: Option<bool>,
     pub auto_collapse_delay_ms: Option<u64>,
     pub battery_display: Option<BatteryDisplayMode>,
     pub compact_date_format: Option<CompactDateFormat>,
+    pub shortcut_auto_close_mode: Option<ShortcutAutoCloseMode>,
+    pub whatsapp_notif_privacy: Option<WhatsAppNotifPrivacy>,
+    pub battery_alerts_enabled: Option<bool>,
+    pub lyco_palet: Option<LycoPalette>,
+    pub gemini_api_key: Option<String>,
+    pub calendar_ics_url: Option<String>,
 }
 
 /// Partial update accepted by `save_config`. Fields omitted (`None`) stay untouched in `config.toml`.
@@ -294,6 +417,7 @@ pub struct NotchSaveInput {
 #[serde(rename_all = "camelCase")]
 pub struct SaveConfigInput {
     pub shell_enabled: Option<bool>,
+    pub settings_theme: Option<String>,
     pub dock_enabled: Option<bool>,
     pub dock_theme: Option<DockTheme>,
     pub dock_magnification: Option<u8>,
@@ -336,6 +460,173 @@ fn detect_module_binary(exe_name: &str) -> Option<PathBuf> {
     }
 
     None
+}
+
+#[cfg(windows)]
+mod win_autostart {
+    use std::path::Path;
+
+    const HKEY_CURRENT_USER: isize = -2147483647; // 0x80000001
+    const KEY_READ: u32 = 0x0002_0019;
+    const KEY_SET_VALUE: u32 = 0x0000_0002;
+    const REG_SZ: u32 = 1;
+    const ERROR_SUCCESS: i32 = 0;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+
+    const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const VALUE_NAME: &str = "LycoShell";
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegOpenKeyExW(
+            hkey: isize,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut isize,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: isize,
+            lp_value_name: *const u16,
+            lp_reserved: *const u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            hkey: isize,
+            lp_value_name: *const u16,
+            reserved: u32,
+            dw_type: u32,
+            lp_data: *const u8,
+            cb_data: u32,
+        ) -> i32;
+        fn RegDeleteValueW(hkey: isize, lp_value_name: *const u16) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn is_enabled() -> Result<bool, String> {
+        let subkey = to_wide_null(RUN_SUBKEY);
+        let value_name = to_wide_null(VALUE_NAME);
+        let mut hkey: isize = 0;
+
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
+        };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(false);
+        }
+        if status != ERROR_SUCCESS {
+            return Err(format!("Failed to open HKCU Run registry key (code {status})"));
+        }
+
+        let mut value_type: u32 = 0;
+        let mut byte_len: u32 = 0;
+        let query_status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                value_name.as_ptr(),
+                std::ptr::null(),
+                &mut value_type,
+                std::ptr::null_mut(),
+                &mut byte_len,
+            )
+        };
+        unsafe {
+            RegCloseKey(hkey);
+        }
+
+        if query_status == ERROR_FILE_NOT_FOUND {
+            Ok(false)
+        } else if query_status == ERROR_SUCCESS {
+            Ok(value_type == REG_SZ && byte_len > 2)
+        } else {
+            Err(format!("Failed to query autostart entry (code {query_status})"))
+        }
+    }
+
+    pub fn set_enabled(enabled: bool, exe_path: Option<&Path>) -> Result<bool, String> {
+        let subkey = to_wide_null(RUN_SUBKEY);
+        let value_name = to_wide_null(VALUE_NAME);
+        let mut hkey: isize = 0;
+
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(format!(
+                "Failed to open HKCU Run registry key for writing (code {status})"
+            ));
+        }
+
+        let result = if enabled {
+            let Some(path) = exe_path else {
+                unsafe {
+                    RegCloseKey(hkey);
+                }
+                return Err("lyco-shell.exe is not installed".to_owned());
+            };
+            let quoted = format!("\"{}\"", path.display());
+            let data = to_wide_null(&quoted);
+            let byte_len = (data.len() * 2) as u32;
+            let write_status = unsafe {
+                RegSetValueExW(
+                    hkey,
+                    value_name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    data.as_ptr() as *const u8,
+                    byte_len,
+                )
+            };
+            if write_status == ERROR_SUCCESS {
+                Ok(true)
+            } else {
+                Err(format!("Failed to write autostart entry (code {write_status})"))
+            }
+        } else {
+            let del_status = unsafe { RegDeleteValueW(hkey, value_name.as_ptr()) };
+            if del_status == ERROR_SUCCESS || del_status == ERROR_FILE_NOT_FOUND {
+                Ok(false)
+            } else {
+                Err(format!("Failed to remove autostart entry (code {del_status})"))
+            }
+        };
+
+        unsafe {
+            RegCloseKey(hkey);
+        }
+        result
+    }
+}
+
+#[cfg(not(windows))]
+mod win_autostart {
+    use std::path::Path;
+
+    pub fn is_enabled() -> Result<bool, String> {
+        Ok(false)
+    }
+
+    pub fn set_enabled(_enabled: bool, _exe_path: Option<&Path>) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 
 #[cfg(windows)]
@@ -512,6 +803,7 @@ fn build_payload(cfg: &StoredConfig, path: &Path, file_exists: bool) -> ConfigPa
         config_path: path.display().to_string(),
         file_exists,
         shell_enabled: cfg.shell_enabled,
+        settings_theme: normalize_surface_style(&cfg.settings_theme),
         dock_enabled: cfg.dock_enabled,
         dock_theme: cfg.dock_theme,
         dock_magnification: normalize_dock_magnification(cfg.dock_magnification),
@@ -528,9 +820,17 @@ fn build_payload(cfg: &StoredConfig, path: &Path, file_exists: bool) -> ConfigPa
                 && cfg.notch.show_bar_on_fullscreen,
             expand_on_hover: cfg.notch.expand_on_hover,
             floating_pill: cfg.notch.floating_pill,
+            surface_style: normalize_surface_style(&cfg.notch.surface_style),
+            border_rim: cfg.notch.border_rim,
             auto_collapse_delay_ms: cfg.notch.auto_collapse_delay_ms,
             battery_display: cfg.notch.battery_display,
             compact_date_format: cfg.notch.compact_date_format,
+            shortcut_auto_close_mode: cfg.notch.shortcut_auto_close_mode,
+            whatsapp_notif_privacy: cfg.notch.whatsapp_notif_privacy,
+            battery_alerts_enabled: cfg.notch.battery_alerts_enabled,
+            lyco_palet: cfg.notch.lyco_palet,
+            gemini_api_key: cfg.notch.gemini_api_key.clone(),
+            calendar_ics_url: cfg.notch.calendar_ics_url.clone(),
             monitor_index: cfg.notch.monitor_index,
         },
     }
@@ -655,6 +955,9 @@ fn save_config(
     if let Some(shell_enabled) = input.shell_enabled {
         doc["shell_enabled"] = Item::Value(Value::from(shell_enabled));
     }
+    if let Some(theme) = input.settings_theme.as_deref() {
+        doc["settings_theme"] = Item::Value(Value::from(normalize_surface_style(theme)));
+    }
     if let Some(enabled) = input.dock_enabled {
         doc["dock_enabled"] = Item::Value(Value::from(enabled));
     }
@@ -717,6 +1020,15 @@ fn save_config(
             if let Some(floating_pill) = notch_patch.floating_pill {
                 tbl.insert("floating_pill", Item::Value(Value::from(floating_pill)));
             }
+            if let Some(style) = notch_patch.surface_style.as_deref() {
+                tbl.insert(
+                    "surface_style",
+                    Item::Value(Value::from(normalize_surface_style(style))),
+                );
+            }
+            if let Some(border_rim) = notch_patch.border_rim {
+                tbl.insert("border_rim", Item::Value(Value::from(border_rim)));
+            }
             if let Some(delay_ms) = notch_patch.auto_collapse_delay_ms {
                 let clamped = delay_ms.clamp(0, 15_000) as i64;
                 tbl.insert("auto_collapse_delay_ms", Item::Value(Value::from(clamped)));
@@ -732,6 +1044,44 @@ fn save_config(
                     "compact_date_format",
                     Item::Value(Value::from(compact_date_format.as_str())),
                 );
+            }
+            if let Some(shortcut_auto_close_mode) = notch_patch.shortcut_auto_close_mode {
+                tbl.insert(
+                    "shortcut_auto_close_mode",
+                    Item::Value(Value::from(shortcut_auto_close_mode.as_str())),
+                );
+            }
+            if let Some(whatsapp_notif_privacy) = notch_patch.whatsapp_notif_privacy {
+                tbl.insert(
+                    "whatsapp_notif_privacy",
+                    Item::Value(Value::from(whatsapp_notif_privacy.as_str())),
+                );
+            }
+            if let Some(battery_alerts_enabled) = notch_patch.battery_alerts_enabled {
+                tbl.insert(
+                    "battery_alerts_enabled",
+                    Item::Value(Value::from(battery_alerts_enabled)),
+                );
+            }
+            if let Some(lyco_palet) = notch_patch.lyco_palet {
+                tbl.insert("lyco-palet", Item::Value(Value::from(lyco_palet.as_str())));
+            }
+            if let Some(api_key) = notch_patch.gemini_api_key.as_deref() {
+                let trimmed = api_key.trim();
+                if trimmed.is_empty() {
+                    tbl.remove("gemini_api_key");
+                } else {
+                    tbl.insert("gemini_api_key", Item::Value(Value::from(trimmed)));
+                }
+            }
+            if let Some(ics_url) = notch_patch.calendar_ics_url.as_deref() {
+                let trimmed = ics_url.trim();
+                tbl.remove("google_calendar_ics_url");
+                if trimmed.is_empty() {
+                    tbl.remove("calendar_ics_url");
+                } else {
+                    tbl.insert("calendar_ics_url", Item::Value(Value::from(trimmed)));
+                }
             }
         }
     }
@@ -758,6 +1108,79 @@ fn save_config(
 #[tauri::command]
 fn get_module_status() -> ModuleStatusPayload {
     collect_module_status()
+}
+
+#[tauri::command]
+fn get_autostart_enabled() -> Result<bool, String> {
+    win_autostart::is_enabled()
+}
+
+#[tauri::command]
+fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
+    let shell_bin = detect_module_binary(SHELL_EXE_NAME);
+    win_autostart::set_enabled(enabled, shell_bin.as_deref())
+}
+
+#[tauri::command]
+fn open_config_folder() -> Result<(), String> {
+    let path = resolve_active_config_path();
+    let folder = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    if !folder.exists() {
+        fs::create_dir_all(&folder)
+            .map_err(|err| format!("Failed to create config folder {}: {err}", folder.display()))?;
+    }
+
+    if path.exists() {
+        Command::new("explorer.exe")
+            .arg(format!("/select,{}", path.display()))
+            .spawn()
+            .map_err(|err| format!("Failed to open Explorer for {}: {err}", path.display()))?;
+    } else {
+        Command::new("explorer.exe")
+            .arg(&folder)
+            .spawn()
+            .map_err(|err| format!("Failed to open Explorer for {}: {err}", folder.display()))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed != "https://aistudio.google.com/apikey" {
+        return Err("Blocked external URL outside allowlist".to_owned());
+    }
+    Command::new("explorer.exe")
+        .arg(trimmed)
+        .spawn()
+        .map_err(|err| format!("Failed to open browser: {err}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn reset_config_to_defaults(
+    lock: tauri::State<'_, ConfigWriteLock>,
+) -> Result<ConfigPayload, String> {
+    let _guard = lock
+        .0
+        .lock()
+        .map_err(|_| "Configuration write lock poisoned".to_owned())?;
+
+    let path = resolve_active_config_path();
+    let default_cfg = StoredConfig::default();
+    let serialized = toml::to_string_pretty(&default_cfg)
+        .map_err(|err| format!("Failed to serialize default config: {err}"))?;
+    let validated: StoredConfig = toml::from_str(&serialized)
+        .map_err(|err| format!("Default config failed validation: {err}"))?;
+
+    let final_path = save_document_with_fallback(&path, &serialized)?;
+    win_proc::notify_notch_reload();
+    Ok(build_payload(&validated, &final_path, true))
 }
 
 #[tauri::command]
@@ -811,7 +1234,12 @@ fn main() {
             get_config,
             save_config,
             get_module_status,
-            launch_module
+            launch_module,
+            get_autostart_enabled,
+            set_autostart_enabled,
+            open_config_folder,
+            open_external_url,
+            reset_config_to_defaults
         ])
         .run(tauri::generate_context!())
         .expect("error while running lyco-settings");
