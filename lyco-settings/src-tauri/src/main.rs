@@ -797,6 +797,20 @@ mod win_proc {
         notify_window_reload("LycoShellBottomDockWindow\0");
     }
 
+    /// Requests a full graceful process restart of the running `lyco-shell` executable.
+    pub fn notify_shell_restart() {
+        let msg_name: Vec<u16> = "LycoShell_RestartProcess\0".encode_utf16().collect();
+        let msg_id = unsafe { RegisterWindowMessageW(msg_name.as_ptr()) };
+        if msg_id == 0 {
+            return;
+        }
+        let class_name: Vec<u16> = "LycoShellBottomDockWindow\0".encode_utf16().collect();
+        let hwnd = unsafe { FindWindowW(class_name.as_ptr(), std::ptr::null()) };
+        if hwnd != 0 {
+            let _ = unsafe { PostMessageW(hwnd, msg_id, 0, 0) };
+        }
+    }
+
     /// Checks in a single `CreateToolhelp32Snapshot` pass whether `lyco-shell.exe`
     /// and/or `lyco-notch.exe` are currently running.
     pub fn check_modules_running(shell_exe: &str, notch_exe: &str) -> (bool, bool) {
@@ -858,6 +872,7 @@ mod win_proc {
 
     pub fn notify_window_reload(_target_class: &str) {}
     pub fn notify_notch_reload() {}
+    pub fn notify_shell_restart() {}
 }
 
 fn collect_module_status() -> ModuleStatusPayload {
@@ -1276,7 +1291,7 @@ fn save_config(
 
 #[tauri::command]
 fn reload_shell() -> Result<(), String> {
-    win_proc::notify_notch_reload();
+    win_proc::notify_shell_restart();
     Ok(())
 }
 

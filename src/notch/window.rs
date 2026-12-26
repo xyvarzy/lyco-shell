@@ -8138,6 +8138,7 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                 });
                 if hide_hwnd {
                     let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+
                 }
                 return LRESULT(0);
             }
@@ -8296,6 +8297,7 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                 if let Ok(mut inner) = rc.try_borrow_mut() {
                     inner.notepad_save_pending = false;
                     inner.state.flush_notepad_if_dirty();
+                    inner.state.tasks.save_sync();
                     if inner.drop_target_registered {
                         if let Err(err) = unsafe { RevokeDragDrop(hwnd) } {
                             tracing::debug!(?hwnd, error = %err, "RevokeDragDrop failed during WM_DESTROY");

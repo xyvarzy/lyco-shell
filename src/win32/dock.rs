@@ -77,16 +77,17 @@ use windows::Win32::UI::Shell::{
     SHGetFileInfoW, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, EnumChildWindows, FindWindowExW, FindWindowW, GCLP_HICON, GWL_EXSTYLE,
-    GWL_STYLE, GetClassLongPtrW, GetClassNameW, GetCursorPos, GetForegroundWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HICON, HMENU, HTCLIENT,
-    HTTRANSPARENT, HWND_TOPMOST, ICON_BIG, ICON_SMALL2, IDC_ARROW, IDC_HAND, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MA_NOACTIVATE, MF_CHECKED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PostMessageW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SC_MINIMIZE, SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOW, SW_SHOWNORMAL,
-    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SendMessageTimeoutW,
+    AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyIcon, DestroyMenu, DestroyWindow, EnumChildWindows, FindWindowExW, FindWindowW,
+    GCLP_HICON, GWL_EXSTYLE, GWL_STYLE, GetClassLongPtrW, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, HICON, HMENU, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, ICON_BIG,
+    ICON_SMALL2, IDC_ARROW, IDC_HAND, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer,
+    LoadCursorW, MA_NOACTIVATE, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+    SC_MINIMIZE, SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SW_SHOWNOACTIVATE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SendMessageTimeoutW,
     SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TrackPopupMenuEx,
     WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND,
@@ -281,6 +282,7 @@ pub enum DockEvent {
     TaskbarPinsSyncTick,
     ControlCenterRepositionTick,
     ConfigPollTick,
+    RestartShell,
     PreviewHoverTick,
     PreviewWatchTick,
     TaskbarCreated,
@@ -319,6 +321,8 @@ pub enum DockAction {
     },
     /// External `config.toml` live-reload set `shell_enabled = false`; Shell should exit gracefully.
     ConfigRequestQuit,
+    /// Full process restart requested via `"LycoShell_RestartProcess"`.
+    RestartShell,
     /// User chose "Quit lyco-shell" from the Dock right-click menu.
     QuitShell,
 }
@@ -328,6 +332,7 @@ static REGISTER_DOCK_BACKDROP_CLASS_ONCE: Once = Once::new();
 static ENABLE_DARK_MENUS_ONCE: Once = Once::new();
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static WM_LYCO_RELOAD_CONFIG: AtomicU32 = AtomicU32::new(0);
+static WM_LYCO_RESTART_PROCESS: AtomicU32 = AtomicU32::new(0);
 
 /// Enables automatic Windows 10/11 Light/Dark theme support for native Win32 popup menus
 /// (`TrackPopupMenuEx`) via `uxtheme.dll` ordinals 135 (`SetPreferredAppMode(AllowDark)`)
@@ -1603,7 +1608,7 @@ impl DockRenderer {
     fn render_frame(
         &self,
         theme: DockTheme,
-        frosted_backdrop_active: bool,
+        _frosted_backdrop_active: bool,
         visibility: f32,
         drawer_progress: f32,
         drawer_expanded: bool,
@@ -2772,6 +2777,12 @@ impl FloatingDock {
         let msg_reload = unsafe { RegisterWindowMessageW(w!("LycoShell_ReloadConfig")) };
         if msg_reload != 0 {
             WM_LYCO_RELOAD_CONFIG.store(msg_reload, Ordering::Release);
+            let _ = unsafe { ChangeWindowMessageFilterEx(hwnd, msg_reload, MSGFLT_ALLOW, None) };
+        }
+        let msg_restart = unsafe { RegisterWindowMessageW(w!("LycoShell_RestartProcess")) };
+        if msg_restart != 0 {
+            WM_LYCO_RESTART_PROCESS.store(msg_restart, Ordering::Release);
+            let _ = unsafe { ChangeWindowMessageFilterEx(hwnd, msg_restart, MSGFLT_ALLOW, None) };
         }
 
         let initial_dock_enabled = config.dock_enabled;
@@ -3911,6 +3922,9 @@ impl FloatingDock {
                     }
                 }
                 return self.poll_and_reload_config(overlay_hwnd);
+            }
+            DockEvent::RestartShell => {
+                return DockAction::RestartShell;
             }
             DockEvent::PreviewHoverTick => {
                 self.on_preview_hover_timer_fired();
@@ -7799,6 +7813,11 @@ unsafe extern "system" fn dock_wnd_proc(
             let reload_msg = WM_LYCO_RELOAD_CONFIG.load(Ordering::Acquire);
             if reload_msg != 0 && other == reload_msg {
                 push_dock_event(DockEvent::ConfigPollTick);
+                return LRESULT(0);
+            }
+            let restart_msg = WM_LYCO_RESTART_PROCESS.load(Ordering::Acquire);
+            if restart_msg != 0 && other == restart_msg {
+                push_dock_event(DockEvent::RestartShell);
                 return LRESULT(0);
             }
             let taskbar_created = WM_TASKBAR_CREATED.load(Ordering::Acquire);

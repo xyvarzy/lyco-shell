@@ -7,7 +7,19 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+static RESTART_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Signals that `lyco-shell` should spawn a fresh instance after graceful shutdown completes.
+pub fn request_restart() {
+    RESTART_REQUESTED.store(true, Ordering::Release);
+}
+
+/// Consumes and returns whether a full process restart was requested during this session.
+pub fn take_restart_requested() -> bool {
+    RESTART_REQUESTED.swap(false, Ordering::AcqRel)
+}
 use std::sync::{Mutex, Once, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -3655,6 +3667,17 @@ impl ShellApp {
                         tracing::info!(
                             "Cooperative graceful shutdown triggered by config.toml (shell_enabled = false)"
                         );
+                        let _ = restore_all_staged_windows();
+                        dock::emergency_restore_windows_taskbar();
+                        self.appbar_guard.unregister();
+                        self.tray.remove();
+                        return Ok(false);
+                    }
+                    DockAction::RestartShell => {
+                        tracing::info!(
+                            "Full process restart requested; beginning graceful shutdown"
+                        );
+                        request_restart();
                         let _ = restore_all_staged_windows();
                         dock::emergency_restore_windows_taskbar();
                         self.appbar_guard.unregister();

@@ -9,19 +9,28 @@ pub mod win32;
 
 use std::backtrace::Backtrace;
 use std::fs::OpenOptions;
-use std::process::ExitCode;
+use std::os::windows::process::CommandExt;
+use std::process::{Command, ExitCode};
 use std::sync::Mutex;
 
 use tracing_subscriber::Layer;
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
+use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::System::Threading::{
+    CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS, OpenProcess, PROCESS_SYNCHRONIZE,
+    WaitForSingleObject,
+};
 
 const LOG_FILE_PATH: &str = "lyco-shell.log";
+const WAIT_PID_FLAG: &str = "--wait-pid";
+const WAIT_PID_TIMEOUT_MS: u32 = 5_000;
 
 fn main() -> ExitCode {
     init_logging();
     install_panic_hook();
+    wait_for_parent_pid_from_args();
     win32::enable_per_monitor_dpi_v2();
 
     tracing::info!(
@@ -72,14 +81,86 @@ fn main() -> ExitCode {
     if let Some(ref mut ctrl) = notch_ctrl {
         ctrl.shutdown();
     }
+    drop(notch_ctrl);
+    drop(app);
 
     if let Err(err) = run_result {
         tracing::error!(error = %err, "lyco-shell exited with runtime error");
         return ExitCode::FAILURE;
     }
 
+    if shell::take_restart_requested() {
+        spawn_restart_process();
+    }
+
     tracing::info!("lyco-shell exited cleanly");
     ExitCode::SUCCESS
+}
+
+/// If launched with `--wait-pid <PID>` during a manual restart, waits briefly for the
+/// previous instance to finish exiting and releasing OS resources before initializing.
+fn wait_for_parent_pid_from_args() {
+    let mut args = std::env::args().skip(1);
+    let mut target_pid: Option<u32> = None;
+    while let Some(arg) = args.next() {
+        if arg == WAIT_PID_FLAG {
+            if let Some(val) = args.next() {
+                target_pid = val.parse::<u32>().ok().filter(|&pid| pid != 0);
+            }
+            break;
+        }
+    }
+    let Some(pid) = target_pid else {
+        return;
+    };
+    if pid == std::process::id() {
+        return;
+    }
+    match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+        Ok(handle) if !handle.is_invalid() => {
+            tracing::info!(prev_pid = pid, "Waiting for previous lyco-shell instance to exit");
+            let _ = unsafe { WaitForSingleObject(handle, WAIT_PID_TIMEOUT_MS) };
+            let _ = unsafe { CloseHandle(handle) };
+        }
+        _ => {
+            tracing::debug!(prev_pid = pid, "Previous lyco-shell instance already exited");
+        }
+    }
+}
+
+/// Spawns a detached replacement instance of the current `lyco-shell` executable with
+/// `--wait-pid <current_pid>` so it starts independently without a console window.
+fn spawn_restart_process() {
+    let exe_path = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(err) => {
+            tracing::error!(error = %err, "Failed to resolve current_exe() for restart");
+            return;
+        }
+    };
+    let pid_arg = std::process::id().to_string();
+    let flags = DETACHED_PROCESS.0 | CREATE_NEW_PROCESS_GROUP.0;
+    match Command::new(&exe_path)
+        .args([WAIT_PID_FLAG, &pid_arg])
+        .creation_flags(flags)
+        .spawn()
+    {
+        Ok(child) => {
+            tracing::info!(
+                exe = %exe_path.display(),
+                child_pid = child.id(),
+                prev_pid = %pid_arg,
+                "Spawned restarted lyco-shell process"
+            );
+        }
+        Err(err) => {
+            tracing::error!(
+                exe = %exe_path.display(),
+                error = %err,
+                "Failed to spawn restarted lyco-shell process"
+            );
+        }
+    }
 }
 
 /// Initializes `tracing-subscriber` outputting to both `stderr` and `lyco-shell.log`

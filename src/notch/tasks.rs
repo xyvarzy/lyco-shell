@@ -330,6 +330,20 @@ impl TaskStore {
         dispatch_async_file_write(path, payload);
     }
 
+    /// Synchronously flushes `tasks.json` to disk (used during shutdown/restart).
+    pub fn save_sync(&self) {
+        let Some(path) = tasks_json_path() else {
+            return;
+        };
+        let payload = serialize_task_store_json(self);
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Err(err) = fs::write(&path, payload) {
+            tracing::warn!(error = %err, path = %path.display(), "Failed to flush tasks.json on shutdown");
+        }
+    }
+
     pub fn add_task(&mut self, title: String, due_date: String, color_hex: String) -> Option<u64> {
         let clean_title = title.trim();
         if clean_title.is_empty() {
