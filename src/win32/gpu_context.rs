@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11DeviceContext,
 };
 use windows::Win32::Graphics::DirectComposition::{DCompositionCreateDevice, IDCompositionDevice};
-use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice, IDXGIFactory2};
+use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice, IDXGIDevice3, IDXGIFactory2};
 use windows::core::Interface;
 
 /// Single-threaded UI shared GPU device/factory stack across Overlay, Floating Dock, and Dock Preview.
@@ -62,6 +62,15 @@ impl SharedGpuContext {
             d3d_context,
             d3d_device,
         }))
+    }
+
+    /// Hints DXGI/D3D11 (`IDXGIDevice3::Trim`) to immediately release cached driver staging
+    /// buffers and recently freed GPU surfaces back to Windows.
+    pub fn trim(&self) {
+        if let Ok(dxgi3) = self.dxgi_device.cast::<IDXGIDevice3>() {
+            // SAFETY: Single-threaded UI DXGI device; `Trim()` is always safe to call.
+            unsafe { dxgi3.Trim() };
+        }
     }
 }
 

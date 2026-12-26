@@ -62,6 +62,7 @@ export interface NotchConfigPayload {
   batteryAlertsEnabled?: boolean;
   lycoPalet?: LycoPalette;
   lycoduckMode?: LycoduckMode;
+  homeAnimationEnabled?: boolean;
   homeNickname?: string;
   notchLanguage?: NotchLanguage;
   geminiApiKey?: string;
@@ -105,6 +106,7 @@ export interface NotchSaveInput {
   batteryAlertsEnabled?: boolean;
   lycoPalet?: LycoPalette;
   lycoduckMode?: LycoduckMode;
+  homeAnimationEnabled?: boolean;
   homeNickname?: string;
   notchLanguage?: NotchLanguage;
   geminiApiKey?: string;

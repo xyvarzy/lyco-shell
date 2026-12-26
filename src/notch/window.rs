@@ -145,6 +145,8 @@ const STARTUP_PEEK_TIMER_ID: usize = 11;
 const SHORTCUT_AUTO_CLOSE_TIMER_ID: usize = 12;
 const NOTEPAD_SAVE_TIMER_ID: usize = 13;
 const NOTEPAD_SAVE_DEBOUNCE_MS: u32 = 500;
+const LYCODUCK_IDLE_EVICT_TIMER_ID: usize = 14;
+const LYCODUCK_IDLE_EVICT_MS: u32 = 15_000;
 const SHORTCUT_AUTO_CLOSE_MS: u32 = 5_000;
 /// Short startup wait (ms) so initial `.ics` fetch can arrive before firing startup UrgencyPeek.
 const STARTUP_PEEK_FALLBACK_MS: u32 = 2_500;
@@ -931,6 +933,7 @@ struct NotchWindowInner {
     notepad_save_pending: bool,
     notepad_paint_pending: bool,
     notepad_dragging_selection: bool,
+    lycoduck_evict_pending: bool,
     chat_rx: Option<Receiver<ChatUpdate>>,
     chat_req: Option<ChatRequester>,
     chat_caret_timer_active: bool,
@@ -1665,6 +1668,7 @@ impl NotchWindow {
             notepad_save_pending: false,
             notepad_paint_pending: false,
             notepad_dragging_selection: false,
+            lycoduck_evict_pending: false,
             chat_rx: None,
             chat_req: None,
             chat_caret_timer_active: false,
@@ -1973,6 +1977,15 @@ impl NotchWindow {
                 inner
                     .state
                     .apply_lycoduck_mode_setting(inner.config.lycoduck_mode);
+                if !inner.config.home_animation_enabled {
+                    if inner.state.is_home_visible() {
+                        inner
+                            .renderer
+                            .ensure_lycoduck_asset(inner.state.active_lycoduck_mode(), false);
+                    } else {
+                        inner.renderer.evict_lycoduck_asset();
+                    }
+                }
                 if floating_changed {
                     inner.last_rgn_rect = None;
                 }
@@ -2225,13 +2238,40 @@ const UTILITY_TICK_INTERVAL_MS: u32 = 250;
 
 /// Starts, adjusts cadence (8 ms spring vs 33 ms spectrum vs 55 ms Home sprite vs 200 ms seek progress), or stops `ANIM_TIMER_ID` so
 /// idle CPU usage stays ~0% whenever no spring, playing spectrum, Home sprite, or active seek bar is animating.
+fn stop_lycoduck_evict_timer(hwnd: HWND, inner: &mut NotchWindowInner) {
+    if inner.lycoduck_evict_pending {
+        inner.lycoduck_evict_pending = false;
+        let _ = unsafe { KillTimer(Some(hwnd), LYCODUCK_IDLE_EVICT_TIMER_ID) };
+    }
+}
+
+fn arm_lycoduck_evict_timer(hwnd: HWND, inner: &mut NotchWindowInner) {
+    if !inner.lycoduck_evict_pending && inner.renderer.has_loaded_lycoduck_sheet() {
+        let timer_id = unsafe {
+            SetTimer(
+                Some(hwnd),
+                LYCODUCK_IDLE_EVICT_TIMER_ID,
+                LYCODUCK_IDLE_EVICT_MS,
+                None,
+            )
+        };
+        if timer_id != 0 {
+            inner.lycoduck_evict_pending = true;
+        }
+    }
+}
+
 fn sync_anim_timer(hwnd: HWND, inner: &mut NotchWindowInner) {
     sync_dynamic_notch_hotkeys(hwnd, inner);
     sync_sysmon_polling(inner);
     if inner.state.is_home_visible() {
-        inner
-            .renderer
-            .ensure_lycoduck_asset(inner.state.active_lycoduck_mode());
+        stop_lycoduck_evict_timer(hwnd, inner);
+        inner.renderer.ensure_lycoduck_asset(
+            inner.state.active_lycoduck_mode(),
+            inner.config.home_animation_enabled,
+        );
+    } else {
+        arm_lycoduck_evict_timer(hwnd, inner);
     }
     let desired_ms = if inner.state.faulted || !inner.config.enabled {
         None
@@ -3043,6 +3083,7 @@ fn handle_wnd_proc_fault(hwnd: HWND) {
     let _ = unsafe { KillTimer(Some(hwnd), TRANSLATE_CARET_TIMER_ID) };
     let _ = unsafe { KillTimer(Some(hwnd), CHAT_CARET_TIMER_ID) };
     let _ = unsafe { KillTimer(Some(hwnd), SHORTCUT_AUTO_CLOSE_TIMER_ID) };
+    let _ = unsafe { KillTimer(Some(hwnd), LYCODUCK_IDLE_EVICT_TIMER_ID) };
     let _ = with_window_inner(hwnd, |rc| {
         if let Ok(mut inner) = rc.try_borrow_mut() {
             if let Some(mut fs_mon) = inner.fullscreen_monitor.take() {
@@ -3184,6 +3225,7 @@ fn unregister_dynamic_notch_hotkeys(hwnd: HWND, inner: &mut NotchWindowInner) {
 fn stop_shortcut_auto_close_timer(hwnd: HWND, inner: &mut NotchWindowInner) {
     if inner.shortcut_auto_close_pending {
         let _ = unsafe { KillTimer(Some(hwnd), SHORTCUT_AUTO_CLOSE_TIMER_ID) };
+    let _ = unsafe { KillTimer(Some(hwnd), LYCODUCK_IDLE_EVICT_TIMER_ID) };
         inner.shortcut_auto_close_pending = false;
     }
 }
@@ -3695,6 +3737,15 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                 inner
                     .state
                     .apply_lycoduck_mode_setting(inner.config.lycoduck_mode);
+                if !inner.config.home_animation_enabled {
+                    if inner.state.is_home_visible() {
+                        inner
+                            .renderer
+                            .ensure_lycoduck_asset(inner.state.active_lycoduck_mode(), false);
+                    } else {
+                        inner.renderer.evict_lycoduck_asset();
+                    }
+                }
                 if floating_changed {
                     inner.last_rgn_rect = None;
                 }
@@ -7336,9 +7387,10 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                 if inner.state.faulted {
                     return;
                 }
-                inner
-                    .renderer
-                    .ensure_lycoduck_asset(inner.state.active_lycoduck_mode());
+                inner.renderer.ensure_lycoduck_asset(
+                    inner.state.active_lycoduck_mode(),
+                    inner.config.home_animation_enabled,
+                );
                 if inner.state.is_home_visible() {
                     hide_hwnd = render_now_or_fault(hwnd, inner);
                     sync_anim_timer(hwnd, inner);
@@ -8030,6 +8082,18 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                 return LRESULT(0);
             }
 
+            if wparam.0 == LYCODUCK_IDLE_EVICT_TIMER_ID {
+                let _ = with_window_inner(hwnd, |rc| {
+                    if let Ok(mut inner) = rc.try_borrow_mut() {
+                        stop_lycoduck_evict_timer(hwnd, &mut inner);
+                        if !inner.state.is_home_visible() {
+                            inner.renderer.evict_lycoduck_asset();
+                        }
+                    }
+                });
+                return LRESULT(0);
+            }
+
             if wparam.0 == NOTEPAD_SAVE_TIMER_ID {
                 let _ = with_window_inner(hwnd, |rc| {
                     if let Ok(mut inner) = rc.try_borrow_mut() {
@@ -8210,6 +8274,7 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
             let _ = unsafe { KillTimer(Some(hwnd), CHAT_CARET_TIMER_ID) };
             let _ = unsafe { KillTimer(Some(hwnd), SHORTCUT_AUTO_CLOSE_TIMER_ID) };
             let _ = unsafe { KillTimer(Some(hwnd), NOTEPAD_SAVE_TIMER_ID) };
+            let _ = unsafe { KillTimer(Some(hwnd), LYCODUCK_IDLE_EVICT_TIMER_ID) };
             let _ = unsafe { KillTimer(Some(hwnd), STARTUP_PEEK_TIMER_ID) };
             let _ = with_window_inner(hwnd, |rc| {
                 if let Ok(mut inner) = rc.try_borrow_mut() {

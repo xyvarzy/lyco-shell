@@ -195,6 +195,8 @@ export interface LocalizedStrings {
     lycoduckMode: string;
     lycoduckModeDesc: string;
     lycoduckModeAria: string;
+    homeAnimationEnabled: string;
+    homeAnimationEnabledDesc: string;
     lycoduckAuto: string;
     lycoduckWakeUp: string;
     lycoduckProductive: string;
@@ -481,6 +483,8 @@ const EN: LocalizedStrings = {
     lycoduckMode: "Lycoduck Mode",
     lycoduckModeDesc: "Choose automatic time-based animation or preview a specific Home mood.",
     lycoduckModeAria: "Lycoduck Mode",
+    homeAnimationEnabled: "Home Lycoduck Animation",
+    homeAnimationEnabledDesc: "Turn off to use the lightweight static icon and save ~60 MB of RAM.",
     lycoduckAuto: "Auto (By Time)",
     lycoduckWakeUp: "Wake Up",
     lycoduckProductive: "Productive",
@@ -765,6 +769,8 @@ const ID: LocalizedStrings = {
     lycoduckMode: "Mode Lycoduck",
     lycoduckModeDesc: "Pilih animasi otomatis sesuai waktu atau pratinjau suasana Home tertentu.",
     lycoduckModeAria: "Mode Lycoduck",
+    homeAnimationEnabled: "Animasi Lycoduck Home",
+    homeAnimationEnabledDesc: "Nonaktifkan untuk mode hemat RAM dengan ikon statis ringan (hemat ~60 MB).",
     lycoduckAuto: "Otomatis (Sesuai Waktu)",
     lycoduckWakeUp: "Bangun",
     lycoduckProductive: "Produktif",

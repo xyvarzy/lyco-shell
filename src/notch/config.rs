@@ -68,7 +68,11 @@ const fn default_auto_collapse_delay_ms() -> u64 {
     2000
 }
 
-const fn default_battery_alerts_enabled() -> bool {
+const fn default_home_animation_enabled() -> bool {
+    true
+}
+
+fn default_battery_alerts_enabled() -> bool {
     true
 }
 
@@ -338,6 +342,10 @@ pub struct NotchConfig {
     /// Home tab Lycoduck animation mode (`"auto"`, `"wake_up"`, `"productive"`, `"sleep"`).
     #[serde(default)]
     pub lycoduck_mode: LycoduckModeSetting,
+    /// When `true` (default), plays the 24 fps WebP Lycoduck sprite sheet on Home (~60 MiB GPU);
+    /// when `false`, drops the sprite sheet and shows the lightweight static `256×256` icon (~0.25 MiB).
+    #[serde(default = "default_home_animation_enabled")]
+    pub home_animation_enabled: bool,
     /// Optional Home tab greeting nickname (max 10 characters; empty string hides it).
     #[serde(default)]
     pub home_nickname: String,
@@ -396,6 +404,7 @@ impl Default for NotchConfig {
             timer_alarm_wav: None,
             lyco_palet: LycoPalette::default(),
             lycoduck_mode: LycoduckModeSetting::default(),
+            home_animation_enabled: default_home_animation_enabled(),
             home_nickname: String::new(),
             notch_language: NotchLanguage::default(),
         }

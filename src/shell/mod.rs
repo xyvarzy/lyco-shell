@@ -3357,6 +3357,7 @@ impl ShellApp {
                     self.last_pointer_dip = None;
 
                     let _ = self.renderer.render_frame(0.0, &[], &[], None, None, false)?;
+                    self.renderer.shrink_for_idle();
                     tracing::debug!(
                         "Floating dock settled in Hidden state; SW_HIDE, thumbnails unregistered, 0% CPU/GPU"
                     );
@@ -3427,6 +3428,7 @@ impl ShellApp {
                     self.dock.set_overview_active(false);
 
                     let _ = self.renderer.render_frame(0.0, &[], &[], None, None, false)?;
+                    self.renderer.shrink_for_idle();
                     tracing::debug!(
                         "Overview settled in Hidden state; locked t=0.0 -> SW_HIDE, thumbnails unregistered, 0% CPU/GPU"
                     );
@@ -4076,6 +4078,7 @@ impl ShellApp {
                 self.pop_in = None;
                 self.wake_mask = None;
                 self.clear_cards_and_thumbnails();
+                self.renderer.shrink_for_idle();
             }
         }
 
@@ -4441,6 +4444,7 @@ impl ShellApp {
         self.last_pointer_dip = None;
 
         let _ = self.renderer.render_frame(0.0, &[], &[], None, None, false)?;
+        self.renderer.shrink_for_idle();
 
         tracing::debug!(
             ?incoming_hwnd,
@@ -4773,6 +4777,7 @@ impl ShellApp {
                     self.last_pointer_dip = None;
 
                     let _ = self.renderer.render_frame(0.0, &[], &[], None, None, false)?;
+                    self.renderer.shrink_for_idle();
 
                     tracing::debug!(
                         ?incoming_hwnd,
@@ -4804,6 +4809,7 @@ impl ShellApp {
         self.last_pointer_dip = None;
 
         let _ = self.renderer.render_frame(0.0, &[], &[], None, None, false)?;
+        self.renderer.shrink_for_idle();
 
         tracing::debug!(
             ?incoming_hwnd,
@@ -4881,6 +4887,7 @@ impl ShellApp {
         self.wake_mask = None;
         self.controller.reset_to_hidden_immediate();
         let _ = self.renderer.render_frame(0.0, &[], &[], None, None, false)?;
+        self.renderer.shrink_for_idle();
         tracing::debug!("MinimizedWakeMask completed; SW_HIDE and restored DWM transitions");
         Ok(())
     }
@@ -4957,12 +4964,12 @@ impl ShellApp {
         self.sync_full_monitor_for_overview()?;
         self.dock.set_overview_active(true);
         crate::notch::window::notify_shell_overlay_mode(true, false);
-        self.renderer.refresh_wallpaper_cache();
 
         self.dual_swap = None;
         self.pop_in = None;
         self.wake_mask = None;
         self.clear_overview_runtime_state();
+        self.renderer.refresh_wallpaper_cache();
         self.clear_cards_and_thumbnails();
         self.layouts_buf.clear();
         self.last_pointer_dip = None;
@@ -5576,6 +5583,7 @@ impl ShellApp {
         let _ = self.sync_work_area_while_hidden();
         self.dock.set_overview_active(false);
         let _ = self.renderer.render_frame(0.0, &[], &[], None, None, false)?;
+        self.renderer.shrink_for_idle();
         Ok(())
     }
 
@@ -5837,6 +5845,7 @@ impl ShellApp {
         self.dock.set_overview_active(false);
 
         let _ = self.renderer.render_frame(0.0, &[], &[], None, None, false)?;
+        self.renderer.shrink_for_idle();
 
         tracing::debug!(
             ?incoming_hwnd,
@@ -5915,6 +5924,7 @@ impl ShellApp {
 
     fn clear_overview_runtime_state(&mut self) {
         keyboard_hook::notify_overview_active(false);
+        self.renderer.release_wallpaper_cache();
         self.overview_nav_hotkeys = None;
         self.pending_alt_tab_from_overview = None;
         self.overview_transition = None;

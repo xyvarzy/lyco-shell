@@ -473,7 +473,8 @@ pub struct GpuRenderer {
     search_placeholder_format: IDWriteTextFormat,
     search_query_format: IDWriteTextFormat,
     _dwrite_factory: IDWriteFactory,
-    target_bitmap: Option<ID2D1Bitmap1>,
+    target_bitmap: std::cell::RefCell<Option<ID2D1Bitmap1>>,
+    swap_chain_shrunk: std::cell::Cell<bool>,
     d2d_context: ID2D1DeviceContext,
     _dcomp_visual: IDCompositionVisual,
     dcomp_target: IDCompositionTarget,
@@ -496,9 +497,12 @@ impl GpuRenderer {
         let height_px = height_px.max(1);
         let dpi = dpi.max(48);
 
+        // Start with a tiny 16×16 idle swapchain (~2 KiB instead of 16–63 MiB fullscreen)
+        // while keeping `dcomp_visual` bound; `ensure_swap_chain_ready()` lazily expands to
+        // `self.width_px × self.height_px` on the first active frame.
         let swap_desc = DXGI_SWAP_CHAIN_DESC1 {
-            Width: width_px,
-            Height: height_px,
+            Width: 16,
+            Height: 16,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
             Stereo: false.into(),
             SampleDesc: DXGI_SAMPLE_DESC {
@@ -542,10 +546,6 @@ impl GpuRenderer {
             d2d_context.SetDpi(dpi as f32, dpi as f32);
             d2d_context.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
-
-        let target_bitmap = create_target_bitmap(&d2d_context, &swap_chain, dpi)?;
-        // SAFETY: Binds the swapchain's backbuffer bitmap as the active Direct2D render target.
-        unsafe { d2d_context.SetTarget(&target_bitmap) };
 
         // SAFETY: Initializes DirectWrite factory and prefers `Segoe UI Variable Text` (Windows 11)
         // with automatic fallback to `Segoe UI`.
@@ -668,7 +668,7 @@ impl GpuRenderer {
             "Initialized Pure Floating Thumbnail DirectComposition + Direct2D + DirectWrite pipeline"
         );
 
-        let mut renderer = Self {
+        let renderer = Self {
             icon_cache: HashMap::new(),
             wallpaper_brush: None,
             wallpaper_bitmap: None,
@@ -689,7 +689,8 @@ impl GpuRenderer {
             search_placeholder_format,
             search_query_format,
             _dwrite_factory: dwrite_factory,
-            target_bitmap: Some(target_bitmap),
+            target_bitmap: std::cell::RefCell::new(None),
+            swap_chain_shrunk: std::cell::Cell::new(true),
             d2d_context,
             _dcomp_visual: dcomp_visual,
             dcomp_target,
@@ -699,8 +700,20 @@ impl GpuRenderer {
             dpi,
             gpu,
         };
-        renderer.refresh_wallpaper_cache();
+        // Lazy-load the desktop wallpaper only when Overview is actually opened
+        // (and release it on close) to avoid holding ~8–33 MiB of GPU/D2D memory while idle.
         Ok(renderer)
+    }
+
+    /// Releases the cached desktop wallpaper `ID2D1Bitmap1` and `ID2D1BitmapBrush1`
+    /// when Overview closes so GPU/private memory is returned while idle.
+    pub fn release_wallpaper_cache(&mut self) {
+        if self.wallpaper_bitmap.is_some() || self.wallpaper_brush.is_some() {
+            self.wallpaper_brush = None;
+            self.wallpaper_bitmap = None;
+            self.wallpaper_path = None;
+            tracing::debug!("Released Overview desktop wallpaper cache from GPU");
+        }
     }
 
     /// Checks the active Windows desktop wallpaper path and decodes it via WIC into a cached
@@ -782,11 +795,73 @@ impl GpuRenderer {
         (self.dpi as f32) / 96.0
     }
 
+    /// Shrinks the hidden overlay swapchain down to 16×16 (~2 KiB instead of 16–63 MiB),
+    /// drops the wallpaper cache, and trims the shared DXGI device while keeping
+    /// `dcomp_visual` bound for sub-millisecond reactivation.
+    pub fn shrink_for_idle(&mut self) {
+        self.release_wallpaper_cache();
+        if self.swap_chain_shrunk.get() {
+            self.gpu.trim();
+            return;
+        }
+        unsafe { self.d2d_context.SetTarget(None::<&ID2D1Image>) };
+        *self.target_bitmap.borrow_mut() = None;
+        if let Err(err) = unsafe {
+            self.swap_chain.ResizeBuffers(
+                0,
+                16,
+                16,
+                DXGI_FORMAT_UNKNOWN,
+                DXGI_SWAP_CHAIN_FLAG(0),
+            )
+        } {
+            tracing::debug!(error = %err, "OverlayRenderer shrink_for_idle ResizeBuffers(16x16) skipped");
+            return;
+        }
+        self.swap_chain_shrunk.set(true);
+        let _ = self.commit_composition();
+        self.gpu.trim();
+        tracing::debug!("Shrunk idle OverlayRenderer swapchain to 16x16 and trimmed DXGI device");
+    }
+
+    /// Lazily restores the overlay swapchain from its 16×16 idle state to `width_px × height_px`
+    /// right before rendering an active Alt+Tab or Overview frame.
+    fn ensure_swap_chain_ready(&self) -> Result<(), String> {
+        if !self.swap_chain_shrunk.get() && self.target_bitmap.borrow().is_some() {
+            return Ok(());
+        }
+        let w = self.width_px.max(1);
+        let h = self.height_px.max(1);
+        unsafe { self.d2d_context.SetTarget(None::<&ID2D1Image>) };
+        *self.target_bitmap.borrow_mut() = None;
+        unsafe {
+            self.swap_chain.ResizeBuffers(
+                0,
+                w,
+                h,
+                DXGI_FORMAT_UNKNOWN,
+                DXGI_SWAP_CHAIN_FLAG(0),
+            )
+        }
+        .map_err(|err| format!("IDXGISwapChain1::ResizeBuffers({w}x{h}) restore failed: {err}"))?;
+        let bitmap = create_target_bitmap(&self.d2d_context, &self.swap_chain, self.dpi)?;
+        unsafe { self.d2d_context.SetTarget(&bitmap) };
+        *self.target_bitmap.borrow_mut() = Some(bitmap);
+        self.swap_chain_shrunk.set(false);
+        Ok(())
+    }
+
     /// Dynamically resizes the DXGI swapchain buffers (`width_px × height_px`), releasing the
     /// Direct2D backbuffer target beforehand and committing DirectComposition afterward.
     pub fn resize(&mut self, width_px: u32, height_px: u32) -> Result<(), String> {
         let width_px = width_px.max(1);
         let height_px = height_px.max(1);
+        if self.swap_chain_shrunk.get() {
+            // Keep the swapchain shrunk while hidden; record target dimensions for next open.
+            self.width_px = width_px;
+            self.height_px = height_px;
+            return Ok(());
+        }
         if self.width_px == width_px && self.height_px == height_px {
             return Ok(());
         }
@@ -794,7 +869,7 @@ impl GpuRenderer {
         // Must release all Direct2D references to the backbuffer before `ResizeBuffers`.
         // SAFETY: Unbinds and drops `ID2D1Bitmap1` before resizing swapchain buffers.
         unsafe { self.d2d_context.SetTarget(None::<&ID2D1Image>) };
-        self.target_bitmap = None;
+        *self.target_bitmap.borrow_mut() = None;
 
         // SAFETY: All buffer references have been released.
         unsafe {
@@ -810,7 +885,7 @@ impl GpuRenderer {
 
         let bitmap = create_target_bitmap(&self.d2d_context, &self.swap_chain, self.dpi)?;
         unsafe { self.d2d_context.SetTarget(&bitmap) };
-        self.target_bitmap = Some(bitmap);
+        *self.target_bitmap.borrow_mut() = Some(bitmap);
 
         self.width_px = width_px;
         self.height_px = height_px;
@@ -894,6 +969,7 @@ impl GpuRenderer {
             }
         });
 
+        self.ensure_swap_chain_ready()?;
         // SAFETY: `BeginDraw`/`EndDraw` bracket all Direct2D/DirectWrite commands on the UI thread.
         unsafe {
             self.d2d_context.BeginDraw();
@@ -1004,6 +1080,7 @@ impl GpuRenderer {
             a: 0.0,
         };
 
+        self.ensure_swap_chain_ready()?;
         // SAFETY: Direct2D command recording on the main UI thread.
         unsafe {
             self.d2d_context.BeginDraw();
@@ -1112,6 +1189,7 @@ impl GpuRenderer {
             a: 0.0,
         };
 
+        self.ensure_swap_chain_ready()?;
         // SAFETY: Direct2D command recording on the main UI thread.
         unsafe {
             self.d2d_context.BeginDraw();
@@ -1153,6 +1231,7 @@ impl GpuRenderer {
             a: 0.0,
         };
 
+        self.ensure_swap_chain_ready()?;
         // SAFETY: Direct2D command recording on the main UI thread.
         unsafe {
             self.d2d_context.BeginDraw();
@@ -1226,6 +1305,7 @@ impl GpuRenderer {
         let draw_text_opts =
             D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
 
+        self.ensure_swap_chain_ready()?;
         // SAFETY: Direct2D command recording on the main UI thread.
         unsafe {
             self.d2d_context.BeginDraw();
@@ -1404,6 +1484,7 @@ impl GpuRenderer {
             }
         });
 
+        self.ensure_swap_chain_ready()?;
         // SAFETY: Direct2D command recording on the main UI thread.
         unsafe {
             self.d2d_context.BeginDraw();
@@ -1576,6 +1657,7 @@ impl GpuRenderer {
             a: 0.0,
         };
 
+        self.ensure_swap_chain_ready()?;
         // SAFETY: Direct2D command recording on the main UI thread.
         unsafe {
             self.d2d_context.BeginDraw();

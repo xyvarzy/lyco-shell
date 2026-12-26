@@ -113,6 +113,8 @@ export function NotchPage({
       : "dark";
   const currentPalette: LycoPalette = notch.lycoPalet ?? "default";
   const currentLycoduckMode: LycoduckMode = notch.lycoduckMode ?? "auto";
+  const homeAnimationEnabled = notch.homeAnimationEnabled ?? true;
+  const homeAnimationLabelId = useId();
   const currentNotchLanguage: NotchLanguage =
     notch.notchLanguage === "id" ? "id" : "en";
   const savedNickname = (notch.homeNickname ?? "").slice(0, 10);
@@ -654,6 +656,31 @@ export function NotchPage({
 
           <div className="flex items-center justify-between gap-6 py-3.5">
             <div className="min-w-0 flex-1">
+              <div
+                id={homeAnimationLabelId}
+                className="text-[13.5px] font-medium text-[var(--text-primary)]"
+              >
+                {n.homeAnimationEnabled}
+              </div>
+              <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
+                {n.homeAnimationEnabledDesc}
+              </p>
+            </div>
+            <div className="shrink-0">
+              <ToggleSwitch
+                id="notch-home-animation-switch"
+                labelledBy={homeAnimationLabelId}
+                checked={homeAnimationEnabled}
+                disabled={!notchEnabled}
+                onChange={(next) =>
+                  onUpdate({ notch: { homeAnimationEnabled: next } })
+                }
+              />
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-6 py-3.5">
+            <div className="min-w-0 flex-1">
               <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
                 {n.lycoduckMode}
               </div>
@@ -666,7 +693,7 @@ export function NotchPage({
                 ariaLabel={n.lycoduckModeAria}
                 options={lycoduckModeOptions}
                 value={currentLycoduckMode}
-                disabled={!notchEnabled}
+                disabled={!notchEnabled || !homeAnimationEnabled}
                 onChange={(next) => onUpdate({ notch: { lycoduckMode: next } })}
               />
             </div>

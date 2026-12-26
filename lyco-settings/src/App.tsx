@@ -98,6 +98,8 @@ function mergeConfigWithPatch(
             patch.notch.batteryAlertsEnabled ?? prev.notch.batteryAlertsEnabled,
           lycoPalet: patch.notch.lycoPalet ?? prev.notch.lycoPalet,
           lycoduckMode: patch.notch.lycoduckMode ?? prev.notch.lycoduckMode,
+          homeAnimationEnabled:
+            patch.notch.homeAnimationEnabled ?? prev.notch.homeAnimationEnabled,
           homeNickname: patch.notch.homeNickname ?? prev.notch.homeNickname,
           notchLanguage: patch.notch.notchLanguage ?? prev.notch.notchLanguage,
           geminiApiKey: patch.notch.geminiApiKey ?? prev.notch.geminiApiKey,

@@ -345,6 +345,8 @@ struct StoredNotchConfig {
     lyco_palet: LycoPalette,
     #[serde(default)]
     lycoduck_mode: LycoduckModeSetting,
+    #[serde(default = "default_true")]
+    home_animation_enabled: bool,
     #[serde(default)]
     home_nickname: String,
     #[serde(default)]
@@ -378,6 +380,7 @@ impl Default for StoredNotchConfig {
             battery_alerts_enabled: true,
             lyco_palet: LycoPalette::default(),
             lycoduck_mode: LycoduckModeSetting::default(),
+            home_animation_enabled: true,
             home_nickname: String::new(),
             notch_language: NotchLanguage::default(),
             gemini_api_key: String::new(),
@@ -461,6 +464,7 @@ pub struct NotchConfigPayload {
     pub battery_alerts_enabled: bool,
     pub lyco_palet: LycoPalette,
     pub lycoduck_mode: LycoduckModeSetting,
+    pub home_animation_enabled: bool,
     pub home_nickname: String,
     pub notch_language: NotchLanguage,
     pub gemini_api_key: String,
@@ -509,6 +513,7 @@ pub struct NotchSaveInput {
     pub battery_alerts_enabled: Option<bool>,
     pub lyco_palet: Option<LycoPalette>,
     pub lycoduck_mode: Option<LycoduckModeSetting>,
+    pub home_animation_enabled: Option<bool>,
     pub home_nickname: Option<String>,
     pub notch_language: Option<NotchLanguage>,
     pub gemini_api_key: Option<String>,
@@ -947,6 +952,7 @@ fn build_payload(cfg: &StoredConfig, path: &Path, file_exists: bool) -> ConfigPa
             battery_alerts_enabled: cfg.notch.battery_alerts_enabled,
             lyco_palet: cfg.notch.lyco_palet,
             lycoduck_mode: cfg.notch.lycoduck_mode,
+            home_animation_enabled: cfg.notch.home_animation_enabled,
             home_nickname: cfg.notch.home_nickname.trim().chars().take(10).collect(),
             notch_language: cfg.notch.notch_language,
             gemini_api_key: cfg.notch.gemini_api_key.clone(),
@@ -1199,6 +1205,12 @@ fn save_config(
                 tbl.insert(
                     "lycoduck_mode",
                     Item::Value(Value::from(lycoduck_mode.as_str())),
+                );
+            }
+            if let Some(home_animation_enabled) = notch_patch.home_animation_enabled {
+                tbl.insert(
+                    "home_animation_enabled",
+                    Item::Value(Value::from(home_animation_enabled)),
                 );
             }
             if let Some(notch_language) = notch_patch.notch_language {

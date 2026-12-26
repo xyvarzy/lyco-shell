@@ -47,8 +47,9 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGISurface, IDXGISwapChain1,
 };
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
-    WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+    WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
@@ -80,7 +81,7 @@ use crate::notch::state::{
     SlideNavHit, SlideNavLayout, TIMER_ADJUST_DELTAS_SECS, TIMER_PRESETS_SECS,
     TOP_STATUS_STRIP_HEIGHT_DIP, TOP_STATUS_STRIP_TOP_PAD_DIP, TasksPaneLayout, TimerHit, TimerPaneLayout, TranslatePaneLayout, URGENCY_PEEK_MAX_ROWS,
     URGENCY_PEEK_WIDTH_DIP, UrgencyPeekHit, UrgencyPeekLayout, WHATSAPP_TOAST_BREATH_CYCLE_SECS,
-    compute_seek_ratio, current_local_lycoduck_mode, ease_out_cubic, format_duration_ms,
+    compute_seek_ratio, ease_out_cubic, format_duration_ms,
 };
 use crate::notch::tasks::{
     CalendarViewMode, TASK_COLOR_PALETTE, UrgencyPhase, format_ymd, month_label, parse_hex_rgb,
@@ -194,17 +195,20 @@ const EMBEDDED_LYCODUCK_EVENING_WEBP: &[u8] =
 /// Embedded static Lycoduck PNG fallback used if all WebP sheets fail to decode.
 const EMBEDDED_LYCODUCK_PNG: &[u8] = include_bytes!("../../assets/icons/icon.png");
 
-/// Fixed cell dimension (px) and playback rate (24 fps) for the 2D Lycoduck WebP sprite grids.
-const LYCODUCK_GRID_FRAME_SIZE: u32 = 256;
+/// Fixed grid layout (16 cols × 15 rows = 240 frames) and playback rate (24 fps)
+/// for the 2D Lycoduck WebP sprite grids. Cell dimensions are computed dynamically from sheet size.
 const LYCODUCK_GRID_COLS: u32 = 16;
+const LYCODUCK_GRID_ROWS: u32 = 15;
 const LYCODUCK_PLAYBACK_FPS: f32 = 24.0;
 
 struct LycoduckSpriteGrid {
+    mode: LycoduckMode,
     bitmap: ID2D1Bitmap1,
     cols: u32,
     total_frames: usize,
-    frame_size: u32,
-    /// Tight union non-transparent bounding box across all frames inside `[0..frame_size)`
+    frame_w: u32,
+    frame_h: u32,
+    /// Tight union non-transparent bounding box across all frames inside `[0..frame_w) × [0..frame_h)`
     /// so transparent margins are cropped without ever clipping the jump peak or feet.
     crop_x: u32,
     crop_y: u32,
@@ -227,49 +231,69 @@ struct DecodedWebpSheet {
     height: u32,
     cols: u32,
     total_frames: usize,
-    frame_size: u32,
+    frame_w: u32,
+    frame_h: u32,
     crop_x: u32,
     crop_y: u32,
     crop_w: u32,
     crop_h: u32,
 }
 
-/// Cached GPU assets for all 3 Lycoduck WebP modes (`WakeUp`, `Productive`, `Sleep`) + static fallback.
+/// Duration (seconds) of the smooth ease-out cubic fade-in once a decoded Lycoduck
+/// WebP sprite sheet finishes uploading to GPU.
+const LYCODUCK_FADE_IN_SECS: f32 = 0.300;
+
+/// Cached GPU asset holding at most ONE active Lycoduck WebP sprite grid matching the
+/// current time/mode, plus a static icon used only when `home_animation_enabled = false`.
 struct LycoduckAsset {
-    sheets: [Option<LycoduckSpriteGrid>; 3],
+    active_sheet: Option<LycoduckSpriteGrid>,
+    fade_started_at: Option<Instant>,
     static_fallback: Option<LycoduckStaticBitmap>,
 }
 
 impl LycoduckAsset {
     fn is_animated(&self) -> bool {
-        self.sheets
-            .iter()
-            .flatten()
-            .any(|grid| grid.total_frames > 1)
+        self.active_sheet
+            .as_ref()
+            .is_some_and(|grid| grid.total_frames > 1)
+    }
+
+    /// Ease-out cubic fade-in opacity (`0.0 -> 1.0` over 300 ms) for the active WebP sheet.
+    fn sheet_fade_alpha(&self) -> f32 {
+        if self.active_sheet.is_none() {
+            return 0.0;
+        }
+        match self.fade_started_at {
+            Some(started) => {
+                let t = (started.elapsed().as_secs_f32() / LYCODUCK_FADE_IN_SECS).clamp(0.0, 1.0);
+                1.0 - (1.0 - t).powi(3)
+            }
+            None => 1.0,
+        }
     }
 
     /// Computes `(bitmap, optional_source_rect, frame_width, frame_height)` for `mode`
-    /// from wall-clock `start_time.elapsed()` at 24 fps, with safe cross-sheet and static fallbacks.
+    /// from wall-clock `start_time.elapsed()` at 24 fps. When `animation_enabled` is `true`
+    /// and the WebP sheet is still decoding (`active_sheet == None`), returns `None` so the
+    /// area stays clean instead of flashing a static placeholder.
     fn frame_at(
         &self,
-        mode: LycoduckMode,
+        _mode: LycoduckMode,
         start_time: Instant,
+        animation_enabled: bool,
     ) -> Option<(&ID2D1Bitmap1, Option<D2D_RECT_F>, u32, u32)> {
-        let grid = self.sheets[mode.index()]
-            .as_ref()
-            .or_else(|| self.sheets.iter().flatten().next());
-        if let Some(g) = grid {
-            if g.total_frames > 0 && g.cols > 0 && g.frame_size > 0 {
+        if let Some(ref g) = self.active_sheet {
+            if g.total_frames > 0 && g.cols > 0 && g.frame_w > 0 && g.frame_h > 0 {
                 let frame_idx =
                     ((start_time.elapsed().as_secs_f32() * LYCODUCK_PLAYBACK_FPS) as usize)
                         % g.total_frames;
                 let col = (frame_idx as u32) % g.cols;
                 let row = (frame_idx as u32) / g.cols;
                 let left = col
-                    .saturating_mul(g.frame_size)
+                    .saturating_mul(g.frame_w)
                     .saturating_add(g.crop_x) as f32;
                 let top = row
-                    .saturating_mul(g.frame_size)
+                    .saturating_mul(g.frame_h)
                     .saturating_add(g.crop_y) as f32;
                 let src_rect = D2D_RECT_F {
                     left,
@@ -279,6 +303,9 @@ impl LycoduckAsset {
                 };
                 return Some((&g.bitmap, Some(src_rect), g.crop_w, g.crop_h));
             }
+        }
+        if animation_enabled {
+            return None;
         }
         self.static_fallback
             .as_ref()
@@ -302,7 +329,8 @@ pub struct NotchRenderer {
     cached_art: Option<CachedAlbumArt>,
     cached_art_revision: u64,
     lycoduck_asset: Option<LycoduckAsset>,
-    lycoduck_worker_started: bool,
+    lycoduck_pending_mode: Option<LycoduckMode>,
+    lycoduck_failed_mode: Option<LycoduckMode>,
     lycoduck_decode_rx: Option<Receiver<DecodedWebpSheet>>,
     notify_hwnd_raw: isize,
     spotlight_icons: HashMap<String, Option<ID2D1Bitmap1>>,
@@ -473,12 +501,13 @@ impl NotchRenderer {
             unsafe { ID2D1Factory::CreateStrokeStyle(&gpu.d2d_factory, &dash_stroke_props, None) }
                 .ok();
 
-        let mut this = Self {
+        let this = Self {
             palette: NotchPalette::from(NotchTheme::Dark, false),
             cached_art: None,
             cached_art_revision: 0,
             lycoduck_asset: None,
-            lycoduck_worker_started: false,
+            lycoduck_pending_mode: None,
+            lycoduck_failed_mode: None,
             lycoduck_decode_rx: None,
             notify_hwnd_raw: hwnd.0 as isize,
             spotlight_icons: HashMap::new(),
@@ -507,8 +536,8 @@ impl NotchRenderer {
             width_px: safe_w,
             height_px: safe_h,
         };
-        // Eagerly kick off background WebP decoding at startup so Home shows animation immediately.
-        this.ensure_lycoduck_asset(current_local_lycoduck_mode());
+        // Lazy-load only the 1 active Lycoduck WebP sheet on demand when Home is visible
+        // to keep idle RAM minimal and respect `lyco-settings` mode overrides.
         Ok(this)
     }
 
@@ -624,7 +653,7 @@ impl NotchRenderer {
         self.sync_spotlight_icons(state);
         self.sync_activity_icons(state);
         if state.is_home_visible() {
-            self.ensure_lycoduck_asset(state.active_lycoduck_mode());
+            self.ensure_lycoduck_asset(state.active_lycoduck_mode(), cfg.home_animation_enabled);
         }
         self.ensure_text_formats(scale);
 
@@ -1286,171 +1315,273 @@ impl NotchRenderer {
         self.lycoduck_decode_rx.is_some()
     }
 
-    /// Non-blocking Lycoduck asset manager:
-    /// 1. Loads the lightweight static `assets/icons/icon.png` placeholder immediately once (<2 ms)
-    ///    so the Home tab opens instantaneously with zero freeze.
-    /// 2. Spawns a single background thread (`lycoduck-webp-decode`) once to decode the 3 WebP
-    ///    sprite sheets in active-mode-first order (`active_mode` first, then the remaining two).
-    /// 3. Polls the channel non-blockingly (`try_recv`) and uploads at most 1 decoded sheet per
-    ///    frame to a Direct2D GPU bitmap cache.
-    pub fn ensure_lycoduck_asset(&mut self, active_mode: LycoduckMode) {
-        // 1. Upload at most 1 newly decoded WebP sheet per tick so GPU upload never hitches.
-        if let Some(ref rx) = self.lycoduck_decode_rx {
-            match rx.try_recv() {
-                Ok(decoded) => {
-                    if let Some(grid) = self.upload_decoded_webp_sheet(&decoded) {
-                        tracing::info!(
-                            mode = ?decoded.mode,
-                            cols = grid.cols,
-                            frames = grid.total_frames,
-                            "Uploaded background-decoded WebP Lycoduck sprite grid to GPU"
-                        );
-                        let cache = self.lycoduck_asset.get_or_insert_with(|| LycoduckAsset {
-                            sheets: [None, None, None],
-                            static_fallback: None,
-                        });
-                        cache.sheets[decoded.mode.index()] = Some(grid);
-                    }
-                }
-                Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => {
-                    self.lycoduck_decode_rx = None;
+    /// Returns `true` if any Lycoduck GPU bitmap or pending decode state is currently held.
+    pub fn has_loaded_lycoduck_sheet(&self) -> bool {
+        self.lycoduck_asset
+            .as_ref()
+            .is_some_and(|a| a.active_sheet.is_some() || a.static_fallback.is_some())
+            || self.lycoduck_decode_rx.is_some()
+    }
+
+    /// Releases the GPU-resident Lycoduck WebP sprite sheet (~60 MiB) and any pending
+    /// decode state after Home has been idle/hidden so memory is returned to the OS/GPU.
+    pub fn evict_lycoduck_asset(&mut self) -> bool {
+        let had_any = self.has_loaded_lycoduck_sheet();
+        self.lycoduck_asset = None;
+        self.lycoduck_pending_mode = None;
+        self.lycoduck_failed_mode = None;
+        self.lycoduck_decode_rx = None;
+        if had_any {
+            self.gpu.trim();
+            tracing::info!("Evicted idle Lycoduck WebP sprite sheet from GPU (~60 MiB freed)");
+        }
+        had_any
+    }
+
+    /// Non-blocking, single-sheet lazy Lycoduck asset manager:
+    /// 1. When `animation_enabled == false` (RAM saver), drops `active_sheet` immediately,
+    ///    never spawns the WebP worker, and keeps only the downscaled `256×256` (~0.25 MiB) static icon.
+    /// 2. When `animation_enabled == true`, keeps at most ONE GPU-resident WebP sprite grid
+    ///    (`active_mode`) in memory at a time, dropping any old sheet before loading a new phase.
+    /// 3. Drops the decoded CPU `Vec<u8>` immediately after uploading to `ID2D1Bitmap1`, and
+    ///    releases the temporary downscaled static fallback once the WebP sheet is ready.
+    pub fn ensure_lycoduck_asset(&mut self, active_mode: LycoduckMode, animation_enabled: bool) {
+        if !animation_enabled {
+            self.lycoduck_pending_mode = None;
+            self.lycoduck_failed_mode = None;
+            self.lycoduck_decode_rx = None;
+            if let Some(ref mut asset) = self.lycoduck_asset {
+                asset.fade_started_at = None;
+                if asset.active_sheet.take().is_some() {
+                    self.gpu.trim();
+                    tracing::info!(
+                        "Dropped Lycoduck WebP sprite sheet (~60 MiB) because home_animation_enabled = false"
+                    );
                 }
             }
-        }
-
-        if self.lycoduck_worker_started {
+            let needs_fallback = self
+                .lycoduck_asset
+                .as_ref()
+                .map_or(true, |a| a.static_fallback.is_none());
+            if needs_fallback {
+                let static_fallback = lycoduck_static_candidates()
+                    .into_iter()
+                    .filter(|p| p.is_file())
+                    .find_map(|p| {
+                        std::fs::read(&p)
+                            .ok()
+                            .and_then(|b| self.decode_lycoduck_static_png(&b))
+                    })
+                    .or_else(|| self.decode_lycoduck_static_png(EMBEDDED_LYCODUCK_PNG));
+                let cache = self.lycoduck_asset.get_or_insert_with(|| LycoduckAsset {
+                    active_sheet: None,
+                    fade_started_at: None,
+                    static_fallback: None,
+                });
+                cache.static_fallback = static_fallback;
+            }
             return;
         }
-        self.lycoduck_worker_started = true;
 
-        // 2. Load lightweight static placeholder immediately so UI is 100% responsive while decoding.
-        let static_fallback = lycoduck_static_candidates()
-            .into_iter()
-            .filter(|p| p.is_file())
-            .find_map(|p| {
-                std::fs::read(&p)
-                    .ok()
-                    .and_then(|b| self.decode_lycoduck_static_png(&b))
-            })
-            .or_else(|| self.decode_lycoduck_static_png(EMBEDDED_LYCODUCK_PNG));
-
-        self.lycoduck_asset = Some(LycoduckAsset {
-            sheets: [None, None, None],
-            static_fallback,
-        });
-
-        // 3. Spawn background thread prioritizing `active_mode` first, then the other two modes.
-        let mut order = Vec::with_capacity(3);
-        order.push(active_mode);
-        for mode in LycoduckMode::ALL {
-            if mode != active_mode {
-                order.push(mode);
+        // 1. Poll background decode result non-blockingly and drop CPU buffer immediately after upload.
+        if let Some(rx) = self.lycoduck_decode_rx.take() {
+            match rx.try_recv() {
+                Ok(decoded) => {
+                    let decoded_mode = decoded.mode;
+                    self.lycoduck_pending_mode = None;
+                    if decoded_mode == active_mode {
+                        // Release any old GPU bitmap before uploading the new 60 MiB texture.
+                        if let Some(ref mut asset) = self.lycoduck_asset {
+                            asset.active_sheet = None;
+                            asset.fade_started_at = None;
+                        }
+                        if let Some(grid) = self.upload_decoded_webp_sheet(decoded) {
+                            tracing::info!(
+                                mode = ?grid.mode,
+                                cols = grid.cols,
+                                frames = grid.total_frames,
+                                "Uploaded single active WebP Lycoduck sprite grid to GPU and dropped CPU buffer"
+                            );
+                            self.lycoduck_failed_mode = None;
+                            let cache =
+                                self.lycoduck_asset.get_or_insert_with(|| LycoduckAsset {
+                                    active_sheet: None,
+                                    fade_started_at: None,
+                                    static_fallback: None,
+                                });
+                            cache.active_sheet = Some(grid);
+                            cache.fade_started_at = Some(Instant::now());
+                            cache.static_fallback = None;
+                        } else {
+                            self.lycoduck_failed_mode = Some(active_mode);
+                        }
+                    } else {
+                        // Mode changed while decode was in flight; drop stale 60 MiB CPU buffer immediately.
+                        drop(decoded);
+                    }
+                }
+                Err(TryRecvError::Empty) => {
+                    // Put receiver back only if it's still decoding the currently requested mode.
+                    if self.lycoduck_pending_mode == Some(active_mode) {
+                        self.lycoduck_decode_rx = Some(rx);
+                    } else {
+                        self.lycoduck_pending_mode = None;
+                    }
+                }
+                Err(TryRecvError::Disconnected) => {
+                    if self.lycoduck_pending_mode == Some(active_mode) {
+                        self.lycoduck_failed_mode = Some(active_mode);
+                    }
+                    self.lycoduck_pending_mode = None;
+                }
             }
         }
 
+        // 2. Already displaying the GPU sprite grid for `active_mode`? Nothing to do.
+        if self
+            .lycoduck_asset
+            .as_ref()
+            .and_then(|a| a.active_sheet.as_ref())
+            .is_some_and(|g| g.mode == active_mode)
+        {
+            return;
+        }
+
+        // 3. Already decoding this exact mode or already failed for it? Keep slot blank.
+        if self.lycoduck_pending_mode == Some(active_mode)
+            || self.lycoduck_failed_mode == Some(active_mode)
+        {
+            return;
+        }
+
+        // 4. Phase changed or first open: drop old GPU sheet FIRST so two sheets never coexist,
+        //    and leave the Lycoduck slot blank (no static placeholder) while decoding.
+        self.lycoduck_failed_mode = None;
+        self.lycoduck_decode_rx = None;
+        if let Some(ref mut asset) = self.lycoduck_asset {
+            asset.active_sheet = None;
+            asset.fade_started_at = None;
+            asset.static_fallback = None;
+        }
+
+        // 5. Spawn a one-shot background thread to decode ONLY `active_mode`.
         let (tx, rx) = mpsc::channel();
         let notify_hwnd_raw = self.notify_hwnd_raw;
         match std::thread::Builder::new()
             .name("lycoduck-webp-decode".to_owned())
             .spawn(move || {
-                for mode in order {
-                    let (rel_path, embedded_bytes): (&str, &'static [u8]) = match mode {
-                        LycoduckMode::WakeUp => (
-                            "assets/animation/morning_sheet.webp",
-                            EMBEDDED_LYCODUCK_MORNING_WEBP,
-                        ),
-                        LycoduckMode::Productive => (
-                            "assets/animation/afternoon_sheet.webp",
-                            EMBEDDED_LYCODUCK_AFTERNOON_WEBP,
-                        ),
-                        LycoduckMode::Sleep => (
-                            "assets/animation/evening_sheet.webp",
-                            EMBEDDED_LYCODUCK_EVENING_WEBP,
-                        ),
-                    };
+                let (rel_path, embedded_bytes): (&str, &'static [u8]) = match active_mode {
+                    LycoduckMode::WakeUp => (
+                        "assets/animation/morning_sheet.webp",
+                        EMBEDDED_LYCODUCK_MORNING_WEBP,
+                    ),
+                    LycoduckMode::Productive => (
+                        "assets/animation/afternoon_sheet.webp",
+                        EMBEDDED_LYCODUCK_AFTERNOON_WEBP,
+                    ),
+                    LycoduckMode::Sleep => (
+                        "assets/animation/evening_sheet.webp",
+                        EMBEDDED_LYCODUCK_EVENING_WEBP,
+                    ),
+                };
 
-                    let mut decoded = None;
-                    for candidate in lycoduck_rel_candidates(rel_path) {
-                        if !candidate.is_file() {
-                            continue;
-                        }
-                        match std::fs::read(&candidate) {
-                            Ok(bytes) => {
-                                if let Some(sheet) = decode_webp_sheet_cpu(mode, &bytes) {
-                                    tracing::info!(
-                                        mode = ?mode,
-                                        path = %candidate.display(),
-                                        cols = sheet.cols,
-                                        frames = sheet.total_frames,
-                                        "Decoded WebP Lycoduck sprite sheet from disk"
-                                    );
-                                    decoded = Some(sheet);
-                                    break;
-                                } else {
-                                    tracing::warn!(
-                                        mode = ?mode,
-                                        path = %candidate.display(),
-                                        "Disk WebP Lycoduck file failed to decode; trying next candidate"
-                                    );
-                                }
-                            }
-                            Err(err) => {
-                                tracing::warn!(
-                                    mode = ?mode,
+                let mut decoded = None;
+                for candidate in lycoduck_rel_candidates(rel_path) {
+                    if !candidate.is_file() {
+                        continue;
+                    }
+                    match std::fs::read(&candidate) {
+                        Ok(bytes) => {
+                            let sheet_opt = decode_webp_sheet_cpu(active_mode, &bytes);
+                            drop(bytes);
+                            if let Some(sheet) = sheet_opt {
+                                tracing::info!(
+                                    mode = ?active_mode,
                                     path = %candidate.display(),
-                                    error = %err,
-                                    "Could not read disk WebP Lycoduck file"
+                                    cols = sheet.cols,
+                                    frames = sheet.total_frames,
+                                    "Decoded active WebP Lycoduck sprite sheet from disk"
+                                );
+                                decoded = Some(sheet);
+                                break;
+                            } else {
+                                tracing::warn!(
+                                    mode = ?active_mode,
+                                    path = %candidate.display(),
+                                    "Disk WebP Lycoduck file failed to decode; trying next candidate"
                                 );
                             }
                         }
-                    }
-                    if decoded.is_none() {
-                        decoded = decode_webp_sheet_cpu(mode, embedded_bytes);
-                        if decoded.is_some() {
-                            tracing::info!(
-                                mode = ?mode,
-                                "Decoded embedded WebP Lycoduck sprite sheet"
+                        Err(err) => {
+                            tracing::warn!(
+                                mode = ?active_mode,
+                                path = %candidate.display(),
+                                error = %err,
+                                "Could not read disk WebP Lycoduck file"
                             );
                         }
                     }
-                    if let Some(sheet) = decoded {
-                        if tx.send(sheet).is_err() {
-                            break;
-                        }
-                        if notify_hwnd_raw != 0 {
-                            let _ = unsafe {
-                                PostMessageW(
-                                    Some(HWND(notify_hwnd_raw as *mut c_void)),
-                                    WM_APP_NOTCH_LYCODUCK_READY,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                )
-                            };
-                        }
-                    } else {
-                        tracing::warn!(
-                            mode = ?mode,
-                            rel_path,
-                            "All WebP decode attempts failed for Lycoduck mode; falling back"
+                }
+                if decoded.is_none() {
+                    decoded = decode_webp_sheet_cpu(active_mode, embedded_bytes);
+                    if decoded.is_some() {
+                        tracing::info!(
+                            mode = ?active_mode,
+                            "Decoded active embedded WebP Lycoduck sprite sheet"
                         );
                     }
                 }
+                if let Some(sheet) = decoded {
+                    if tx.send(sheet).is_ok() && notify_hwnd_raw != 0 {
+                        let _ = unsafe {
+                            PostMessageW(
+                                Some(HWND(notify_hwnd_raw as *mut c_void)),
+                                WM_APP_NOTCH_LYCODUCK_READY,
+                                WPARAM(0),
+                                LPARAM(0),
+                            )
+                        };
+                    }
+                } else {
+                    tracing::warn!(
+                        mode = ?active_mode,
+                        rel_path,
+                        "WebP decode failed for active Lycoduck mode; keeping static fallback"
+                    );
+                }
             }) {
             Ok(_) => {
+                self.lycoduck_pending_mode = Some(active_mode);
                 self.lycoduck_decode_rx = Some(rx);
             }
             Err(err) => {
+                self.lycoduck_failed_mode = Some(active_mode);
                 tracing::warn!("Could not spawn Lycoduck WebP decoder thread: {err}");
             }
         }
     }
 
-    /// Uploads a background-decoded premultiplied-BGRA WebP sprite sheet to a Direct2D GPU bitmap.
-    fn upload_decoded_webp_sheet(&self, decoded: &DecodedWebpSheet) -> Option<LycoduckSpriteGrid> {
-        let stride = decoded.width.checked_mul(4)?;
-        let expected_len = (stride as usize).checked_mul(decoded.height as usize)?;
-        if decoded.bgra.len() < expected_len {
+    /// Uploads a background-decoded premultiplied-BGRA WebP sprite sheet to a Direct2D GPU bitmap
+    /// and immediately drops the CPU `Vec<u8>` buffer so CPU + GPU never double-hold 60 MiB.
+    fn upload_decoded_webp_sheet(&self, decoded: DecodedWebpSheet) -> Option<LycoduckSpriteGrid> {
+        let DecodedWebpSheet {
+            mode,
+            bgra,
+            width,
+            height,
+            cols,
+            total_frames,
+            frame_w,
+            frame_h,
+            crop_x,
+            crop_y,
+            crop_w,
+            crop_h,
+        } = decoded;
+        let stride = width.checked_mul(4)?;
+        let expected_len = (stride as usize).checked_mul(height as usize)?;
+        if bgra.len() < expected_len {
+            drop(bgra);
             return None;
         }
         let props = D2D1_BITMAP_PROPERTIES1 {
@@ -1463,31 +1594,33 @@ impl NotchRenderer {
             bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
             ..Default::default()
         };
-        let bitmap = unsafe {
+        let bitmap_res = unsafe {
             self.d2d_ctx.CreateBitmap(
-                D2D_SIZE_U {
-                    width: decoded.width,
-                    height: decoded.height,
-                },
-                Some(decoded.bgra.as_ptr() as *const c_void),
+                D2D_SIZE_U { width, height },
+                Some(bgra.as_ptr() as *const c_void),
                 stride,
                 &props,
             )
-        }
-        .ok()?;
+        };
+        // Immediately release the ~60 MiB CPU staging buffer after GPU upload.
+        drop(bgra);
+        let bitmap = bitmap_res.ok()?;
         Some(LycoduckSpriteGrid {
+            mode,
             bitmap,
-            cols: decoded.cols,
-            total_frames: decoded.total_frames,
-            frame_size: decoded.frame_size,
-            crop_x: decoded.crop_x,
-            crop_y: decoded.crop_y,
-            crop_w: decoded.crop_w,
-            crop_h: decoded.crop_h,
+            cols,
+            total_frames,
+            frame_w,
+            frame_h,
+            crop_x,
+            crop_y,
+            crop_w,
+            crop_h,
         })
     }
 
-    /// Decodes a static PNG fallback (`assets/icons/icon.png`) once into a cached Direct2D bitmap.
+    /// Decodes a static PNG fallback (`assets/icons/icon.png`) downscaled to `<= 256×256`
+    /// (~0.25 MiB instead of 9 MiB) into a temporary Direct2D bitmap.
     fn decode_lycoduck_static_png(&self, bytes: &[u8]) -> Option<LycoduckStaticBitmap> {
         if bytes.is_empty() {
             return None;
@@ -1500,10 +1633,32 @@ impl NotchRenderer {
         }
         .ok()?;
         let frame = unsafe { decoder.GetFrame(0) }.ok()?;
+        let mut src_w = 0u32;
+        let mut src_h = 0u32;
+        unsafe { frame.GetSize(&mut src_w, &mut src_h) }.ok()?;
+        if src_w == 0 || src_h == 0 {
+            return None;
+        }
+
+        const MAX_FALLBACK_DIM: u32 = 256;
+        let source: IWICBitmapSource = if src_w > MAX_FALLBACK_DIM || src_h > MAX_FALLBACK_DIM {
+            let scale = (MAX_FALLBACK_DIM as f64) / (src_w.max(src_h) as f64);
+            let dst_w = ((src_w as f64 * scale).round() as u32).max(1);
+            let dst_h = ((src_h as f64 * scale).round() as u32).max(1);
+            let scaler = unsafe { wic.CreateBitmapScaler() }.ok()?;
+            unsafe {
+                scaler.Initialize(&frame, dst_w, dst_h, WICBitmapInterpolationModeFant)
+            }
+            .ok()?;
+            scaler.into()
+        } else {
+            frame.into()
+        };
+
         let converter = unsafe { wic.CreateFormatConverter() }.ok()?;
         unsafe {
             converter.Initialize(
-                &frame,
+                &source,
                 &GUID_WICPixelFormat32bppPBGRA,
                 WICBitmapDitherTypeNone,
                 None,
@@ -4433,19 +4588,28 @@ impl NotchRenderer {
 
         // ── Left Column: Lycoduck tightly matched to right info stack ──
         if let Some(ref asset) = self.lycoduck_asset {
-            if let Some((bmp, src_rect, fw, fh)) =
-                asset.frame_at(active_mode, state.home_anim_started_at)
-            {
-                let dst = fit_aspect_rect(round_rect(layout.mascot_rect), fw, fh);
-                unsafe {
-                    self.d2d_ctx.DrawBitmap(
-                        bmp,
-                        Some(&to_d2d_rect(dst)),
-                        content_alpha,
-                        D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-                        src_rect.as_ref().map(|r| r as *const D2D_RECT_F),
-                        None,
-                    );
+            if let Some((bmp, src_rect, fw, fh)) = asset.frame_at(
+                active_mode,
+                state.home_anim_started_at,
+                cfg.home_animation_enabled,
+            ) {
+                let mascot_alpha = if cfg.home_animation_enabled {
+                    content_alpha * asset.sheet_fade_alpha()
+                } else {
+                    content_alpha
+                };
+                if mascot_alpha > 0.005 {
+                    let dst = fit_aspect_rect(round_rect(layout.mascot_rect), fw, fh);
+                    unsafe {
+                        self.d2d_ctx.DrawBitmap(
+                            bmp,
+                            Some(&to_d2d_rect(dst)),
+                            mascot_alpha,
+                            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                            src_rect.as_ref().map(|r| r as *const D2D_RECT_F),
+                            None,
+                        );
+                    }
                 }
             }
         }
@@ -13297,7 +13461,9 @@ fn decode_webp_sheet_cpu(mode: LycoduckMode, bytes: &[u8]) -> Option<DecodedWebp
     }
     let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).ok()?;
     let (sheet_w, sheet_h) = decoder.dimensions();
-    if sheet_w < LYCODUCK_GRID_FRAME_SIZE || sheet_h < LYCODUCK_GRID_FRAME_SIZE {
+    let cols = LYCODUCK_GRID_COLS;
+    let rows = LYCODUCK_GRID_ROWS;
+    if sheet_w < cols || sheet_h < rows {
         return None;
     }
     let has_alpha = decoder.has_alpha();
@@ -13307,59 +13473,63 @@ fn decode_webp_sheet_cpu(mode: LycoduckMode, bytes: &[u8]) -> Option<DecodedWebp
 
     let pixel_count = (sheet_w as usize).checked_mul(sheet_h as usize)?;
     let bgra_len = pixel_count.checked_mul(4)?;
-    let mut bgra = vec![0u8; bgra_len];
-
-    if has_alpha {
+    let bgra = if has_alpha {
         if raw.len() < bgra_len {
             return None;
         }
-        for (src, dst) in raw.chunks_exact(4).zip(bgra.chunks_exact_mut(4)) {
-            let a = src[3] as u32;
-            dst[0] = ((src[2] as u32 * a + 127) / 255) as u8;
-            dst[1] = ((src[1] as u32 * a + 127) / 255) as u8;
-            dst[2] = ((src[0] as u32 * a + 127) / 255) as u8;
-            dst[3] = src[3];
+        // Convert RGBA -> premultiplied BGRA in-place to avoid allocating a second 60 MiB buffer.
+        for px in raw[..bgra_len].chunks_exact_mut(4) {
+            let r = px[0] as u32;
+            let g = px[1] as u32;
+            let b = px[2] as u32;
+            let a = px[3] as u32;
+            px[0] = ((b * a + 127) / 255) as u8;
+            px[1] = ((g * a + 127) / 255) as u8;
+            px[2] = ((r * a + 127) / 255) as u8;
         }
+        raw.truncate(bgra_len);
+        raw.shrink_to_fit();
+        raw
     } else {
         let rgb_len = pixel_count.checked_mul(3)?;
         if raw.len() < rgb_len {
             return None;
         }
-        for (src, dst) in raw.chunks_exact(3).zip(bgra.chunks_exact_mut(4)) {
+        let mut out = vec![0u8; bgra_len];
+        for (src, dst) in raw[..rgb_len].chunks_exact(3).zip(out.chunks_exact_mut(4)) {
             dst[0] = src[2];
             dst[1] = src[1];
             dst[2] = src[0];
             dst[3] = 255;
         }
-    }
-
-    let cols = (sheet_w / LYCODUCK_GRID_FRAME_SIZE).max(1);
-    let rows = (sheet_h / LYCODUCK_GRID_FRAME_SIZE).max(1);
-    let effective_cols = if cols == LYCODUCK_GRID_COLS {
-        LYCODUCK_GRID_COLS
-    } else {
-        cols
+        drop(raw);
+        out
     };
-    let total_frames = (effective_cols as usize).saturating_mul(rows as usize);
+
+    let frame_w = sheet_w / cols;
+    let frame_h = sheet_h / rows;
+    if frame_w == 0 || frame_h == 0 {
+        return None;
+    }
+    let total_frames = (cols as usize).saturating_mul(rows as usize);
     if total_frames == 0 {
         return None;
     }
 
-    // Compute tight union non-transparent bounding box across all frames inside `[0..256)`
+    // Compute tight union non-transparent bounding box across all frames inside `[0..frame_w) × [0..frame_h)`
     // so transparent padding is stripped without clipping the jump peak or feet.
-    let fs = LYCODUCK_GRID_FRAME_SIZE;
-    let mut min_x = fs;
-    let mut min_y = fs;
+    let mut min_x = frame_w;
+    let mut min_y = frame_h;
     let mut max_x = 0u32;
     let mut max_y = 0u32;
     if has_alpha {
         for y in 0..sheet_h {
-            let local_y = y % fs;
+            let local_y = y % frame_h;
             let row_off = (y as usize) * (sheet_w as usize) * 4;
             for x in 0..sheet_w {
                 let a = bgra[row_off + (x as usize) * 4 + 3];
                 if a > 8 {
-                    let local_x = x % fs;
+                    let local_x = x % frame_w;
                     if local_x < min_x {
                         min_x = local_x;
                     }
@@ -13379,11 +13549,11 @@ fn decode_webp_sheet_cpu(mode: LycoduckMode, bytes: &[u8]) -> Option<DecodedWebp
     let (crop_x, crop_y, crop_w, crop_h) = if min_x <= max_x && min_y <= max_y {
         let cx = min_x.saturating_sub(1);
         let cy = min_y.saturating_sub(1);
-        let cw = (max_x.saturating_add(2).min(fs)).saturating_sub(cx).max(1);
-        let ch = (max_y.saturating_add(2).min(fs)).saturating_sub(cy).max(1);
+        let cw = (max_x.saturating_add(2).min(frame_w)).saturating_sub(cx).max(1);
+        let ch = (max_y.saturating_add(2).min(frame_h)).saturating_sub(cy).max(1);
         (cx, cy, cw, ch)
     } else {
-        (0, 0, fs, fs)
+        (0, 0, frame_w, frame_h)
     };
 
     Some(DecodedWebpSheet {
@@ -13391,9 +13561,10 @@ fn decode_webp_sheet_cpu(mode: LycoduckMode, bytes: &[u8]) -> Option<DecodedWebp
         bgra,
         width: sheet_w,
         height: sheet_h,
-        cols: effective_cols,
+        cols,
         total_frames,
-        frame_size: LYCODUCK_GRID_FRAME_SIZE,
+        frame_w,
+        frame_h,
         crop_x,
         crop_y,
         crop_w,
