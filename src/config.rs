@@ -73,6 +73,31 @@ impl DockSize {
     }
 }
 
+/// Visibility behavior for the Floating Bottom Dock, persisted in `config.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockVisibilityMode {
+    /// Always visible and reserves bottom screen work area via Win32 AppBar (`ABE_BOTTOM`).
+    #[default]
+    #[serde(alias = "always_visible")]
+    AlwaysShow,
+    /// Visible when clear; hides smoothly when any window on the monitor is maximized or overlaps the Dock.
+    #[serde(alias = "auto_hide_on_maximize")]
+    SmartHide,
+    /// Hidden by default; reveals only when the cursor touches the bottom screen trigger zone.
+    AutoHide,
+}
+
+impl DockVisibilityMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AlwaysShow => "always_show",
+            Self::SmartHide => "smart_hide",
+            Self::AutoHide => "auto_hide",
+        }
+    }
+}
+
 /// Snaps any configured dock magnification percentage to the nearest supported discrete step:
 /// `0`, `25`, `50`, `75`, or `100`.
 pub const fn normalize_dock_magnification(raw: u8) -> u8 {
@@ -136,6 +161,10 @@ fn default_settings_theme() -> String {
     "light".to_owned()
 }
 
+fn default_language() -> String {
+    "en".to_owned()
+}
+
 /// Persistent configuration for `lyco-shell` stored in `config.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AppConfig {
@@ -148,6 +177,9 @@ pub struct AppConfig {
     /// Does not affect Notch or Dock themes.
     #[serde(default = "default_settings_theme")]
     pub settings_theme: String,
+    /// UI language of `lyco-settings` (`"en" | "id"`).
+    #[serde(default = "default_language")]
+    pub language: String,
     /// Whether `lyco-shell`'s Floating Bottom Dock is enabled (`true` hides native Windows Taskbar;
     /// `false` hides `lyco-shell` Dock and restores native Windows Taskbar).
     #[serde(default = "default_true")]
@@ -161,9 +193,15 @@ pub struct AppConfig {
     /// Visual size preset of the Floating Bottom Dock (`"small" | "medium" | "large"`).
     #[serde(default)]
     pub dock_size: DockSize,
+    /// Visibility policy of the Floating Bottom Dock (`"always_show" | "smart_hide" | "auto_hide"`).
+    #[serde(default)]
+    pub dock_visibility: DockVisibilityMode,
     /// Whether the horizontal DarkFade gradient scrim is drawn behind the left Alt+Tab switcher strip.
     #[serde(default = "default_true")]
     pub switcher_scrim_enabled: bool,
+    /// Whether Dual-Swap Window Staging (Stage Manager) is active (`Ctrl+Shift+Alt+S`).
+    #[serde(default)]
+    pub stage_manager_enabled: bool,
     #[serde(default)]
     pub pinned_apps: Vec<PinnedApp>,
     /// Lowercase keys (`aumid` / `exe` / `path`) of Windows Taskbar `.lnk` pins explicitly
@@ -241,11 +279,14 @@ impl Default for AppConfig {
         Self {
             shell_enabled: true,
             settings_theme: default_settings_theme(),
+            language: default_language(),
             dock_enabled: true,
             dock_theme: DockTheme::Dark,
             dock_magnification: default_dock_magnification(),
             dock_size: DockSize::Small,
+            dock_visibility: DockVisibilityMode::AlwaysShow,
             switcher_scrim_enabled: true,
+            stage_manager_enabled: false,
             pinned_apps: vec![PinnedApp {
                 name: "File Explorer".to_owned(),
                 path: r"C:\Windows\explorer.exe".to_owned(),

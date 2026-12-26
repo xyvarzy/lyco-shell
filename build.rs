@@ -5,8 +5,7 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=lyco-shell.exe.manifest");
-    println!("cargo:rerun-if-changed=assets/icons/lyco-shell.ico");
-    println!("cargo:rerun-if-changed=assets/icons/lyco-tray.ico");
+    println!("cargo:rerun-if-changed=assets/icons/icon.ico");
     println!("cargo:rerun-if-env-changed=LYCO_DEV_NO_UIACCESS");
 
     let profile = env::var("PROFILE").unwrap_or_default();
@@ -19,8 +18,8 @@ fn main() {
     let manifest_dir =
         PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set"));
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
-    let icon_path = manifest_dir.join("assets").join("icons").join("lyco-shell.ico");
-    let tray_icon_path = manifest_dir.join("assets").join("icons").join("lyco-tray.ico");
+    let icon_path = manifest_dir.join("assets").join("icons").join("icon.ico");
+    let tray_icon_path = manifest_dir.join("assets").join("icons").join("icon.ico");
     let manifest_path = manifest_dir.join("lyco-shell.exe.manifest");
 
     let dev_no_uiaccess = env::var("LYCO_DEV_NO_UIACCESS").as_deref() == Ok("1");

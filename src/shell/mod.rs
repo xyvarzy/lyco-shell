@@ -31,7 +31,7 @@ use crate::anim::{
     navigate_overview_grid, scale_rect_around_center,
 };
 use crate::win32::appbar::{
-    AppBarGuard, VisibilityMode, is_cursor_in_bottom_hotzone, is_window_overlapping_dock,
+    AppBarGuard, VisibilityMode, any_window_overlapping_dock, is_cursor_in_bottom_hotzone,
 };
 use crate::win32::desktops::{self, VirtualDesktopState};
 use crate::win32::dock::{self, DockAction, FloatingDock};
@@ -2976,7 +2976,7 @@ impl ShellApp {
             _foreground_hook: foreground_hook,
             staged_windows,
             controller,
-            stage_manager_enabled: false,
+            stage_manager_enabled: dock.config_stage_manager_enabled(),
             cards: Vec::new(),
             dual_swap: None,
             pop_in: None,
@@ -3000,7 +3000,7 @@ impl ShellApp {
             last_pointer_dip: None,
             z_order_dirty_from_commit: false,
             perf_tracker: None,
-            visibility_mode: VisibilityMode::AlwaysVisible,
+            visibility_mode: dock.config_dock_visibility(),
             appbar_guard: AppBarGuard::new(),
             fullscreen_active: false,
             dock_should_show: true,
@@ -3033,7 +3033,7 @@ impl ShellApp {
             .map(|p| p.monitor_rect)
             .unwrap_or_else(|_| self.window.placement().monitor_rect);
 
-        if mode == VisibilityMode::AlwaysVisible {
+        if mode == VisibilityMode::AlwaysVisible && self.dock.is_dock_enabled() {
             let appbar_h = self.dock.appbar_height_px();
             let registered = self.appbar_guard.register(
                 self.window.hwnd(),
@@ -3050,7 +3050,11 @@ impl ShellApp {
             );
         } else {
             self.appbar_guard.unregister();
-            self.start_dock_vis_poll_timer();
+            if self.dock.is_dock_enabled() {
+                self.start_dock_vis_poll_timer();
+            } else {
+                self.stop_dock_vis_poll_timer();
+            }
             tracing::info!(?mode, "Updated bottom-edge dock visibility mode");
         }
 
@@ -3058,6 +3062,43 @@ impl ShellApp {
             let _ = self.sync_work_area_while_hidden();
         }
         self.update_strip_safe_bottom_margin();
+
+        // Apply the new policy's resting visibility immediately instead of waiting for a
+        // 400 ms hover-leave grace timer when switching away from `AlwaysVisible`.
+        match mode {
+            VisibilityMode::AlwaysVisible => {
+                self.dock_should_show = !self.fullscreen_active;
+            }
+            VisibilityMode::AutoHide => {
+                let mut cursor_pt = POINT::default();
+                let in_hotzone = unsafe { GetCursorPos(&mut cursor_pt) }.is_ok()
+                    && is_cursor_in_bottom_hotzone(
+                        cursor_pt,
+                        monitor_rect,
+                        DOCK_HOTZONE_TRIGGER_PX,
+                        None,
+                    );
+                self.dock_should_show = !self.fullscreen_active && in_hotzone;
+            }
+            VisibilityMode::AutoHideOnMaximize => {
+                let dock_rect = self.dock.pill_screen_rect();
+                let is_max = any_window_overlapping_dock(
+                    self.window.hwnd(),
+                    self.dock.hwnd(),
+                    dock_rect,
+                    monitor_rect,
+                );
+                let mut cursor_pt = POINT::default();
+                let in_dock_area = unsafe { GetCursorPos(&mut cursor_pt) }.is_ok()
+                    && is_cursor_in_bottom_hotzone(
+                        cursor_pt,
+                        monitor_rect,
+                        self.dock.appbar_height_px(),
+                        None,
+                    );
+                self.dock_should_show = !self.fullscreen_active && (!is_max || in_dock_area);
+            }
+        }
         self.update_dock_visibility();
     }
 
@@ -3102,13 +3143,11 @@ impl ShellApp {
         let mon = self.window.placement().monitor_rect;
         let fg_hwnd = unsafe { GetForegroundWindow() };
         let dock_rect = self.dock.pill_screen_rect();
-        let is_max = is_window_overlapping_dock(
-            fg_hwnd,
-            self.window.hwnd(),
-            self.dock.hwnd(),
-            dock_rect,
-            mon,
-        );
+        let is_max = if self.visibility_mode == VisibilityMode::AutoHideOnMaximize {
+            any_window_overlapping_dock(self.window.hwnd(), self.dock.hwnd(), dock_rect, mon)
+        } else {
+            false
+        };
         let mut cursor_pt = POINT::default();
         let cursor = unsafe { GetCursorPos(&mut cursor_pt) }.ok().map(|()| cursor_pt);
 
@@ -3576,29 +3615,39 @@ impl ShellApp {
                     }
                     DockAction::ToggleHideWindowsTaskbar => {
                         let _ = self.dock.toggle_dock_enabled();
-                        if self.controller.state() == OverlayState::Hidden {
-                            let _ = self.sync_work_area_while_hidden();
-                        }
+                        self.set_visibility_mode(self.visibility_mode);
                     }
-                    DockAction::ConfigDockEnabledChanged => {
-                        if self.controller.state() == OverlayState::Hidden {
-                            let _ = self.sync_work_area_while_hidden();
+                    DockAction::ConfigReloaded {
+                        dock_enabled_changed,
+                        dock_visibility_changed,
+                        dock_size_changed,
+                        stage_manager_changed,
+                    } => {
+                        if stage_manager_changed {
+                            self.set_stage_manager_enabled(
+                                self.dock.config_stage_manager_enabled(),
+                                false,
+                            );
                         }
-                    }
-                    DockAction::ConfigDockSizeChanged => {
-                        if self.visibility_mode == VisibilityMode::AlwaysVisible {
-                            let mon_rect = OverlayPlacement::for_primary_work_area()
-                                .map(|p| p.monitor_rect)
-                                .unwrap_or_else(|_| self.window.placement().monitor_rect);
-                            let _ = self
-                                .appbar_guard
-                                .update_pos(mon_rect, self.dock.appbar_height_px());
+                        if dock_enabled_changed || dock_visibility_changed {
+                            self.set_visibility_mode(self.dock.config_dock_visibility());
+                        } else if dock_size_changed {
+                            if self.visibility_mode == VisibilityMode::AlwaysVisible
+                                && self.dock.is_dock_enabled()
+                            {
+                                let mon_rect = OverlayPlacement::for_primary_work_area()
+                                    .map(|p| p.monitor_rect)
+                                    .unwrap_or_else(|_| self.window.placement().monitor_rect);
+                                let _ = self
+                                    .appbar_guard
+                                    .update_pos(mon_rect, self.dock.appbar_height_px());
+                            }
+                            if self.controller.state() == OverlayState::Hidden {
+                                let _ = self.sync_work_area_while_hidden();
+                            }
+                            self.update_strip_safe_bottom_margin();
+                            self.update_dock_visibility();
                         }
-                        if self.controller.state() == OverlayState::Hidden {
-                            let _ = self.sync_work_area_while_hidden();
-                        }
-                        self.update_strip_safe_bottom_margin();
-                        self.update_dock_visibility();
                     }
                     DockAction::ConfigRequestQuit => {
                         tracing::info!(
@@ -3606,6 +3655,7 @@ impl ShellApp {
                         );
                         let _ = restore_all_staged_windows();
                         dock::emergency_restore_windows_taskbar();
+                        self.appbar_guard.unregister();
                         self.tray.remove();
                         return Ok(false);
                     }
@@ -3679,6 +3729,7 @@ impl ShellApp {
                             self.unstuck_all_windows();
                         }
                         TrayAction::SetVisibilityMode(mode) => {
+                            self.dock.persist_visibility_mode(mode);
                             self.set_visibility_mode(mode);
                         }
                         TrayAction::Quit => {
@@ -3810,20 +3861,38 @@ impl ShellApp {
     }
 
     fn toggle_stage_manager(&mut self) {
-        self.stage_manager_enabled = !self.stage_manager_enabled;
+        let next = !self.stage_manager_enabled;
+        self.set_stage_manager_enabled(next, true);
+    }
+
+    fn set_stage_manager_enabled(&mut self, enabled: bool, persist: bool) {
+        if self.stage_manager_enabled == enabled {
+            if persist {
+                self.dock.persist_stage_manager_enabled(enabled);
+            } else {
+                self.dock.set_stage_manager_active(enabled);
+            }
+            return;
+        }
+        self.stage_manager_enabled = enabled;
+        if persist {
+            self.dock.persist_stage_manager_enabled(enabled);
+        } else {
+            self.dock.set_stage_manager_active(enabled);
+        }
         if !self.stage_manager_enabled {
             let restored = self.staged_windows.unstage_all();
             tracing::info!(
                 stage_manager_enabled = false,
                 mode = "Normal",
                 restored_staged_windows = restored,
-                "Toggled Alt+Tab Stage Manager mode OFF and restored all staged windows"
+                "Set Alt+Tab Stage Manager mode OFF and restored all staged windows"
             );
         } else {
             tracing::info!(
                 stage_manager_enabled = true,
                 mode = "Stage Manager",
-                "Toggled Alt+Tab Stage Manager mode ON"
+                "Set Alt+Tab Stage Manager mode ON"
             );
         }
     }

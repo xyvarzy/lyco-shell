@@ -1,113 +1,66 @@
+import { useEffect, useId, useState } from "react";
 import {
-  AlertCircle,
-  Calendar,
   Check,
-  CheckCircle2,
   ExternalLink,
   Eye,
   EyeOff,
-  FileCode2,
   FolderOpen,
-  Keyboard,
-  Power,
   RefreshCw,
-  Rocket,
   RotateCcw,
-  ShieldCheck,
-  Sparkles,
-  SunMoon,
   X,
 } from "lucide-react";
-import { useEffect, useId, useState } from "react";
 import {
   SectionTitle,
   SegmentedControl,
   SettingCard,
   ToggleSwitch,
 } from "../components/ui";
+import type { LocalizedStrings } from "../i18n";
 import type {
+  AppLanguage,
   ConfigPayload,
   ModuleStatusPayload,
   NotchSurfaceStyle,
   SaveConfigInput,
 } from "../types";
 
-const GLOBAL_THEMES: readonly {
-  value: NotchSurfaceStyle;
-  label: string;
-}[] = [
-  { value: "pitch", label: "Pitch Black" },
-  { value: "dark", label: "Dark" },
-  { value: "light", label: "Light" },
+const LANGUAGE_OPTIONS: readonly { value: AppLanguage; label: string }[] = [
+  { value: "en", label: "English" },
+  { value: "id", label: "Bahasa Indonesia" },
 ];
 
-const ACTIVE_HOTKEYS: readonly {
-  action: string;
-  scope: string;
+const HOTKEY_SPECS: readonly {
+  scopeKey: "global" | "expanded" | "shell";
   keys: readonly string[];
 }[] = [
-  {
-    action: "Open Spotlight Launcher",
-    scope: "Global",
-    keys: ["Alt", "Space"],
-  },
-  {
-    action: "Ask Gemini",
-    scope: "Global",
-    keys: ["Ctrl", "Alt", "Space"],
-  },
-  {
-    action: "Toggle / Expand Notch",
-    scope: "Global",
-    keys: ["Ctrl", "Alt", "N"],
-  },
-  {
-    action: "Switch Notch Pages",
-    scope: "When expanded",
-    keys: ["Ctrl", "Alt", "Left / Right"],
-  },
-  {
-    action: "Toggle App Switcher",
-    scope: "Shell",
-    keys: ["Ctrl", "Shift", "Alt", "Space"],
-  },
-  {
-    action: "Toggle Window Overview",
-    scope: "Shell",
-    keys: ["Ctrl", "Shift", "Alt", "O"],
-  },
-  {
-    action: "Toggle Stage Manager",
-    scope: "Shell",
-    keys: ["Ctrl", "Shift", "Alt", "S"],
-  },
-  {
-    action: "Cycle Dock Theme",
-    scope: "Shell",
-    keys: ["Ctrl", "Shift", "Alt", "D"],
-  },
-  {
-    action: "Toggle Native Windows Taskbar",
-    scope: "Shell",
-    keys: ["Ctrl", "Shift", "Alt", "T"],
-  },
-  {
-    action: "Emergency Graceful Exit",
-    scope: "Shell",
-    keys: ["Ctrl", "Shift", "Alt", "Q"],
-  },
+  { scopeKey: "global", keys: ["Alt", "Space"] },
+  { scopeKey: "global", keys: ["Ctrl", "Alt", "Space"] },
+  { scopeKey: "global", keys: ["Ctrl", "Alt", "N"] },
+  { scopeKey: "expanded", keys: ["Ctrl", "Alt", "← / →"] },
+  { scopeKey: "shell", keys: ["Ctrl", "Shift", "Alt", "Space"] },
+  { scopeKey: "shell", keys: ["Ctrl", "Shift", "Alt", "O"] },
+  { scopeKey: "shell", keys: ["Ctrl", "Shift", "Alt", "S"] },
+  { scopeKey: "shell", keys: ["Ctrl", "Shift", "Alt", "D"] },
+  { scopeKey: "shell", keys: ["Ctrl", "Shift", "Alt", "T"] },
+  { scopeKey: "shell", keys: ["Ctrl", "Shift", "Alt", "Q"] },
 ];
 
 interface GeneralPageProps {
   config: ConfigPayload;
+  savedShellEnabled: boolean;
+  pendingReloadShell: boolean;
   moduleStatus: ModuleStatusPayload;
   shellTransition: "starting" | "stopping" | null;
   autostartEnabled: boolean;
   autostartBusy: boolean;
   saving: boolean;
+  language: AppLanguage;
+  strings: LocalizedStrings;
   onChangeTheme: (style: NotchSurfaceStyle) => void;
+  onChangeLanguage: (lang: AppLanguage) => void;
   onToggleAutostart: (next: boolean) => void;
   onToggleShell: (next: boolean) => void;
+  onTogglePendingReloadShell: () => void;
   onReload: () => void;
   onOpenConfigFolder: () => void;
   onOpenExternalUrl: (url: string) => void;
@@ -117,32 +70,59 @@ interface GeneralPageProps {
 
 const GEMINI_API_KEY_URL = "https://aistudio.google.com/apikey";
 
-function isValidIcsUrl(raw: string): boolean {
+function stripQuotes(raw: string): string {
   const trimmed = raw.trim();
-  if (!trimmed) return true;
-  const lower = trimmed.toLowerCase();
-  return (
-    (lower.startsWith("https://") || lower.startsWith("http://")) &&
-    lower.includes(".ics")
-  );
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function isValidIcsUrl(raw: string): boolean {
+  const cleaned = stripQuotes(raw);
+  if (!cleaned) return true;
+  const lower = cleaned.toLowerCase();
+  if (
+    lower.startsWith("https://") ||
+    lower.startsWith("http://") ||
+    lower.startsWith("webcal://")
+  ) {
+    return lower.includes(".ics");
+  }
+  // Also allow local `.ics` file paths (e.g. `C:\path\to\calendar.ics` or `file:///...ics`).
+  return lower.endsWith(".ics");
 }
 
 export function GeneralPage({
   config,
+  savedShellEnabled,
+  pendingReloadShell,
   moduleStatus,
   shellTransition,
   autostartEnabled,
   autostartBusy,
   saving,
+  language,
+  strings,
   onChangeTheme,
+  onChangeLanguage,
   onToggleAutostart,
   onToggleShell,
+  onTogglePendingReloadShell,
   onReload,
   onOpenConfigFolder,
   onOpenExternalUrl,
   onResetToDefaults,
   onUpdate,
 }: GeneralPageProps) {
+  const t = strings;
+  const g = t.general;
+  const sec = t.nav.general.sections;
+
   const enableShellLabelId = useId();
   const autostartLabelId = useId();
   const geminiInputId = useId();
@@ -178,10 +158,10 @@ export function GeneralPage({
   };
 
   const commitCalendarUrl = (nextRaw: string) => {
-    const trimmed = nextRaw.trim();
-    if (!isValidIcsUrl(trimmed)) return;
-    if (trimmed === savedCalendarUrl.trim()) return;
-    onUpdate({ notch: { calendarIcsUrl: trimmed } });
+    const cleaned = stripQuotes(nextRaw);
+    if (!isValidIcsUrl(cleaned)) return;
+    if (cleaned === savedCalendarUrl.trim()) return;
+    onUpdate({ notch: { calendarIcsUrl: cleaned } });
   };
 
   const shellInstalled = moduleStatus.shellInstalled;
@@ -191,7 +171,7 @@ export function GeneralPage({
       ? true
       : shellTransition === "stopping"
         ? false
-        : shellRunning;
+        : config.shellEnabled;
 
   const currentTheme: NotchSurfaceStyle =
     config.settingsTheme === "pitch" ||
@@ -200,99 +180,71 @@ export function GeneralPage({
       ? config.settingsTheme
       : "light";
 
+  const themeOptions: readonly { value: NotchSurfaceStyle; label: string }[] = [
+    { value: "pitch", label: t.themes.pitch },
+    { value: "dark", label: t.themes.dark },
+    { value: "light", label: t.themes.light },
+  ];
+
   const handleConfirmReset = () => {
     setConfirmReset(false);
     onResetToDefaults();
   };
 
   return (
-    <div className="space-y-6 pb-8">
+    <div className="space-y-8 pb-8">
       <div>
-        <h1 className="text-[18px] font-semibold tracking-tight text-[var(--text-primary)]">
-          General
+        <h1 className="text-[19px] font-semibold tracking-tight text-[var(--text-primary)]">
+          {g.title}
         </h1>
-        <p className="mt-0.5 text-[12.5px] text-[var(--text-secondary)]">
-          Runtime lifecycle, global appearance, active hotkeys, and configuration
-          utilities.
+        <p className="mt-1 text-[12.5px] text-[var(--text-secondary)]">
+          {g.subtitle}
+          {!shellInstalled && (
+            <span className="ml-2 text-[var(--text-banner-warn)]">
+              · {t.status.notInstalled}
+            </span>
+          )}
+          {shellInstalled && !shellRunning && (
+            <span className="ml-2 text-[var(--text-muted)]">
+              · {t.status.stopped}
+            </span>
+          )}
         </p>
       </div>
 
       {/* Section 1: Runtime & Startup */}
       <section id="general-runtime" className="scroll-mt-5 space-y-2.5">
-        <div className="flex items-center justify-between gap-2">
-          <SectionTitle title="Runtime & Startup" />
-          {!shellInstalled ? (
-            <span className="rounded-full border border-[var(--border-banner-warn)] bg-[var(--bg-banner-warn)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-banner-warn)]">
-              Not Installed
-            </span>
-          ) : shellRunning ? (
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-500">
-              <span
-                aria-hidden="true"
-                className="h-1.5 w-1.5 rounded-full bg-emerald-500"
-              />
-              Running
-            </span>
-          ) : (
-            <span className="rounded-full border border-[var(--border-card)] bg-[var(--bg-badge)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
-              Stopped
-            </span>
-          )}
-        </div>
+        <SectionTitle title={sec["general-runtime"]} />
 
         {!shellInstalled && (
           <div
             role="status"
-            className="flex items-start gap-2.5 rounded-[10px] border border-[var(--border-banner-warn)] bg-[var(--bg-banner-warn)] px-3.5 py-3 text-[12px] text-[var(--text-banner-warn)]"
+            className="border-l-2 border-[var(--border-banner-warn)] py-1 pl-3 text-[12px] text-[var(--text-banner-warn)]"
           >
-            <AlertCircle
-              size={15}
-              className="mt-0.5 shrink-0"
-              aria-hidden="true"
-            />
-            <div>
-              <span className="font-medium">lyco-shell.exe not detected.</span>{" "}
-              Place <code className="font-mono">lyco-shell.exe</code> beside{" "}
-              <code className="font-mono">lyco-settings.exe</code> or in{" "}
-              <code className="font-mono">C:\Program Files\lyco-shell\</code>{" "}
-              to enable runtime controls.
-            </div>
+            <span className="font-medium">{g.notDetectedTitle}</span>{" "}
+            {g.notDetectedBody}
           </div>
         )}
 
         <SettingCard className={!shellInstalled ? "opacity-60" : ""}>
-          <div className="flex items-start justify-between gap-4 px-4 py-3.5">
-            <div className="flex items-start gap-3">
-              <Power
-                size={16}
-                className="mt-0.5 shrink-0 text-[var(--text-secondary)]"
-                aria-hidden="true"
-              />
-              <div className="min-w-0">
-                <div
-                  id={enableShellLabelId}
-                  className="text-[13.5px] font-medium text-[var(--text-primary)]"
-                >
-                  Enable Shell
-                </div>
-                <p className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
-                  {!shellInstalled
-                    ? "Install lyco-shell.exe first to launch the desktop shell runtime."
-                    : shellTransition === "stopping"
-                      ? "Signaling lyco-shell to exit gracefully, restore the Windows Taskbar, and stop Dock & Notch…"
-                      : shellTransition === "starting"
-                        ? "Saving shell_enabled and launching lyco-shell.exe…"
-                        : "Master switch for the lyco-shell background process. Turning this off stops Dock & Notch and restores the native Windows Taskbar."}
-                </p>
-                {moduleStatus.shellPath && (
-                  <p
-                    title={moduleStatus.shellPath}
-                    className="mt-1 truncate font-mono text-[11px] text-[var(--text-muted)]"
-                  >
-                    {moduleStatus.shellPath}
-                  </p>
-                )}
+          <div className="flex items-start justify-between gap-6 py-3.5">
+            <div className="min-w-0">
+              <div
+                id={enableShellLabelId}
+                title={moduleStatus.shellPath ?? undefined}
+                className="text-[13.5px] font-medium text-[var(--text-primary)]"
+              >
+                {g.enableShell}
               </div>
+              <p className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
+                {!shellInstalled
+                  ? g.enableShellMissing
+                  : shellTransition === "stopping"
+                    ? g.enableShellStopping
+                    : shellTransition === "starting"
+                      ? g.enableShellStarting
+                      : g.enableShellDesc}
+              </p>
             </div>
 
             <div className="pt-0.5">
@@ -306,26 +258,58 @@ export function GeneralPage({
             </div>
           </div>
 
-          <div className="flex items-start justify-between gap-4 px-4 py-3.5">
-            <div className="flex items-start gap-3">
-              <Rocket
-                size={15}
-                className="mt-0.5 shrink-0 text-[var(--text-secondary)]"
-                aria-hidden="true"
-              />
-              <div className="min-w-0">
-                <div
-                  id={autostartLabelId}
-                  className="text-[13.5px] font-medium text-[var(--text-primary)]"
-                >
-                  Start with Windows
-                </div>
-                <p className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
-                  Automatically launch <code className="font-mono">lyco-shell.exe</code>{" "}
-                  when you sign in via{" "}
-                  <code className="font-mono">HKCU\...\Run</code>.
-                </p>
+          <div
+            className={[
+              "flex items-center justify-between gap-6 py-3.5",
+              !shellInstalled || !savedShellEnabled ? "opacity-50" : "",
+            ].join(" ")}
+          >
+            <div className="min-w-0">
+              <div className="flex items-baseline gap-2">
+                <span className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                  {g.reloadShell}
+                </span>
+                {pendingReloadShell && (
+                  <span className="text-[11px] font-medium text-emerald-500">
+                    {g.reloadPending}
+                  </span>
+                )}
               </div>
+              <p className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
+                {g.reloadShellDesc}
+              </p>
+            </div>
+
+            <button
+              type="button"
+              disabled={!shellInstalled || !savedShellEnabled || saving}
+              aria-pressed={pendingReloadShell}
+              onClick={onTogglePendingReloadShell}
+              className={[
+                "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md px-3 text-[12px] font-medium transition-colors duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/70",
+                !shellInstalled || !savedShellEnabled || saving
+                  ? "cursor-not-allowed bg-[var(--bg-control-disabled)] text-[var(--text-muted)]"
+                  : pendingReloadShell
+                    ? "cursor-pointer bg-emerald-500/15 text-emerald-500 hover:bg-emerald-500/25"
+                    : "cursor-pointer bg-[var(--bg-control)] text-[var(--text-primary)] hover:bg-[var(--bg-control-hover)]",
+              ].join(" ")}
+            >
+              <RefreshCw size={12.5} aria-hidden="true" />
+              <span>{g.reload}</span>
+            </button>
+          </div>
+
+          <div className="flex items-start justify-between gap-6 py-3.5">
+            <div className="min-w-0">
+              <div
+                id={autostartLabelId}
+                className="text-[13.5px] font-medium text-[var(--text-primary)]"
+              >
+                {g.startWithWindows}
+              </div>
+              <p className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
+                {g.startWithWindowsDesc}
+              </p>
             </div>
 
             <div className="pt-0.5">
@@ -341,95 +325,84 @@ export function GeneralPage({
         </SettingCard>
       </section>
 
-      {/* Section 2: Appearance */}
+      {/* Section 2: Appearance (Language + Settings Theme) */}
       <section id="general-appearance" className="scroll-mt-5 space-y-2.5">
-        <SectionTitle title="Appearance" />
+        <SectionTitle title={sec["general-appearance"]} />
         <SettingCard>
-          <div className="p-4">
-            <div className="flex items-start gap-3">
-              <SunMoon
-                size={16}
-                className="mt-0.5 shrink-0 text-[var(--text-secondary)]"
-                aria-hidden="true"
-              />
-              <div className="min-w-0 flex-1">
-                <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
-                  Theme
-                </div>
-                <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
-                  Applies only to lyco-settings. Notch and Dock keep their own
-                  themes.
-                </p>
-                <div className="mt-3">
-                  <SegmentedControl
-                    ariaLabel="Settings Theme"
-                    options={GLOBAL_THEMES}
-                    value={currentTheme}
-                    onChange={onChangeTheme}
-                  />
-                </div>
+          <div className="flex items-center justify-between gap-6 py-3.5">
+            <div className="min-w-0 flex-1">
+              <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                {g.language}
               </div>
+              <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
+                {g.languageDesc}
+              </p>
+            </div>
+            <div className="shrink-0">
+              <SegmentedControl
+                ariaLabel={g.language}
+                options={LANGUAGE_OPTIONS}
+                value={language}
+                onChange={onChangeLanguage}
+              />
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-6 py-3.5">
+            <div className="min-w-0 flex-1">
+              <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                {g.theme}
+              </div>
+              <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
+                {g.themeDesc}
+              </p>
+            </div>
+            <div className="shrink-0">
+              <SegmentedControl
+                ariaLabel={g.themeAria}
+                options={themeOptions}
+                value={currentTheme}
+                onChange={onChangeTheme}
+              />
             </div>
           </div>
         </SettingCard>
       </section>
 
-      {/* Section 3: Integrations (Google Gemini & Calendar) */}
+      {/* Section 3: Integrations */}
       <section id="general-integrations" className="scroll-mt-5 space-y-2.5">
-        <SectionTitle title="Integrations" />
+        <SectionTitle title={sec["general-integrations"]} />
 
-        {/* Transparent Privacy Banner */}
-        <div className="flex items-start gap-2.5 rounded-[10px] border border-[var(--border-card)] bg-[var(--bg-card-subtle)] px-3.5 py-3 text-[12px] leading-relaxed text-[var(--text-secondary)]">
-          <ShieldCheck
-            size={15}
-            className="mt-0.5 shrink-0 text-emerald-500"
-            aria-hidden="true"
-          />
-          <p>
-            <span className="font-medium text-[var(--text-primary)]">
-              Private &amp; Local Only
-            </span>{" "}
-            — API key dan URL kalender disimpan secara lokal di perangkatmu (
-            <code className="font-mono">config.toml</code>). Koneksi dikirim
-            langsung dari PC-mu ke Google; developer tidak dapat melihat,
-            mengakses, maupun mengumpulkan data atau API key milikmu.
-          </p>
-        </div>
+        <p className="border-l-2 border-[var(--border-strong)] py-0.5 pl-3 text-[12px] leading-relaxed text-[var(--text-secondary)]">
+          <span className="font-medium text-[var(--text-primary)]">
+            {g.privacyTitle}
+          </span>{" "}
+          — {g.privacyBody}
+        </p>
 
         <SettingCard>
-          {/* Google Gemini (Ask Gemini) */}
-          <div className="space-y-2.5 p-4">
+          <div className="space-y-2.5 py-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Sparkles
-                  size={15}
-                  className="shrink-0 text-[var(--text-secondary)]"
-                  aria-hidden="true"
-                />
+              <div className="flex items-baseline gap-2">
                 <label
                   htmlFor={geminiInputId}
                   className="text-[13.5px] font-medium text-[var(--text-primary)]"
                 >
-                  Google Gemini (Ask Gemini)
+                  {g.geminiTitle}
                 </label>
-                <span
-                  className={[
-                    "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium",
-                    geminiConfigured
-                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-500"
-                      : "border-[var(--border-card)] bg-[var(--bg-badge)] text-[var(--text-secondary)]",
-                  ].join(" ")}
-                >
-                  {geminiConfigured ? "Configured" : "Not configured"}
+                <span className="text-[11px] text-[var(--text-muted)]">
+                  {geminiConfigured
+                    ? t.status.configured
+                    : t.status.notConfigured}
                 </span>
               </div>
 
               <button
                 type="button"
                 onClick={() => onOpenExternalUrl(GEMINI_API_KEY_URL)}
-                className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border border-[var(--border-card)] bg-[var(--bg-control)] px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] transition-colors duration-100 hover:border-[var(--border-strong)] hover:bg-[var(--bg-control-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/70"
+                className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md bg-[var(--bg-control)] px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] transition-colors duration-100 hover:bg-[var(--bg-control-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/70"
               >
-                <span>Get API Key</span>
+                <span>{g.geminiGetKey}</span>
                 <ExternalLink size={11} aria-hidden="true" />
               </button>
             </div>
@@ -450,12 +423,12 @@ export function GeneralPage({
                   placeholder="AIzaSy..."
                   autoComplete="off"
                   spellCheck={false}
-                  className="h-9 w-full select-text rounded-lg border border-[var(--border-card)] bg-[var(--bg-segment-track)] pr-9 pl-3 font-mono text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--border-strong)] focus:outline-none"
+                  className="h-9 w-full select-text rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] pr-9 pl-3 font-mono text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--border-strong)] focus:outline-none"
                 />
                 <button
                   type="button"
-                  aria-label={showGeminiKey ? "Hide API key" : "Show API key"}
-                  title={showGeminiKey ? "Hide" : "Show"}
+                  aria-label={showGeminiKey ? g.hideApiKey : g.showApiKey}
+                  title={showGeminiKey ? g.hide : g.show}
                   onClick={() => setShowGeminiKey((v) => !v)}
                   className="absolute top-1/2 right-2 flex h-6 w-6 -translate-y-1/2 cursor-pointer items-center justify-center rounded text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]"
                 >
@@ -468,10 +441,10 @@ export function GeneralPage({
                   type="button"
                   disabled={saving}
                   onClick={() => commitGeminiKey(geminiDraft)}
-                  className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 text-[12px] font-medium text-emerald-500 transition-colors hover:bg-emerald-500/25"
+                  className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1 rounded-lg bg-emerald-500/15 px-3 text-[12px] font-medium text-emerald-500 transition-colors hover:bg-emerald-500/25"
                 >
                   <Check size={13} aria-hidden="true" />
-                  <span>Save</span>
+                  <span>{g.save}</span>
                 </button>
               )}
 
@@ -483,47 +456,32 @@ export function GeneralPage({
                     setGeminiDraft("");
                     commitGeminiKey("");
                   }}
-                  className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-card)] bg-[var(--bg-control)] px-2.5 text-[12px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                  className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1 rounded-lg bg-[var(--bg-control)] px-2.5 text-[12px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-control-hover)] hover:text-[var(--text-primary)]"
                 >
                   <X size={12.5} aria-hidden="true" />
-                  <span>Clear</span>
+                  <span>{g.clear}</span>
                 </button>
               )}
             </div>
 
             <p className="text-[12px] leading-relaxed text-[var(--text-secondary)]">
-              Buat API key gratis di Google AI Studio (
-              <code className="font-mono">aistudio.google.com/apikey</code>),
-              lalu tempel di sini untuk mengaktifkan Ask Gemini.
+              {g.geminiHelp}
             </p>
           </div>
 
-          {/* Google Calendar (.ics Feed) */}
-          <div className="space-y-2.5 p-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Calendar
-                  size={15}
-                  className="shrink-0 text-[var(--text-secondary)]"
-                  aria-hidden="true"
-                />
-                <label
-                  htmlFor={calendarInputId}
-                  className="text-[13.5px] font-medium text-[var(--text-primary)]"
-                >
-                  Google Calendar (.ics Feed)
-                </label>
-                <span
-                  className={[
-                    "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium",
-                    calendarConfigured
-                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-500"
-                      : "border-[var(--border-card)] bg-[var(--bg-badge)] text-[var(--text-secondary)]",
-                  ].join(" ")}
-                >
-                  {calendarConfigured ? "Configured" : "Not configured"}
-                </span>
-              </div>
+          <div className="space-y-2.5 py-3.5">
+            <div className="flex items-baseline gap-2">
+              <label
+                htmlFor={calendarInputId}
+                className="text-[13.5px] font-medium text-[var(--text-primary)]"
+              >
+                {g.calendarTitle}
+              </label>
+              <span className="text-[11px] text-[var(--text-muted)]">
+                {calendarConfigured
+                  ? t.status.configured
+                  : t.status.notConfigured}
+              </span>
             </div>
 
             <div className="flex items-center gap-2">
@@ -544,18 +502,18 @@ export function GeneralPage({
                   spellCheck={false}
                   aria-invalid={!calendarValid}
                   className={[
-                    "h-9 w-full select-text rounded-lg border bg-[var(--bg-segment-track)] pr-9 pl-3 font-mono text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none",
+                    "h-9 w-full select-text rounded-lg border bg-[var(--bg-input)] pr-9 pl-3 font-mono text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none",
                     !calendarValid
                       ? "border-red-500/60 focus:border-red-500"
-                      : "border-[var(--border-card)] focus:border-[var(--border-strong)]",
+                      : "border-[var(--border-subtle)] focus:border-[var(--border-strong)]",
                   ].join(" ")}
                 />
                 <button
                   type="button"
                   aria-label={
-                    showCalendarUrl ? "Hide calendar URL" : "Show calendar URL"
+                    showCalendarUrl ? g.hideCalendarUrl : g.showCalendarUrl
                   }
-                  title={showCalendarUrl ? "Hide" : "Show"}
+                  title={showCalendarUrl ? g.hide : g.show}
                   onClick={() => setShowCalendarUrl((v) => !v)}
                   className="absolute top-1/2 right-2 flex h-6 w-6 -translate-y-1/2 cursor-pointer items-center justify-center rounded text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]"
                 >
@@ -572,10 +530,10 @@ export function GeneralPage({
                   type="button"
                   disabled={saving}
                   onClick={() => commitCalendarUrl(calendarDraft)}
-                  className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 text-[12px] font-medium text-emerald-500 transition-colors hover:bg-emerald-500/25"
+                  className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1 rounded-lg bg-emerald-500/15 px-3 text-[12px] font-medium text-emerald-500 transition-colors hover:bg-emerald-500/25"
                 >
                   <Check size={13} aria-hidden="true" />
-                  <span>Save</span>
+                  <span>{g.save}</span>
                 </button>
               )}
 
@@ -587,60 +545,45 @@ export function GeneralPage({
                     setCalendarDraft("");
                     commitCalendarUrl("");
                   }}
-                  className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-card)] bg-[var(--bg-control)] px-2.5 text-[12px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                  className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1 rounded-lg bg-[var(--bg-control)] px-2.5 text-[12px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-control-hover)] hover:text-[var(--text-primary)]"
                 >
                   <X size={12.5} aria-hidden="true" />
-                  <span>Clear</span>
+                  <span>{g.clear}</span>
                 </button>
               )}
             </div>
 
             {!calendarValid && (
-              <p className="flex items-center gap-1.5 text-[11.5px] text-red-400">
-                <AlertCircle size={12.5} aria-hidden="true" />
-                <span>
-                  URL harus diawali <code className="font-mono">http://</code>{" "}
-                  atau <code className="font-mono">https://</code> dan
-                  mengandung <code className="font-mono">.ics</code>.
-                </span>
-              </p>
+              <p className="text-[11.5px] text-red-400">{g.calendarInvalid}</p>
             )}
 
             <p className="text-[12px] leading-relaxed text-[var(--text-secondary)]">
-              Buka Google Calendar di web → Settings → pilih kalender →
-              Integrate calendar → salin &apos;Secret address in iCal
-              format&apos;, lalu tempel di sini.
+              {g.calendarHelp}
             </p>
           </div>
         </SettingCard>
       </section>
 
-      {/* Section 4: Hotkeys (Read-only keycap list synced with actual registrations) */}
+      {/* Section 4: Hotkeys */}
       <section id="general-hotkeys" className="scroll-mt-5 space-y-2.5">
-        <SectionTitle title="Hotkeys" />
+        <div className="space-y-0.5">
+          <SectionTitle title={sec["general-hotkeys"]} />
+          <p className="text-[12px] text-[var(--text-muted)]">
+            {g.hotkeysIntro}
+          </p>
+        </div>
         <SettingCard>
-          <div className="flex items-start gap-3 px-4 py-3">
-            <Keyboard
-              size={15}
-              className="mt-0.5 shrink-0 text-[var(--text-secondary)]"
-              aria-hidden="true"
-            />
-            <p className="text-[12px] text-[var(--text-secondary)]">
-              Active global shortcuts registered by{" "}
-              <code className="font-mono">lyco-shell</code>.
-            </p>
-          </div>
-          {ACTIVE_HOTKEYS.map((item) => (
+          {HOTKEY_SPECS.map((item, index) => (
             <div
-              key={item.action}
-              className="flex items-center justify-between gap-4 px-4 py-2.5"
+              key={item.keys.join("+")}
+              className="flex items-center justify-between gap-4 py-2.5"
             >
               <div className="min-w-0">
                 <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                  {item.action}
+                  {g.hotkeyActions[index] ?? ""}
                 </div>
                 <div className="text-[11px] text-[var(--text-muted)]">
-                  {item.scope}
+                  {g.hotkeyScopes[item.scopeKey]}
                 </div>
               </div>
               <div className="flex shrink-0 items-center gap-1">
@@ -651,7 +594,7 @@ export function GeneralPage({
                         +
                       </span>
                     )}
-                    <kbd className="rounded border border-[var(--border-card)] bg-[var(--bg-kbd)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-primary)]">
+                    <kbd className="rounded bg-[var(--bg-kbd)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
                       {keyCap}
                     </kbd>
                   </span>
@@ -662,29 +605,26 @@ export function GeneralPage({
         </SettingCard>
       </section>
 
-      {/* Section 4: Config & System */}
+      {/* Section 5: Config & System */}
       <section id="general-system" className="scroll-mt-5 space-y-2.5">
-        <SectionTitle title="Config & System" />
+        <SectionTitle title={sec["general-system"]} />
         <SettingCard>
-          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-3 py-3.5">
             <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-2">
-                <FileCode2
-                  size={15}
-                  className="shrink-0 text-[var(--text-secondary)]"
-                  aria-hidden="true"
-                />
-                <span className="text-[13px] font-medium text-[var(--text-primary)]">
-                  Active config.toml
+              <div className="flex items-baseline gap-2">
+                <span
+                  title={config.configPath}
+                  className="text-[13.5px] font-medium text-[var(--text-primary)]"
+                >
+                  {g.activeConfig}
                 </span>
-                <span className="inline-flex items-center gap-1 rounded-full border border-[var(--border-card)] bg-[var(--bg-badge)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)]">
-                  <CheckCircle2 size={10} aria-hidden="true" />
-                  {config.fileExists ? "Loaded" : "Defaults"}
+                <span className="text-[11px] text-[var(--text-muted)]">
+                  {config.fileExists ? t.status.loaded : t.status.defaults}
                 </span>
               </div>
               <p
                 title={config.configPath}
-                className="mt-1 truncate font-mono text-[11.5px] text-[var(--text-secondary)]"
+                className="mt-0.5 truncate font-mono text-[11px] text-[var(--text-muted)]"
               >
                 {config.configPath}
               </p>
@@ -694,34 +634,33 @@ export function GeneralPage({
               <button
                 type="button"
                 onClick={onOpenConfigFolder}
-                className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border border-[var(--border-card)] bg-[var(--bg-control)] px-2.5 text-[12px] font-medium text-[var(--text-primary)] transition-colors duration-100 hover:border-[var(--border-strong)] hover:bg-[var(--bg-control-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/70"
+                className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md bg-[var(--bg-control)] px-2.5 text-[12px] font-medium text-[var(--text-primary)] transition-colors duration-100 hover:bg-[var(--bg-control-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/70"
               >
                 <FolderOpen size={12.5} aria-hidden="true" />
-                <span>Open Config Folder</span>
+                <span>{g.openConfigFolder}</span>
               </button>
               <button
                 type="button"
-                aria-label="Reload configuration and module status"
+                aria-label={g.reloadAria}
                 onClick={onReload}
-                className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border border-[var(--border-card)] bg-[var(--bg-control)] px-2.5 text-[12px] font-medium text-[var(--text-primary)] transition-colors duration-100 hover:border-[var(--border-strong)] hover:bg-[var(--bg-control-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/70"
+                className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md bg-[var(--bg-control)] px-2.5 text-[12px] font-medium text-[var(--text-primary)] transition-colors duration-100 hover:bg-[var(--bg-control-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/70"
               >
                 <RefreshCw size={12.5} aria-hidden="true" />
-                <span>Reload</span>
+                <span>{g.reload}</span>
               </button>
             </div>
           </div>
 
-          <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+          <div className="flex items-center justify-between gap-6 py-3.5">
             <div>
-              <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                Windows Taskbar Pin Sync
+              <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                {g.pinSync}
               </div>
               <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
-                {config.pinnedAppsCount} manual pin
-                {config.pinnedAppsCount === 1 ? "" : "s"} in config.toml ·{" "}
-                {config.hiddenTaskbarPinsCount === 0
-                  ? "All pinned Windows Taskbar shortcuts are synced."
-                  : `${config.hiddenTaskbarPinsCount} unpinned Taskbar shortcut(s) hidden from auto-sync.`}
+                {g.pinSyncDesc(
+                  config.pinnedAppsCount,
+                  config.hiddenTaskbarPinsCount,
+                )}
               </p>
             </div>
             <button
@@ -729,26 +668,24 @@ export function GeneralPage({
               disabled={config.hiddenTaskbarPinsCount === 0}
               onClick={() => onUpdate({ clearHiddenTaskbarPins: true })}
               className={[
-                "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border px-2.5 text-[12px] font-medium transition-colors duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/70",
+                "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md px-2.5 text-[12px] font-medium transition-colors duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/70",
                 config.hiddenTaskbarPinsCount > 0
-                  ? "cursor-pointer border-[var(--border-card)] bg-[var(--bg-control)] text-[var(--text-primary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-control-hover)]"
-                  : "cursor-not-allowed border-[var(--border-subtle)] bg-[var(--bg-control-disabled)] text-[var(--text-muted)]",
+                  ? "cursor-pointer bg-[var(--bg-control)] text-[var(--text-primary)] hover:bg-[var(--bg-control-hover)]"
+                  : "cursor-not-allowed bg-[var(--bg-control-disabled)] text-[var(--text-muted)]",
               ].join(" ")}
             >
               <RotateCcw size={12} aria-hidden="true" />
-              <span>Restore Pins</span>
+              <span>{g.restorePins}</span>
             </button>
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-4 px-4 py-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-4 py-3.5">
             <div>
-              <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                Reset to Defaults
+              <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                {g.resetDefaults}
               </div>
               <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
-                Restore all Shell and Notch settings in{" "}
-                <code className="font-mono">config.toml</code> back to factory
-                defaults.
+                {g.resetDefaultsDesc}
               </p>
             </div>
 
@@ -758,18 +695,18 @@ export function GeneralPage({
                   type="button"
                   disabled={saving}
                   onClick={() => setConfirmReset(false)}
-                  className="inline-flex h-8 cursor-pointer items-center rounded-md border border-[var(--border-card)] bg-[var(--bg-control)] px-2.5 text-[12px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-control-hover)] hover:text-[var(--text-primary)]"
+                  className="inline-flex h-8 cursor-pointer items-center rounded-md bg-[var(--bg-control)] px-2.5 text-[12px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-control-hover)] hover:text-[var(--text-primary)]"
                 >
-                  Cancel
+                  {t.app.cancel}
                 </button>
                 <button
                   type="button"
                   disabled={saving}
                   onClick={handleConfirmReset}
-                  className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border border-red-500/40 bg-red-500/15 px-3 text-[12px] font-medium text-red-400 transition-colors hover:bg-red-500/25"
+                  className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md bg-red-500/15 px-3 text-[12px] font-medium text-red-400 transition-colors hover:bg-red-500/25"
                 >
                   <RotateCcw size={12} aria-hidden="true" />
-                  <span>Confirm Reset</span>
+                  <span>{g.confirmReset}</span>
                 </button>
               </div>
             ) : (
@@ -777,10 +714,10 @@ export function GeneralPage({
                 type="button"
                 disabled={saving}
                 onClick={() => setConfirmReset(true)}
-                className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-[var(--border-card)] bg-[var(--bg-control)] px-2.5 text-[12px] font-medium text-[var(--text-primary)] transition-colors duration-100 hover:border-red-500/40 hover:text-red-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/70"
+                className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-md bg-[var(--bg-control)] px-2.5 text-[12px] font-medium text-[var(--text-secondary)] transition-colors duration-100 hover:bg-red-500/12 hover:text-red-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/70"
               >
                 <RotateCcw size={12} aria-hidden="true" />
-                <span>Reset to Defaults</span>
+                <span>{g.resetDefaults}</span>
               </button>
             )}
           </div>

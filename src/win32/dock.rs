@@ -67,6 +67,11 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, Lo
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
+use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationRangeValuePattern, TreeScope_Descendants,
+    UIA_ControlTypePropertyId, UIA_ProgressBarControlTypeId, UIA_RangeValuePatternId,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, ReleaseCapture, SendInput, SetCapture, TME_LEAVE,
@@ -80,7 +85,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DestroyWindow, EnumChildWindows, FindWindowExW, FindWindowW, GCLP_HICON, GWL_EXSTYLE,
     GWL_STYLE, GetClassLongPtrW, GetClassNameW, GetCursorPos, GetForegroundWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HICON, HMENU, HTCLIENT,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HICON, HMENU, HTCLIENT,
     HTTRANSPARENT, HWND_TOPMOST, ICON_BIG, ICON_SMALL2, IDC_ARROW, IDC_HAND, IsIconic, IsWindow,
     IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, MA_NOACTIVATE, MF_CHECKED, MF_POPUP,
     MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PostMessageW, PostQuitMessage, RegisterClassExW,
@@ -120,11 +125,11 @@ pub const DOCK_CLASS_NAME_STR: &str = "LycoShellBottomDockWindow";
 const DOCK_CLASS_NAME: PCWSTR = w!("LycoShellBottomDockWindow");
 const DOCK_BACKDROP_CLASS_NAME: PCWSTR = w!("LycoShellDockFrostedBackdrop");
 
-/// Static persistent window height (`112 px`) positioned flush at `y = screen_h - 112`
-/// so magnified icons (`28 -> 40 px`), single-line app tooltips, and 2-line native tray
-/// tooltips above the `44 px` Dock have generous headroom without clipping, while all
-/// headroom stays `HTTRANSPARENT` / click-through.
-pub const DOCK_WINDOW_HEIGHT_PX: i32 = 112;
+/// Static persistent window height (`136 px`) positioned flush at `y = screen_h - 136`
+/// so magnified icons (up to `1.857×` at `100%` magnification), click bounce, single-line
+/// app tooltips, and 2-line native tray tooltips above the Dock have generous headroom
+/// without clipping, while all headroom stays `HTTRANSPARENT` / click-through.
+pub const DOCK_WINDOW_HEIGHT_PX: i32 = 136;
 
 /// Compact Windows 11 Taskbar-proportional Floating Dock pill geometry (`44 px` pill + `4 px` bottom margin).
 /// AppBar reservation uses `DOCK_PILL_HEIGHT_PX + (DOCK_BOTTOM_MARGIN_PX * 2) = 52 px` so the
@@ -141,6 +146,9 @@ const ICON_BASE_SIZE: f32 = 28.0;
 const ICON_MAX_SIZE: f32 = 40.0;
 const ICON_SLOT_GAP: f32 = 12.0;
 const DOCK_MAG_INFLUENCE_RADIUS: f32 = 92.0;
+/// Scales the legacy extra-scale delta (`(ICON_MAX_SIZE / ICON_BASE_SIZE) - 1.0`) by `2.0×`
+/// so `25%` matches old `50%`, `50%` matches old `100%`, `75%` is `1.5×`, and `100%` is `2.0×`.
+const DOCK_MAG_GAIN_MULTIPLIER: f32 = 2.0;
 
 #[derive(Debug, Clone, Copy)]
 struct DockMetrics {
@@ -307,10 +315,13 @@ pub enum DockAction {
     UnstuckWindows,
     /// User toggled Hide Windows Taskbar (`Shell_TrayWnd`) from the Dock right-click menu.
     ToggleHideWindowsTaskbar,
-    /// External `config.toml` live-reload changed `dock_enabled`; Shell should re-sync work area.
-    ConfigDockEnabledChanged,
-    /// External `config.toml` live-reload changed `dock_size`; Shell should re-sync AppBar height.
-    ConfigDockSizeChanged,
+    /// External `config.toml` live-reload changed one or more Shell/Dock settings.
+    ConfigReloaded {
+        dock_enabled_changed: bool,
+        dock_visibility_changed: bool,
+        dock_size_changed: bool,
+        stage_manager_changed: bool,
+    },
     /// External `config.toml` live-reload set `shell_enabled = false`; Shell should exit gracefully.
     ConfigRequestQuit,
     /// User chose "Quit lyco-shell" from the Dock right-click menu.
@@ -321,6 +332,7 @@ static REGISTER_DOCK_CLASS_ONCE: Once = Once::new();
 static REGISTER_DOCK_BACKDROP_CLASS_ONCE: Once = Once::new();
 static ENABLE_DARK_MENUS_ONCE: Once = Once::new();
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static WM_LYCO_RELOAD_CONFIG: AtomicU32 = AtomicU32::new(0);
 
 /// Enables automatic Windows 10/11 Light/Dark theme support for native Win32 popup menus
 /// (`TrackPopupMenuEx`) via `uxtheme.dll` ordinals 135 (`SetPreferredAppMode(AllowDark)`)
@@ -682,6 +694,217 @@ fn try_close_windows_hidden_icons_if_open() -> bool {
     }
     tracing::debug!("Closed visible Windows Hidden Icons overflow popup");
     true
+}
+
+/// Transfer progress status detected from File Explorer's `OperationStatusWindow`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExplorerProgressStatus {
+    Normal,
+    Paused,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ExplorerProgressSnapshot {
+    fraction: f32,
+    status: ExplorerProgressStatus,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ExplorerProgressRender {
+    fraction: f32,
+    alpha: f32,
+    status: ExplorerProgressStatus,
+}
+
+fn is_explorer_dock_item(app: &DockAppItem) -> bool {
+    match &app.kind {
+        DockSlotKind::Pinned { path_key, .. } => {
+            path_key == "explorer.exe" || path_key.ends_with("\\explorer.exe")
+        }
+        DockSlotKind::Unpinned { exe_name_lower, .. } => {
+            exe_name_lower.as_deref() == Some("explorer.exe")
+        }
+    }
+}
+
+/// Parses a percentage (`0.0..=1.0`) from an Explorer transfer dialog title
+/// (e.g. `"45% complete"`, `"45 % selesai"`, `"100%"`).
+fn parse_percent_from_title(title: &str) -> Option<f32> {
+    let bytes = title.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b != b'%' {
+            continue;
+        }
+        let mut end = idx;
+        while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        }
+        let mut start = end;
+        let mut saw_dot = false;
+        while start > 0 {
+            let ch = bytes[start - 1];
+            if ch.is_ascii_digit() {
+                start -= 1;
+            } else if (ch == b'.' || ch == b',') && !saw_dot {
+                saw_dot = true;
+                start -= 1;
+            } else {
+                break;
+            }
+        }
+        if start < end {
+            let num_str = title[start..end].replace(',', ".");
+            if let Ok(val) = num_str.parse::<f32>() {
+                if val.is_finite() {
+                    return Some((val / 100.0).clamp(0.0, 1.0));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn detect_status_from_title(title: &str) -> ExplorerProgressStatus {
+    let lower = title.to_ascii_lowercase();
+    if lower.contains("error")
+        || lower.contains("interrupted")
+        || lower.contains("failed")
+        || lower.contains("conflict")
+        || lower.contains("gagal")
+        || lower.contains("terganggu")
+        || lower.contains("konflik")
+    {
+        ExplorerProgressStatus::Error
+    } else if lower.contains("paused")
+        || lower.contains("pause")
+        || lower.contains("dijeda")
+        || lower.contains("jeda")
+    {
+        ExplorerProgressStatus::Paused
+    } else {
+        ExplorerProgressStatus::Normal
+    }
+}
+
+fn is_hwnd_owned_by_explorer(hwnd: HWND) -> bool {
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == 0 {
+        return false;
+    }
+    let proc_res = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) };
+    let Ok(proc_handle) = proc_res else {
+        return false;
+    };
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            proc_handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .is_ok();
+    let _ = unsafe { CloseHandle(proc_handle) };
+    if !ok || len == 0 {
+        return false;
+    }
+    let full = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
+    extract_exe_filename_lower(&full) == "explorer.exe"
+}
+
+/// Cross-language UI Automation fallback (`RangeValuePattern`) for Explorer's `OperationStatusWindow`
+/// when the window title does not contain a `%` value.
+fn query_uia_progress_fraction(hwnd: HWND) -> Option<f32> {
+    let uia: IUIAutomation =
+        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()?;
+    let root = unsafe { uia.ElementFromHandle(hwnd) }.ok()?;
+    let cond = unsafe {
+        uia.CreatePropertyCondition(
+            UIA_ControlTypePropertyId,
+            &VARIANT::from(UIA_ProgressBarControlTypeId.0),
+        )
+    }
+    .ok()?;
+    let bar = unsafe { root.FindFirst(TreeScope_Descendants, &cond) }.ok()?;
+    let pattern: IUIAutomationRangeValuePattern =
+        unsafe { bar.GetCurrentPatternAs(UIA_RangeValuePatternId) }.ok()?;
+    let min = unsafe { pattern.CurrentMinimum() }.ok()?;
+    let max = unsafe { pattern.CurrentMaximum() }.ok()?;
+    let val = unsafe { pattern.CurrentValue() }.ok()?;
+    let span = max - min;
+    if !span.is_finite() || span <= 0.0 || !val.is_finite() {
+        return None;
+    }
+    Some(((val - min) / span).clamp(0.0, 1.0) as f32)
+}
+
+/// Polls active File Explorer copy/move/delete progress dialogs (`OperationStatusWindow`)
+/// without DLL injection or hooks. Aggregates multiple concurrent dialogs by averaging
+/// progress and prioritizing `Error > Paused > Normal`.
+fn poll_explorer_transfer_progress() -> Option<ExplorerProgressSnapshot> {
+    let mut prev = HWND::default();
+    let mut sum_fraction = 0.0_f32;
+    let mut count = 0_u32;
+    let mut worst_status = ExplorerProgressStatus::Normal;
+    let mut title_buf = [0u16; 256];
+
+    for _ in 0..16 {
+        let next = match unsafe {
+            FindWindowExW(
+                None,
+                if prev.is_invalid() { None } else { Some(prev) },
+                w!("OperationStatusWindow"),
+                None,
+            )
+        } {
+            Ok(h) if !h.is_invalid() => h,
+            _ => break,
+        };
+        prev = next;
+
+        if !unsafe { IsWindowVisible(next) }.as_bool() || !is_hwnd_owned_by_explorer(next) {
+            continue;
+        }
+
+        let len = unsafe { GetWindowTextW(next, &mut title_buf) };
+        let title = if len > 0 {
+            String::from_utf16_lossy(&title_buf[..(len as usize).min(title_buf.len())])
+        } else {
+            String::new()
+        };
+
+        let status = detect_status_from_title(&title);
+        worst_status = match (worst_status, status) {
+            (ExplorerProgressStatus::Error, _) | (_, ExplorerProgressStatus::Error) => {
+                ExplorerProgressStatus::Error
+            }
+            (ExplorerProgressStatus::Paused, _) | (_, ExplorerProgressStatus::Paused) => {
+                ExplorerProgressStatus::Paused
+            }
+            _ => ExplorerProgressStatus::Normal,
+        };
+
+        let fraction = parse_percent_from_title(&title)
+            .or_else(|| query_uia_progress_fraction(next))
+            .unwrap_or(0.0);
+        sum_fraction += fraction;
+        count += 1;
+    }
+
+    if count == 0 {
+        return None;
+    }
+
+    Some(ExplorerProgressSnapshot {
+        fraction: (sum_fraction / count as f32).clamp(0.0, 1.0),
+        status: worst_status,
+    })
 }
 
 /// Origin of a Pinned App slot (manual `config.toml` entry vs auto-synced Windows Taskbar `.lnk`).
@@ -1113,6 +1336,7 @@ struct DockRenderer {
     text_muted_brush: ID2D1SolidColorBrush,
     active_dot_brush: ID2D1SolidColorBrush,
     inactive_dot_brush: ID2D1SolidColorBrush,
+    progress_brush: ID2D1SolidColorBrush,
     fluent_chevron_format: IDWriteTextFormat,
     fluent_tray_format: IDWriteTextFormat,
     clock_time_format: IDWriteTextFormat,
@@ -1263,6 +1487,7 @@ impl DockRenderer {
             text_muted_brush: mk_brush(rgba_u8(0x71, 0x76, 0x84, 0.85))?,
             active_dot_brush: mk_brush(rgba_u8(0xF0, 0xF5, 0xFF, 0.98))?,
             inactive_dot_brush: mk_brush(rgba_u8(0xF0, 0xF5, 0xFF, 0.68))?,
+            progress_brush: mk_brush(rgba_u8(0x22, 0xC5, 0x5E, 0.90))?,
             fluent_chevron_format,
             fluent_tray_format,
             clock_time_format,
@@ -1428,6 +1653,7 @@ impl DockRenderer {
         status: &SystemStatusSnapshot,
         clock_time_utf16: &[u16],
         clock_date_utf16: &[u16],
+        explorer_progress: ExplorerProgressRender,
         wait_for_vblank: bool,
     ) -> Result<(), String> {
         let vis = visibility.clamp(0.0, 1.0);
@@ -1734,6 +1960,91 @@ impl DockRenderer {
                     } else {
                         base_alpha
                     };
+
+                    // File Explorer copy/move/delete progress tile & bottom bar (Windows Taskbar style).
+                    if explorer_progress.alpha > 0.01 && is_explorer_dock_item(app) {
+                        let p_alpha = explorer_progress.alpha.clamp(0.0, 1.0) * base_alpha;
+                        let frac = explorer_progress.fraction.clamp(0.0, 1.0);
+                        let pad = 3.5;
+                        let tile_rc = D2D_RECT_F {
+                            left: icon_rc.left - pad,
+                            top: icon_rc.top - pad,
+                            right: icon_rc.right + pad,
+                            bottom: icon_rc.bottom + pad,
+                        };
+                        let tile_w = (tile_rc.right - tile_rc.left).max(1.0);
+                        let tile_rr = D2D1_ROUNDED_RECT {
+                            rect: tile_rc,
+                            radiusX: 7.0,
+                            radiusY: 7.0,
+                        };
+                        let is_light = matches!(theme, DockTheme::Light);
+
+                        // Subtle track tile behind the icon.
+                        let track_color = if is_light {
+                            rgba_u8(0x14, 0x16, 0x1E, 0.07 * p_alpha)
+                        } else {
+                            rgba_u8(0xFF, 0xFF, 0xFF, 0.08 * p_alpha)
+                        };
+                        self.progress_brush.SetColor(&track_color);
+                        self.d2d_context
+                            .FillRoundedRectangle(&tile_rr, &self.progress_brush);
+
+                        let (r, g, b) = match explorer_progress.status {
+                            ExplorerProgressStatus::Normal => {
+                                if is_light {
+                                    (0x16, 0xA3, 0x4A)
+                                } else {
+                                    (0x22, 0xC5, 0x5E)
+                                }
+                            }
+                            ExplorerProgressStatus::Paused => (0xF5, 0x9E, 0x0B),
+                            ExplorerProgressStatus::Error => (0xEF, 0x44, 0x44),
+                        };
+
+                        // Translucent horizontal fill inside the tile behind the Explorer icon.
+                        let fill_w = (tile_w * frac).max(if frac > 0.005 { 4.0 } else { 0.0 });
+                        if fill_w > 0.5 {
+                            let fill_rr = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: tile_rc.left,
+                                    top: tile_rc.top,
+                                    right: (tile_rc.left + fill_w).min(tile_rc.right),
+                                    bottom: tile_rc.bottom,
+                                },
+                                radiusX: 7.0,
+                                radiusY: 7.0,
+                            };
+                            let fill_opacity = if is_light { 0.24 } else { 0.26 } * p_alpha;
+                            self.progress_brush
+                                .SetColor(&rgba_u8(r, g, b, fill_opacity));
+                            self.d2d_context
+                                .FillRoundedRectangle(&fill_rr, &self.progress_brush);
+                        }
+
+                        // Crisp bottom horizontal progress strip inside the tile edge.
+                        let bar_h = 2.8;
+                        let bar_inset = 2.0;
+                        let bar_max_w = (tile_w - bar_inset * 2.0).max(1.0);
+                        let bar_w = (bar_max_w * frac).max(if frac > 0.005 { 3.0 } else { 0.0 });
+                        if bar_w > 0.5 {
+                            let bar_rr = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: tile_rc.left + bar_inset,
+                                    top: tile_rc.bottom - bar_h - 1.0,
+                                    right: (tile_rc.left + bar_inset + bar_w)
+                                        .min(tile_rc.right - bar_inset),
+                                    bottom: tile_rc.bottom - 1.0,
+                                },
+                                radiusX: bar_h * 0.5,
+                                radiusY: bar_h * 0.5,
+                            };
+                            self.progress_brush
+                                .SetColor(&rgba_u8(r, g, b, 0.94 * p_alpha));
+                            self.d2d_context
+                                .FillRoundedRectangle(&bar_rr, &self.progress_brush);
+                        }
+                    }
 
                     // Icon lookup priority: AUMID Shell image (UWP/Store) -> Pinned exe/.lnk path -> HWND icon.
                     let aumid_bmp = app
@@ -2369,6 +2680,10 @@ pub struct FloatingDock {
     preview_watch_timer_active: bool,
     preview_grace_deadline: Option<Instant>,
     preview_outside_mouse_was_down: bool,
+    explorer_progress_target: Option<ExplorerProgressSnapshot>,
+    explorer_progress_value: f32,
+    explorer_progress_alpha: f32,
+    explorer_progress_status: ExplorerProgressStatus,
     hwnd_guard: DockHwndGuard,
 }
 
@@ -2487,6 +2802,10 @@ impl FloatingDock {
         if msg_tc != 0 {
             WM_TASKBAR_CREATED.store(msg_tc, Ordering::Release);
         }
+        let msg_reload = unsafe { RegisterWindowMessageW(w!("LycoShell_ReloadConfig")) };
+        if msg_reload != 0 {
+            WM_LYCO_RELOAD_CONFIG.store(msg_reload, Ordering::Release);
+        }
 
         let initial_dock_enabled = config.dock_enabled;
         let initial_theme = config.dock_theme;
@@ -2570,6 +2889,10 @@ impl FloatingDock {
             preview_watch_timer_active: false,
             preview_grace_deadline: None,
             preview_outside_mouse_was_down: false,
+            explorer_progress_target: None,
+            explorer_progress_value: 0.0,
+            explorer_progress_alpha: 0.0,
+            explorer_progress_status: ExplorerProgressStatus::Normal,
             hwnd_guard: DockHwndGuard(hwnd),
         };
 
@@ -2605,6 +2928,38 @@ impl FloatingDock {
 
     pub const fn hwnd(&self) -> HWND {
         self.hwnd_guard.0
+    }
+
+    /// Returns the persisted Dock visibility policy loaded from `config.toml`.
+    pub fn config_dock_visibility(&self) -> VisibilityMode {
+        VisibilityMode::from(self.config.dock_visibility)
+    }
+
+    /// Returns the persisted Stage Manager (Dual-Swap Window Staging) state from `config.toml`.
+    pub fn config_stage_manager_enabled(&self) -> bool {
+        self.config.stage_manager_enabled
+    }
+
+    /// Persists a Stage Manager toggle change (hotkey / Dock menu) into `config.toml`.
+    pub fn persist_stage_manager_enabled(&mut self, enabled: bool) {
+        self.stage_manager_active = enabled;
+        if self.config.stage_manager_enabled != enabled {
+            self.config.stage_manager_enabled = enabled;
+            if let Err(err) = self.save_config() {
+                tracing::warn!(error = %err, "Failed to persist stage_manager_enabled to config.toml");
+            }
+        }
+    }
+
+    /// Persists a Dock visibility policy change (e.g. from System Tray) into `config.toml`.
+    pub fn persist_visibility_mode(&mut self, mode: VisibilityMode) {
+        let next = crate::config::DockVisibilityMode::from(mode);
+        if self.config.dock_visibility != next {
+            self.config.dock_visibility = next;
+            if let Err(err) = self.save_config() {
+                tracing::warn!(error = %err, "Failed to persist dock_visibility to config.toml");
+            }
+        }
     }
 
     /// Returns the dynamic AppBar reservation height (`pill_height + bottom_margin * 2`)
@@ -2692,6 +3047,9 @@ impl FloatingDock {
         let dock_mag_changed = normalize_dock_magnification(new_cfg.dock_magnification)
             != normalize_dock_magnification(self.config.dock_magnification);
         let dock_size_changed = new_cfg.dock_size != self.config.dock_size;
+        let dock_visibility_changed = new_cfg.dock_visibility != self.config.dock_visibility;
+        let stage_manager_changed =
+            new_cfg.stage_manager_enabled != self.config.stage_manager_enabled;
         let switcher_scrim_changed =
             new_cfg.switcher_scrim_enabled != self.config.switcher_scrim_enabled;
         let pins_changed = new_cfg.pinned_apps != self.config.pinned_apps
@@ -2701,6 +3059,8 @@ impl FloatingDock {
             && !dock_theme_changed
             && !dock_mag_changed
             && !dock_size_changed
+            && !dock_visibility_changed
+            && !stage_manager_changed
             && !switcher_scrim_changed
             && !pins_changed
         {
@@ -2714,6 +3074,8 @@ impl FloatingDock {
             dock_theme_changed,
             dock_mag_changed,
             dock_size_changed,
+            dock_visibility_changed,
+            stage_manager_changed,
             switcher_scrim_changed,
             pins_changed,
             "Detected external config.toml change; applying live reload"
@@ -2721,6 +3083,9 @@ impl FloatingDock {
 
         self.config = new_cfg;
 
+        if stage_manager_changed {
+            self.stage_manager_active = self.config.stage_manager_enabled;
+        }
         if dock_theme_changed {
             self.apply_theme(self.config.dock_theme, false);
         }
@@ -2749,10 +3114,17 @@ impl FloatingDock {
             }
         }
 
-        if dock_enabled_changed {
-            DockAction::ConfigDockEnabledChanged
-        } else if dock_size_changed {
-            DockAction::ConfigDockSizeChanged
+        if dock_enabled_changed
+            || dock_visibility_changed
+            || stage_manager_changed
+            || dock_size_changed
+        {
+            DockAction::ConfigReloaded {
+                dock_enabled_changed,
+                dock_visibility_changed,
+                dock_size_changed,
+                stage_manager_changed,
+            }
         } else {
             DockAction::None
         }
@@ -2833,6 +3205,17 @@ impl FloatingDock {
             || (self.start_click_scale - 1.0).abs() > ICON_ANIM_SETTLE_EPS
             || self.start_click_velocity.abs() > ICON_ANIM_SETTLE_EPS
             || (self.tooltip_alpha - self.tooltip_target).abs() > ICON_ANIM_SETTLE_EPS
+            || (self.explorer_progress_alpha
+                - if self.explorer_progress_target.is_some() {
+                    1.0
+                } else {
+                    0.0
+                })
+            .abs()
+                > ICON_ANIM_SETTLE_EPS
+            || self.explorer_progress_target.is_some_and(|snap| {
+                (self.explorer_progress_value - snap.fraction).abs() > ICON_ANIM_SETTLE_EPS
+            })
             || self.apps.iter().any(DockAppItem::is_animating)
     }
 
@@ -3022,6 +3405,32 @@ impl FloatingDock {
                 if app.is_animating() {
                     app.step_animation(dt, lerp_alpha);
                 }
+            }
+
+            let prog_alpha_target = if self.explorer_progress_target.is_some() {
+                1.0
+            } else {
+                0.0
+            };
+            if (self.explorer_progress_alpha - prog_alpha_target).abs() > ICON_ANIM_SETTLE_EPS {
+                self.explorer_progress_alpha +=
+                    (prog_alpha_target - self.explorer_progress_alpha) * lerp_alpha;
+                if (self.explorer_progress_alpha - prog_alpha_target).abs() <= ICON_ANIM_SETTLE_EPS
+                {
+                    self.explorer_progress_alpha = prog_alpha_target;
+                }
+            }
+            if let Some(snap) = self.explorer_progress_target {
+                if (self.explorer_progress_value - snap.fraction).abs() > ICON_ANIM_SETTLE_EPS {
+                    self.explorer_progress_value +=
+                        (snap.fraction - self.explorer_progress_value) * lerp_alpha;
+                    if (self.explorer_progress_value - snap.fraction).abs() <= ICON_ANIM_SETTLE_EPS
+                    {
+                        self.explorer_progress_value = snap.fraction;
+                    }
+                }
+            } else if self.explorer_progress_alpha <= ICON_ANIM_SETTLE_EPS {
+                self.explorer_progress_value = 0.0;
             }
 
             // Prune `Exiting` items only after their smooth slot weight has collapsed below `0.02`.
@@ -3516,10 +3925,25 @@ impl FloatingDock {
                 DockAction::None
             }
             DockEvent::ConfigPollTick => {
-                if !defer_heavy_poll && !self.has_active_animation() {
-                    return self.poll_and_reload_config(overlay_hwnd);
+                if !defer_heavy_poll {
+                    let latest_progress = poll_explorer_transfer_progress();
+                    let progress_changed = latest_progress != self.explorer_progress_target;
+                    if progress_changed {
+                        if let Some(snap) = latest_progress {
+                            self.explorer_progress_status = snap.status;
+                            if self.explorer_progress_target.is_none()
+                                && self.explorer_progress_alpha <= ICON_ANIM_SETTLE_EPS
+                            {
+                                self.explorer_progress_value = snap.fraction;
+                            }
+                        }
+                        self.explorer_progress_target = latest_progress;
+                        if !self.has_active_animation() {
+                            let _ = self.render_current(false);
+                        }
+                    }
                 }
-                DockAction::None
+                return self.poll_and_reload_config(overlay_hwnd);
             }
             DockEvent::PreviewHoverTick => {
                 self.on_preview_hover_timer_fired();
@@ -3830,7 +4254,9 @@ impl FloatingDock {
         let win_origin_x = self.mon_rect.left;
         let win_origin_y = self.mon_rect.bottom - DOCK_WINDOW_HEIGHT_PX;
         let icon_screen_cx = win_origin_x + (icon_client_cx.round() as i32);
-        let pill_top_screen_y = win_origin_y + (self.layout.pill_rect.top.round() as i32);
+        let extra_lift_px = self.preview_magnification_lift_px();
+        let pill_top_screen_y =
+            win_origin_y + (self.layout.pill_rect.top.round() as i32) - extra_lift_px;
 
         let app_key = app.stable_key.clone();
         let specs = app.windows.clone();
@@ -3903,6 +4329,32 @@ impl FloatingDock {
         }
     }
 
+    /// Computes the dynamic upward Y-offset (in px) for the floating preview popup when
+    /// Dock magnification exceeds `50%`, preventing magnified icons from overlapping the thumbnail.
+    ///
+    /// - `magnification <= 50%`: returns `0` (keeps default preview position).
+    /// - `magnification > 50%`: derives the steady `peak_magnified_icon_top` from `icon_base_size`
+    ///   and the active magnification factor so the popup never jitters on micro mouse movement,
+    ///   lifting proportionally to the overlap plus a `10 px` clearance gap.
+    fn preview_magnification_lift_px(&self) -> i32 {
+        let mag_pct = normalize_dock_magnification(self.config.dock_magnification);
+        if mag_pct <= 50 {
+            return 0;
+        }
+        let metrics = DockMetrics::for_size(self.config.dock_size);
+        let extra_scale =
+            ((ICON_MAX_SIZE / ICON_BASE_SIZE) - 1.0) * (mag_pct as f32 / 100.0) * DOCK_MAG_GAIN_MULTIPLIER;
+        let peak_icon_h = metrics.icon_base_size * (1.0 + extra_scale);
+        let pill_top = self.layout.pill_rect.top;
+        let pill_bottom = self.layout.pill_rect.bottom;
+        let peak_icon_top = (pill_bottom - 8.0) - peak_icon_h - 4.0;
+        let default_preview_bottom = pill_top - 8.0;
+        let safe_preview_bottom = peak_icon_top - 10.0;
+        (default_preview_bottom - safe_preview_bottom)
+            .max(0.0)
+            .ceil() as i32
+    }
+
     fn is_screen_point_on_active_preview_icon(&self, pt: POINT) -> bool {
         let Some(active_key) = self.preview_popup.current_app_key() else {
             return false;
@@ -3922,9 +4374,10 @@ impl FloatingDock {
         let win_origin_y = self.mon_rect.bottom - DOCK_WINDOW_HEIGHT_PX;
         let client_x = (pt.x - win_origin_x) as f32;
         let client_y = (pt.y - win_origin_y) as f32;
+        let bridge_top = self.layout.pill_rect.top - 8.0 - (self.preview_magnification_lift_px() as f32);
         client_x >= rc.left - 4.0
             && client_x <= rc.right + 4.0
-            && client_y >= self.layout.pill_rect.top - 8.0
+            && client_y >= bridge_top
             && client_y <= (DOCK_WINDOW_HEIGHT_PX as f32) + 4.0
     }
 
@@ -5825,6 +6278,11 @@ impl FloatingDock {
             &self.status,
             &self.clock_time_utf16,
             &self.clock_date_utf16,
+            ExplorerProgressRender {
+                fraction: self.explorer_progress_value,
+                alpha: self.explorer_progress_alpha,
+                status: self.explorer_progress_status,
+            },
             wait_for_vblank,
         )
     }
@@ -6779,7 +7237,7 @@ fn query_window_aumid(hwnd: HWND) -> Option<String> {
     query_process_aumid(effective_pid)
 }
 
-/// Loads a crisp 64×64 icon for any UWP / Microsoft Store / Inbox app via
+/// Loads a crisp 256×256 icon for any UWP / Microsoft Store / Inbox app via
 /// `SHCreateItemFromParsingName("shell:AppsFolder\\<AUMID>")` -> `IShellItemImageFactory::GetImage`.
 /// Tries `SIIGBF_BIGGERSIZEOK | SIIGBF_ICONONLY` first, then retries once with `SIIGBF_BIGGERSIZEOK`
 /// alone (needed by several Windows inbox apps such as Settings and Microsoft Store).
@@ -6807,10 +7265,10 @@ fn load_aumid_icon_bitmap(
     let hbitmap = unsafe {
         image_factory
             .GetImage(
-                SIZE { cx: 64, cy: 64 },
+                SIZE { cx: 256, cy: 256 },
                 SIIGBF_BIGGERSIZEOK | SIIGBF_ICONONLY,
             )
-            .or_else(|_| image_factory.GetImage(SIZE { cx: 64, cy: 64 }, SIIGBF_BIGGERSIZEOK))
+            .or_else(|_| image_factory.GetImage(SIZE { cx: 256, cy: 256 }, SIIGBF_BIGGERSIZEOK))
     }
     .map_err(|err| format!("IShellItemImageFactory::GetImage({trimmed}) failed: {err}"))?;
 
@@ -6818,7 +7276,7 @@ fn load_aumid_icon_bitmap(
     hbitmap_to_d2d_bitmap(d2d_context, bmp_guard.0)
 }
 
-/// Loads a high-resolution 64×64 Shell icon directly from an executable or `.lnk` file path
+/// Loads a high-resolution 256×256 Shell icon directly from an executable or `.lnk` file path
 /// via `SHCreateItemFromParsingName` -> `IShellItemImageFactory::GetImage`.
 fn load_path_shell_icon_bitmap(
     d2d_context: &ID2D1DeviceContext,
@@ -6839,7 +7297,7 @@ fn load_path_shell_icon_bitmap(
 
     let hbitmap = unsafe {
         image_factory.GetImage(
-            SIZE { cx: 64, cy: 64 },
+            SIZE { cx: 256, cy: 256 },
             SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
         )
     }
@@ -6880,7 +7338,7 @@ fn hbitmap_to_d2d_bitmap(
 }
 
 /// Computes the exact macOS / GNOME Overview cosine magnification target scale
-/// (`1.0 ..= 1.0 + ((ICON_MAX_SIZE / ICON_BASE_SIZE) - 1.0) * (mag_pct / 100.0)`)
+/// (`1.0 ..= 1.0 + ((ICON_MAX_SIZE / ICON_BASE_SIZE) - 1.0) * (mag_pct / 100.0) * 2.0`)
 /// given horizontal cursor distance `|cursor_x - rest_center_x|` and discrete magnification %.
 fn compute_cosine_mag_target(cursor_x: f32, rest_center_x: f32, mag_pct: u8) -> f32 {
     let pct = normalize_dock_magnification(mag_pct);
@@ -6890,7 +7348,8 @@ fn compute_cosine_mag_target(cursor_x: f32, rest_center_x: f32, mag_pct: u8) -> 
     let dx = (cursor_x - rest_center_x).abs();
     if dx < DOCK_MAG_INFLUENCE_RADIUS {
         let factor = 0.5 * (1.0 + (std::f32::consts::PI * dx / DOCK_MAG_INFLUENCE_RADIUS).cos());
-        let max_gain = ((ICON_MAX_SIZE / ICON_BASE_SIZE) - 1.0) * (pct as f32 / 100.0);
+        let max_gain =
+            ((ICON_MAX_SIZE / ICON_BASE_SIZE) - 1.0) * (pct as f32 / 100.0) * DOCK_MAG_GAIN_MULTIPLIER;
         1.0 + max_gain * factor
     } else {
         1.0
@@ -6937,8 +7396,10 @@ fn extract_exe_hicon(exe_wide: &[u16]) -> Option<ExtractedIcon> {
 
 /// Multi-stage universal icon extractor for a running window:
 /// - Stage 1 (AUMID): handled first via `load_aumid_icon_bitmap` (and skipped here if unattached `ApplicationFrameHost`).
-/// - Stage 2 (HWND Icon Messages): `WM_GETICON` (`ICON_BIG` -> `ICON_SMALL2`) -> `GCLP_HICON`.
-/// - Stage 3 (Executable Shell Icon): `SHCreateItemFromParsingName` (64x64 `IShellItemImageFactory`) -> `SHGetFileInfoW`.
+/// - Stage 2 (Executable Shell Icon): `SHCreateItemFromParsingName` (256x256 `IShellItemImageFactory`)
+///   so HiDPI and magnified Dock icons stay crisp instead of pulling 32x32 `WM_GETICON` handles first.
+/// - Stage 3 (HWND Icon Messages): `WM_GETICON` (`ICON_BIG`) -> `GCLP_HICON` -> `WM_GETICON` (`ICON_SMALL2`).
+/// - Stage 4 (Shell Fallback): `SHGetFileInfoW` (`SHGFI_LARGEICON`).
 fn load_running_window_icon_bitmap(
     d2d_context: &ID2D1DeviceContext,
     hwnd: HWND,
@@ -6959,14 +7420,18 @@ fn load_running_window_icon_bitmap(
         String::from_utf16_lossy(&w[..end])
     });
 
-    // For File Explorer (`CabinetWClass` / `explorer.exe`), prioritize the canonical executable icon
-    // instead of the dynamic folder icon returned by `WM_GETICON`.
-    if is_file_explorer_window(hwnd, exe_wide.as_deref()) {
-        if let Some(ref path) = exe_path_str {
+    // Stage 2: Executable high-res 256x256 Shell icon (`IShellItemImageFactory`) first.
+    if let Some(ref path) = exe_path_str {
+        if extract_exe_filename_lower(path) != "applicationframehost.exe" {
             if let Ok(bmp) = load_path_shell_icon_bitmap(d2d_context, path) {
                 return Some(bmp);
             }
         }
+    }
+
+    // For File Explorer (`CabinetWClass` / `explorer.exe`), fall back to its canonical executable icon
+    // instead of the dynamic folder icon returned by `WM_GETICON`.
+    if is_file_explorer_window(hwnd, exe_wide.as_deref()) {
         if let Some(exe) = exe_wide.as_deref() {
             if let Some(icon) = extract_exe_hicon(exe) {
                 if let Ok(bmp) = hicon_to_d2d_bitmap(d2d_context, icon.hicon()) {
@@ -6976,26 +7441,24 @@ fn load_running_window_icon_bitmap(
         }
     }
 
-    // Stage 2: HWND icon messages (`WM_GETICON` -> `GCLP_HICON`), skipped for unattached host above.
+    // Stage 3: HWND icon messages (`ICON_BIG` -> `GCLP_HICON` -> `ICON_SMALL2`), skipped for unattached host above.
     if !is_app_frame_host {
-        for icon_kind in [ICON_BIG, ICON_SMALL2] {
-            let mut raw_icon: usize = 0;
-            let ok = unsafe {
-                SendMessageTimeoutW(
-                    hwnd,
-                    WM_GETICON,
-                    WPARAM(icon_kind as usize),
-                    LPARAM(0),
-                    SMTO_ABORTIFHUNG,
-                    50,
-                    Some(&mut raw_icon),
-                )
-            };
-            if ok != LRESULT(0) && raw_icon != 0 {
-                let icon = ExtractedIcon::Borrowed(HICON(raw_icon as *mut c_void));
-                if let Ok(bmp) = hicon_to_d2d_bitmap(d2d_context, icon.hicon()) {
-                    return Some(bmp);
-                }
+        let mut raw_big: usize = 0;
+        let ok_big = unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                WM_GETICON,
+                WPARAM(ICON_BIG as usize),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                50,
+                Some(&mut raw_big),
+            )
+        };
+        if ok_big != LRESULT(0) && raw_big != 0 {
+            let icon = ExtractedIcon::Borrowed(HICON(raw_big as *mut c_void));
+            if let Ok(bmp) = hicon_to_d2d_bitmap(d2d_context, icon.hicon()) {
+                return Some(bmp);
             }
         }
 
@@ -7006,14 +7469,30 @@ fn load_running_window_icon_bitmap(
                 return Some(bmp);
             }
         }
-    }
 
-    // Stage 3: Executable high-res Shell icon (`IShellItemImageFactory`) -> `SHGetFileInfoW`.
-    if let Some(ref path) = exe_path_str {
-        if extract_exe_filename_lower(path) != "applicationframehost.exe" {
-            if let Ok(bmp) = load_path_shell_icon_bitmap(d2d_context, path) {
+        let mut raw_small: usize = 0;
+        let ok_small = unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                WM_GETICON,
+                WPARAM(ICON_SMALL2 as usize),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                50,
+                Some(&mut raw_small),
+            )
+        };
+        if ok_small != LRESULT(0) && raw_small != 0 {
+            let icon = ExtractedIcon::Borrowed(HICON(raw_small as *mut c_void));
+            if let Ok(bmp) = hicon_to_d2d_bitmap(d2d_context, icon.hicon()) {
                 return Some(bmp);
             }
+        }
+    }
+
+    // Stage 4: Executable `SHGetFileInfoW` (`SHGFI_LARGEICON`) fallback.
+    if let Some(ref path) = exe_path_str {
+        if extract_exe_filename_lower(path) != "applicationframehost.exe" {
             if let Some(exe) = exe_wide.as_deref() {
                 if let Some(icon) = extract_exe_hicon(exe) {
                     if let Ok(bmp) = hicon_to_d2d_bitmap(d2d_context, icon.hicon()) {
@@ -7350,6 +7829,11 @@ unsafe extern "system" fn dock_wnd_proc(
             LRESULT(0)
         }
         other => {
+            let reload_msg = WM_LYCO_RELOAD_CONFIG.load(Ordering::Acquire);
+            if reload_msg != 0 && other == reload_msg {
+                push_dock_event(DockEvent::ConfigPollTick);
+                return LRESULT(0);
+            }
             let taskbar_created = WM_TASKBAR_CREATED.load(Ordering::Acquire);
             if taskbar_created != 0 && other == taskbar_created {
                 push_dock_event(DockEvent::TaskbarCreated);

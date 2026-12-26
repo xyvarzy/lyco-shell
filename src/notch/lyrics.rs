@@ -927,17 +927,22 @@ pub fn select_best_synced_lyrics_from_search_array(
             continue;
         }
 
-        let romaji_bonus = if is_romaji_text(&lrc) { 2.0 } else { 0.0 };
+        let romaji_bonus = if is_romaji_text(&lrc) { 0.35 } else { 0.0 };
         let (tier, score) = if duration_secs > 0 {
             if let Some(cand_dur) = extract_json_number_field(obj_str, "duration") {
                 let diff = (cand_dur - (duration_secs as f64)).abs();
-                if diff <= 12.0 {
+                // Ignore wildly mismatched versions (> 15s off) so wrong edits/live tracks don't desync.
+                if diff > 15.0 {
+                    seq_idx += 1.0;
+                    continue;
+                }
+                if diff <= 3.0 {
                     (0u8, diff - romaji_bonus)
                 } else {
                     (1u8, diff - romaji_bonus)
                 }
             } else {
-                (1u8, 10_000.0 + seq_idx - romaji_bonus)
+                (2u8, 10_000.0 + seq_idx - romaji_bonus)
             }
         } else {
             (0u8, seq_idx - romaji_bonus * 10.0)

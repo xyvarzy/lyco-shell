@@ -107,6 +107,7 @@ pub enum BatteryDisplayMode {
     #[default]
     IconAndPercent,
     Percent,
+    None,
 }
 
 /// Controls the short date format displayed on the left side of `Compact` idle mode.
@@ -116,6 +117,7 @@ pub enum CompactDateFormat {
     #[default]
     DayMonthShort,
     DayMonthNumeric,
+    None,
 }
 
 /// Auto-close behavior after opening the expanded notch via the `Ctrl + Alt + N` shortcut.
@@ -139,6 +141,8 @@ pub enum LycoPalette {
     /// Per-tab semantic aura colors (default).
     #[default]
     Default,
+    /// Disables all non-essential ambient auras (keeps album-art Media, Translate, Ask Gemini, and Timer Done).
+    Disable,
     /// Solid Red (`#EF4444`).
     Merah,
     /// Solid Yellow (`#EAB308`).
@@ -156,10 +160,15 @@ pub enum LycoPalette {
 }
 
 impl LycoPalette {
-    /// Returns `Some([r, g, b])` for solid override modes, or `None` for per-tab `Default`.
+    /// Returns `true` when non-essential ambient auras are disabled.
+    pub const fn is_disabled(self) -> bool {
+        matches!(self, Self::Disable)
+    }
+
+    /// Returns `Some([r, g, b])` for solid override modes, or `None` for per-tab `Default`/`Disable`.
     pub const fn solid_rgb(self) -> Option<[f32; 3]> {
         match self {
-            Self::Default => None,
+            Self::Default | Self::Disable => None,
             Self::Merah => Some([0xEF as f32 / 255.0, 0x44 as f32 / 255.0, 0x44 as f32 / 255.0]),
             Self::Kuning => Some([0xEA as f32 / 255.0, 0xB3 as f32 / 255.0, 0x08 as f32 / 255.0]),
             Self::Hijau => Some([0x10 as f32 / 255.0, 0xB9 as f32 / 255.0, 0x81 as f32 / 255.0]),
@@ -182,6 +191,34 @@ pub enum WhatsAppNotifPrivacy {
     SenderOnly,
     /// Show sender/group name and a 1-line message preview (truncated with ellipsis).
     Full,
+}
+
+/// Maximum character count allowed for the Home tab nickname (`[notch].home_nickname`).
+pub const HOME_NICKNAME_MAX_CHARS: usize = 10;
+
+/// Trims whitespace and clamps a Home nickname to at most [`HOME_NICKNAME_MAX_CHARS`] characters.
+pub fn sanitize_home_nickname(raw: &str) -> String {
+    raw.trim().chars().take(HOME_NICKNAME_MAX_CHARS).collect()
+}
+
+/// Dedicated language setting for Notch Home UI (`[notch].notch_language`), independent of Settings language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotchLanguage {
+    #[default]
+    En,
+    Id,
+}
+
+/// User-selectable Lycoduck Home animation mode persisted in `config.toml` (`[notch].lycoduck_mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LycoduckModeSetting {
+    #[default]
+    Auto,
+    WakeUp,
+    Productive,
+    Sleep,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -298,6 +335,15 @@ pub struct NotchConfig {
     /// Ambient aura palette (`"default"`, `"merah"`, `"kuning"`, `"hijau"`, `"biru"`, `"ungu"`, `"pink"`, `"orange"`).
     #[serde(default, rename = "lyco-palet", alias = "lyco_palet")]
     pub lyco_palet: LycoPalette,
+    /// Home tab Lycoduck animation mode (`"auto"`, `"wake_up"`, `"productive"`, `"sleep"`).
+    #[serde(default)]
+    pub lycoduck_mode: LycoduckModeSetting,
+    /// Optional Home tab greeting nickname (max 10 characters; empty string hides it).
+    #[serde(default)]
+    pub home_nickname: String,
+    /// Dedicated Notch UI language (`"en"` or `"id"`), independent from General Settings language.
+    #[serde(default)]
+    pub notch_language: NotchLanguage,
 }
 
 impl NotchConfig {
@@ -349,6 +395,9 @@ impl Default for NotchConfig {
             battery_alerts_enabled: default_battery_alerts_enabled(),
             timer_alarm_wav: None,
             lyco_palet: LycoPalette::default(),
+            lycoduck_mode: LycoduckModeSetting::default(),
+            home_nickname: String::new(),
+            notch_language: NotchLanguage::default(),
         }
     }
 }
@@ -358,6 +407,16 @@ impl NotchConfig {
     /// is always disabled regardless of the stored `show_bar_on_fullscreen` flag.
     pub const fn effective_show_bar_on_fullscreen(&self) -> bool {
         self.allow_hover_on_fullscreen && self.show_bar_on_fullscreen
+    }
+
+    /// Returns the sanitized Home nickname (trimmed, max 10 characters).
+    pub fn effective_home_nickname(&self) -> String {
+        sanitize_home_nickname(&self.home_nickname)
+    }
+
+    /// Returns `true` when the dedicated Notch language (`notch_language`) is Indonesian (`"id"`).
+    pub const fn is_indonesian(&self) -> bool {
+        matches!(self.notch_language, NotchLanguage::Id)
     }
 
     /// Returns `lyrics_offset_ms` safely clamped to `-5000..=5000` ms.

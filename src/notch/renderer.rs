@@ -1,11 +1,13 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Instant;
 
 use windows::Foundation::Numerics::{Matrix3x2, Vector2};
-use windows::Win32::Foundation::{FALSE, HWND};
+use windows::Win32::Foundation::{FALSE, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT,
     D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
@@ -17,7 +19,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_BRUSH_PROPERTIES,
     D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_DASH, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+    D2D1_INTERPOLATION_MODE_LINEAR,
     D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINE_JOIN_ROUND,
     D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
     D2D1_SWEEP_DIRECTION_CLOCKWISE, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory,
@@ -33,6 +36,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
     DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
     DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+    IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -44,18 +48,21 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
-    WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom,
+    WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
-use windows::Win32::UI::WindowsAndMessaging::DestroyIcon;
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, PostMessageW, WM_APP};
 use windows::core::{PCWSTR, w};
+
+/// Custom Win32 message posted by the background Lycoduck WebP decoder thread when a sheet is ready.
+pub const WM_APP_NOTCH_LYCODUCK_READY: u32 = WM_APP + 111;
 
 use crate::notch::activity::{ActivityRange, format_activity_duration};
 use crate::notch::chat::{ChatHit, ChatRole, ChatStatus};
 use crate::notch::config::{
-    BatteryDisplayMode, LycoPalette, NotchConfig, NotchSurfaceStyle, NotchTheme,
+    BatteryDisplayMode, CompactDateFormat, LycoPalette, NotchConfig, NotchSurfaceStyle, NotchTheme,
     WhatsAppNotifPrivacy,
 };
 use crate::notch::lyrics::LyricsStatus;
@@ -65,14 +72,15 @@ use crate::notch::providers::power::{
 };
 use crate::notch::providers::{BatterySnapshot, DecodedBitmap};
 use crate::notch::state::{
-    AskGeminiLayout, ClipboardPaneLayout, ExpandedMediaLayout, HiddenBehavior, LyricsSplitLayout,
+    AskGeminiLayout, ClipboardPaneLayout, ExpandedMediaLayout, HiddenBehavior, HomeCardHit,
+    HomePaneLayout, LycoduckMode, LyricsSplitLayout,
     MediaButton, NotchMode, NotchSlide, NotchState, NotepadPaneLayout, PillRect,
     SCREEN_TIME_ICON_SIZES_DIP, SPOTLIGHT_INPUT_HEIGHT_DIP, SPOTLIGHT_MAX_VISIBLE_ROWS,
     SPOTLIGHT_RESULTS_PAD_DIP, SPOTLIGHT_ROW_HEIGHT_DIP, ScreenTimePaneLayout,
     SlideNavHit, SlideNavLayout, TIMER_ADJUST_DELTAS_SECS, TIMER_PRESETS_SECS,
     TOP_STATUS_STRIP_HEIGHT_DIP, TOP_STATUS_STRIP_TOP_PAD_DIP, TasksPaneLayout, TimerHit, TimerPaneLayout, TranslatePaneLayout, URGENCY_PEEK_MAX_ROWS,
     URGENCY_PEEK_WIDTH_DIP, UrgencyPeekHit, UrgencyPeekLayout, WHATSAPP_TOAST_BREATH_CYCLE_SECS,
-    compute_seek_ratio, ease_out_cubic, format_duration_ms,
+    compute_seek_ratio, current_local_lycoduck_mode, ease_out_cubic, format_duration_ms,
 };
 use crate::notch::tasks::{
     CalendarViewMode, TASK_COLOR_PALETTE, UrgencyPhase, format_ymd, month_label, parse_hex_rgb,
@@ -151,6 +159,7 @@ struct CachedTextFormats {
     lyric_active: IDWriteTextFormat,
     lyric_dim: IDWriteTextFormat,
     lyric_single: IDWriteTextFormat,
+    lyric_single_marquee: IDWriteTextFormat,
     lyric_status: IDWriteTextFormat,
     spotlight_query: IDWriteTextFormat,
     spotlight_title: IDWriteTextFormat,
@@ -165,19 +174,146 @@ struct CachedTextFormats {
     chat_input: IDWriteTextFormat,
     screen_time_total: IDWriteTextFormat,
     screen_time_dur: IDWriteTextFormat,
+    home_greeting: IDWriteTextFormat,
+    home_nickname: IDWriteTextFormat,
+    home_clock: IDWriteTextFormat,
+    home_weekday: IDWriteTextFormat,
+    home_day_month: IDWriteTextFormat,
+    home_question: IDWriteTextFormat,
+    home_card_badge: IDWriteTextFormat,
+}
+
+/// Embedded transparent 2D grid WebP Lycoduck sprite sheets (16 cols, 256×256 per frame).
+const EMBEDDED_LYCODUCK_MORNING_WEBP: &[u8] =
+    include_bytes!("../../assets/animation/morning_sheet.webp");
+const EMBEDDED_LYCODUCK_AFTERNOON_WEBP: &[u8] =
+    include_bytes!("../../assets/animation/afternoon_sheet.webp");
+const EMBEDDED_LYCODUCK_EVENING_WEBP: &[u8] =
+    include_bytes!("../../assets/animation/evening_sheet.webp");
+
+/// Embedded static Lycoduck PNG fallback used if all WebP sheets fail to decode.
+const EMBEDDED_LYCODUCK_PNG: &[u8] = include_bytes!("../../assets/icons/icon.png");
+
+/// Fixed cell dimension (px) and playback rate (24 fps) for the 2D Lycoduck WebP sprite grids.
+const LYCODUCK_GRID_FRAME_SIZE: u32 = 256;
+const LYCODUCK_GRID_COLS: u32 = 16;
+const LYCODUCK_PLAYBACK_FPS: f32 = 24.0;
+
+struct LycoduckSpriteGrid {
+    bitmap: ID2D1Bitmap1,
+    cols: u32,
+    total_frames: usize,
+    frame_size: u32,
+    /// Tight union non-transparent bounding box across all frames inside `[0..frame_size)`
+    /// so transparent margins are cropped without ever clipping the jump peak or feet.
+    crop_x: u32,
+    crop_y: u32,
+    crop_w: u32,
+    crop_h: u32,
+}
+
+struct LycoduckStaticBitmap {
+    bitmap: ID2D1Bitmap1,
+    width: u32,
+    height: u32,
+}
+
+/// CPU-decoded premultiplied-BGRA WebP sprite grid produced on a background thread
+/// so the UI/render thread never blocks on WebP decompression.
+struct DecodedWebpSheet {
+    mode: LycoduckMode,
+    bgra: Vec<u8>,
+    width: u32,
+    height: u32,
+    cols: u32,
+    total_frames: usize,
+    frame_size: u32,
+    crop_x: u32,
+    crop_y: u32,
+    crop_w: u32,
+    crop_h: u32,
+}
+
+/// Cached GPU assets for all 3 Lycoduck WebP modes (`WakeUp`, `Productive`, `Sleep`) + static fallback.
+struct LycoduckAsset {
+    sheets: [Option<LycoduckSpriteGrid>; 3],
+    static_fallback: Option<LycoduckStaticBitmap>,
+}
+
+impl LycoduckAsset {
+    fn is_animated(&self) -> bool {
+        self.sheets
+            .iter()
+            .flatten()
+            .any(|grid| grid.total_frames > 1)
+    }
+
+    /// Computes `(bitmap, optional_source_rect, frame_width, frame_height)` for `mode`
+    /// from wall-clock `start_time.elapsed()` at 24 fps, with safe cross-sheet and static fallbacks.
+    fn frame_at(
+        &self,
+        mode: LycoduckMode,
+        start_time: Instant,
+    ) -> Option<(&ID2D1Bitmap1, Option<D2D_RECT_F>, u32, u32)> {
+        let grid = self.sheets[mode.index()]
+            .as_ref()
+            .or_else(|| self.sheets.iter().flatten().next());
+        if let Some(g) = grid {
+            if g.total_frames > 0 && g.cols > 0 && g.frame_size > 0 {
+                let frame_idx =
+                    ((start_time.elapsed().as_secs_f32() * LYCODUCK_PLAYBACK_FPS) as usize)
+                        % g.total_frames;
+                let col = (frame_idx as u32) % g.cols;
+                let row = (frame_idx as u32) / g.cols;
+                let left = col
+                    .saturating_mul(g.frame_size)
+                    .saturating_add(g.crop_x) as f32;
+                let top = row
+                    .saturating_mul(g.frame_size)
+                    .saturating_add(g.crop_y) as f32;
+                let src_rect = D2D_RECT_F {
+                    left,
+                    top,
+                    right: left + g.crop_w as f32,
+                    bottom: top + g.crop_h as f32,
+                };
+                return Some((&g.bitmap, Some(src_rect), g.crop_w, g.crop_h));
+            }
+        }
+        self.static_fallback
+            .as_ref()
+            .map(|s| (&s.bitmap, None, s.width, s.height))
+    }
 }
 
 /// Isolated Direct2D / DirectWrite / DXGI / DirectComposition render stack dedicated to `lyco-notch`.
 ///
 /// Field declaration order enforces safe RAII teardown before `gpu` is released.
+/// Cached DirectWrite layout for the Notepad slide, rebuilt only when text/width/DPI changes.
+struct CachedNotepadLayout {
+    revision: u64,
+    width_px: u32,
+    scale_bits: u32,
+    layout: IDWriteTextLayout,
+}
+
 pub struct NotchRenderer {
     palette: NotchPalette,
     cached_art: Option<CachedAlbumArt>,
     cached_art_revision: u64,
+    lycoduck_asset: Option<LycoduckAsset>,
+    lycoduck_worker_started: bool,
+    lycoduck_decode_rx: Option<Receiver<DecodedWebpSheet>>,
+    notify_hwnd_raw: isize,
     spotlight_icons: HashMap<String, Option<ID2D1Bitmap1>>,
     activity_icons: HashMap<String, Option<ID2D1Bitmap1>>,
     chat_action_hits: std::cell::RefCell<Vec<(ChatHit, PillRect)>>,
     chat_max_scroll_px: std::cell::Cell<f32>,
+    notepad_layout_cache: std::cell::RefCell<Option<CachedNotepadLayout>>,
+    notepad_last_scroll_y: std::cell::Cell<f32>,
+    notepad_max_scroll_y: std::cell::Cell<f32>,
+    translate_input_max_scroll_px: std::cell::Cell<f32>,
+    translate_output_max_scroll_px: std::cell::Cell<f32>,
     wic_factory: Option<IWICImagingFactory>,
     text_formats: Option<CachedTextFormats>,
     dwrite_factory: IDWriteFactory,
@@ -194,6 +330,12 @@ pub struct NotchRenderer {
     gpu: Rc<SharedGpuContext>,
     width_px: u32,
     height_px: u32,
+}
+
+/// Lightweight UI string selector driven by `[notch].notch_language` (`En` vs `Id`).
+#[inline]
+const fn tr(is_id: bool, en: &'static str, id: &'static str) -> &'static str {
+    if is_id { id } else { en }
 }
 
 impl NotchRenderer {
@@ -331,14 +473,23 @@ impl NotchRenderer {
             unsafe { ID2D1Factory::CreateStrokeStyle(&gpu.d2d_factory, &dash_stroke_props, None) }
                 .ok();
 
-        Ok(Self {
+        let mut this = Self {
             palette: NotchPalette::from(NotchTheme::Dark, false),
             cached_art: None,
             cached_art_revision: 0,
+            lycoduck_asset: None,
+            lycoduck_worker_started: false,
+            lycoduck_decode_rx: None,
+            notify_hwnd_raw: hwnd.0 as isize,
             spotlight_icons: HashMap::new(),
             activity_icons: HashMap::new(),
             chat_action_hits: std::cell::RefCell::new(Vec::new()),
             chat_max_scroll_px: std::cell::Cell::new(0.0),
+            notepad_layout_cache: std::cell::RefCell::new(None),
+            notepad_last_scroll_y: std::cell::Cell::new(0.0),
+            notepad_max_scroll_y: std::cell::Cell::new(0.0),
+            translate_input_max_scroll_px: std::cell::Cell::new(0.0),
+            translate_output_max_scroll_px: std::cell::Cell::new(0.0),
             wic_factory,
             text_formats: None,
             dwrite_factory,
@@ -355,7 +506,10 @@ impl NotchRenderer {
             gpu,
             width_px: safe_w,
             height_px: safe_h,
-        })
+        };
+        // Eagerly kick off background WebP decoding at startup so Home shows animation immediately.
+        this.ensure_lycoduck_asset(current_local_lycoduck_mode());
+        Ok(this)
     }
 
     pub fn canvas_size_px(&self) -> (u32, u32) {
@@ -448,6 +602,13 @@ impl NotchRenderer {
         cfg: &NotchConfig,
         dpi_scale: f32,
     ) -> Result<(), String> {
+        let profile_notes = state.mode == NotchMode::MediaExpanded
+            && state.active_slide == NotchSlide::Notepad;
+        let t_render_start = if profile_notes {
+            Some(Instant::now())
+        } else {
+            None
+        };
         let effective_theme = cfg.effective_theme();
         self.palette = NotchPalette::from(effective_theme, cfg.effective_frosted());
         if cfg.surface_style == NotchSurfaceStyle::Pitch {
@@ -462,6 +623,9 @@ impl NotchRenderer {
         self.sync_album_art_cache(state);
         self.sync_spotlight_icons(state);
         self.sync_activity_icons(state);
+        if state.is_home_visible() {
+            self.ensure_lycoduck_asset(state.active_lycoduck_mode());
+        }
         self.ensure_text_formats(scale);
 
         let opacity = state.opacity.value.clamp(0.0, 1.0);
@@ -509,15 +673,10 @@ impl NotchRenderer {
 
                 let stroke_px = (1.0 * scale).max(1.0);
                 let bottom_r_px = state.corner_radius.value.max(2.0) * scale;
-                let force_flush_wa = state.whatsapp_toast_from_hidden
-                    && matches!(state.mode, NotchMode::WhatsAppToast | NotchMode::Hidden);
-                let use_detached_pill = !force_flush_wa
-                    && ((cfg.floating_pill && !state.is_maximized_topbar)
-                        || matches!(state.mode, NotchMode::Spotlight | NotchMode::AskGemini)
-                        || state.offset_y.value > 0.5);
-                if use_detached_pill {
-                    // Detached Dynamic Island-style 4-corner rounded pill (`height * 0.5` in Compact,
-                    // smoothly animating to `~23 * dpi_scale` when expanded).
+                let hanging_t = smoothstep(safe_clamp_f32(state.hanging_progress, 0.0, 1.0));
+                if hanging_t <= 0.001 {
+                    // Fully detached Dynamic Island-style 4-corner rounded pill (`height * 0.5` in
+                    // Compact, smoothly animating to `~23 * dpi_scale` when expanded).
                     let pill_r = bottom_r_px
                         .min(pill.height() * 0.5)
                         .min(pill.width() * 0.5);
@@ -571,12 +730,13 @@ impl NotchRenderer {
                             None,
                         );
                     }
-                } else if let Ok((fill_geo, border_geo)) =
-                    self.build_notch_geometries(pill, scale, bottom_r_px, stroke_px)
+                } else if let Ok((fill_geo, border_geo, ear_r)) =
+                    self.build_notch_geometries(pill, scale, bottom_r_px, stroke_px, hanging_t)
                 {
-                    // Docked notch: fill the whole silhouette (pill + concave ears) in ONE call with a
-                    // single uniform alpha so ears match the body. Solid styles use full alpha; Acrylic
-                    // keeps the palette's translucent alpha so the desktop shows through.
+                    // Hanging or morphing notch: fill the unified silhouette (body + concave ears)
+                    // in ONE call with a single uniform alpha, then clip ALL inner contents & auras
+                    // to `fill_geo` with `contentBounds` extended across both ears so ambient glows
+                    // flow seamlessly to the outer ear tips without any vertical cutoff seam.
                     let docked_alpha = if cfg.effective_frosted() {
                         self.palette.background.a * body_opacity
                     } else {
@@ -590,12 +750,13 @@ impl NotchRenderer {
                         self.d2d_ctx.FillGeometry(&fill_geo, &self.fill_brush, None);
                     }
 
-                    // Clip inner media contents cleanly to the animated notch silhouette.
+                    // Clip inner media contents & auras cleanly to the unified notch+ears silhouette.
+                    let ear_pad = if ear_r > 0.0 { ear_r + 1.0 } else { 0.0 };
                     let layer_params = D2D1_LAYER_PARAMETERS1 {
                         contentBounds: D2D_RECT_F {
-                            left: pill.left,
+                            left: pill.left - ear_pad,
                             top: pill.top,
-                            right: pill.right,
+                            right: pill.right + ear_pad,
                             bottom: pill.bottom,
                         },
                         geometricMask: std::mem::ManuallyDrop::new(Some(fill_geo.clone().into())),
@@ -654,10 +815,17 @@ impl NotchRenderer {
             }
         }
 
+        let t_end_draw_start = t_render_start.map(|_| Instant::now());
         unsafe { self.d2d_ctx.EndDraw(None, None) }
             .map_err(|err| format!("ID2D1DeviceContext::EndDraw failed: {err}"))?;
+        let end_draw_ms = t_end_draw_start.map(|t| t.elapsed().as_secs_f64() * 1000.0);
 
-        let hr = unsafe { self.swap_chain.Present(1, DXGI_PRESENT(0)) };
+        let t_present_start = t_render_start.map(|_| Instant::now());
+        // DirectComposition (`CreateSwapChainForComposition`) already synchronizes
+        // composition to DWM VSync upon `dcomp_device.Commit()`. Using `SyncInterval = 0`
+        // prevents blocking the Win32 UI thread for 16.7 ms on every keystroke/edit.
+        let hr = unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) };
+        let present_ms = t_present_start.map(|t| t.elapsed().as_secs_f64() * 1000.0);
         if hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET {
             return Err(format!("DXGI device lost during Present: {hr:?}"));
         }
@@ -665,8 +833,26 @@ impl NotchRenderer {
             return Err(format!("IDXGISwapChain1::Present failed: {hr:?}"));
         }
 
+        let t_commit_start = t_render_start.map(|_| Instant::now());
         unsafe { self.gpu.dcomp_device.Commit() }
             .map_err(|err| format!("IDCompositionDevice::Commit failed: {err}"))?;
+        if let Some(t0) = t_render_start {
+            let commit_ms = t_commit_start
+                .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+                .unwrap_or(0.0);
+            let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let ed = end_draw_ms.unwrap_or(0.0);
+            let pr = present_ms.unwrap_or(0.0);
+            let draw_ms = (total_ms - ed - pr - commit_ms).max(0.0);
+            tracing::debug!(
+                draw_ms = format_args!("{draw_ms:.3}"),
+                end_draw_ms = format_args!("{ed:.3}"),
+                present_ms = format_args!("{pr:.3}"),
+                commit_ms = format_args!("{commit_ms:.3}"),
+                total_ms = format_args!("{total_ms:.3}"),
+                "notch notes render profile"
+            );
+        }
 
         Ok(())
     }
@@ -819,23 +1005,26 @@ impl NotchRenderer {
             DWRITE_FONT_WEIGHT_MEDIUM,
             DWRITE_TEXT_ALIGNMENT_TRAILING,
         );
-        let lyric_active_opt = create_trimmed_text_format(
+        let lyric_active_opt = create_wrapped_trimmed_text_format(
             &self.dwrite_factory,
-            16.5 * dpi_scale,
+            15.2 * dpi_scale,
             DWRITE_FONT_WEIGHT_BOLD,
-            false,
         );
-        let lyric_dim_opt = create_trimmed_text_format(
+        let lyric_dim_opt = create_wrapped_trimmed_text_format(
             &self.dwrite_factory,
-            12.5 * dpi_scale,
+            12.0 * dpi_scale,
             DWRITE_FONT_WEIGHT_NORMAL,
-            false,
         );
         let lyric_single_opt = create_trimmed_text_format(
             &self.dwrite_factory,
             13.0 * dpi_scale,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             true,
+        );
+        let lyric_single_marquee_opt = create_untrimmed_single_line_text_format(
+            &self.dwrite_factory,
+            13.0 * dpi_scale,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
         );
         let lyric_status_opt = create_trimmed_text_format(
             &self.dwrite_factory,
@@ -919,6 +1108,48 @@ impl NotchRenderer {
             DWRITE_FONT_WEIGHT_MEDIUM,
             DWRITE_TEXT_ALIGNMENT_TRAILING,
         );
+        let home_greeting_opt = create_trimmed_text_format(
+            &self.dwrite_factory,
+            15.5 * dpi_scale,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            false,
+        );
+        let home_nickname_opt = create_trimmed_text_format(
+            &self.dwrite_factory,
+            15.5 * dpi_scale,
+            DWRITE_FONT_WEIGHT_BOLD,
+            false,
+        );
+        let home_clock_opt = create_trimmed_text_format(
+            &self.dwrite_factory,
+            42.0 * dpi_scale,
+            DWRITE_FONT_WEIGHT_BOLD,
+            false,
+        );
+        let home_weekday_opt = create_trimmed_text_format(
+            &self.dwrite_factory,
+            16.5 * dpi_scale,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            false,
+        );
+        let home_day_month_opt = create_trimmed_text_format(
+            &self.dwrite_factory,
+            14.2 * dpi_scale,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            false,
+        );
+        let home_question_opt = create_trimmed_text_format(
+            &self.dwrite_factory,
+            11.6 * dpi_scale,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            false,
+        );
+        let home_card_badge_opt = create_trimmed_text_format(
+            &self.dwrite_factory,
+            10.5 * dpi_scale,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            false,
+        );
 
         if let (
             Some(title),
@@ -937,6 +1168,7 @@ impl NotchRenderer {
             Some(lyric_active),
             Some(lyric_dim),
             Some(lyric_single),
+            Some(lyric_single_marquee),
             Some(lyric_status),
             Some(spotlight_query),
             Some(spotlight_title),
@@ -951,6 +1183,13 @@ impl NotchRenderer {
             Some(chat_input),
             Some(screen_time_total),
             Some(screen_time_dur),
+            Some(home_greeting),
+            Some(home_nickname),
+            Some(home_clock),
+            Some(home_weekday),
+            Some(home_day_month),
+            Some(home_question),
+            Some(home_card_badge),
         ) = (
             title_opt,
             artist_opt,
@@ -968,6 +1207,7 @@ impl NotchRenderer {
             lyric_active_opt,
             lyric_dim_opt,
             lyric_single_opt,
+            lyric_single_marquee_opt,
             lyric_status_opt,
             spotlight_query_opt,
             spotlight_title_opt,
@@ -982,6 +1222,13 @@ impl NotchRenderer {
             chat_input_opt,
             screen_time_total_opt,
             screen_time_dur_opt,
+            home_greeting_opt,
+            home_nickname_opt,
+            home_clock_opt,
+            home_weekday_opt,
+            home_day_month_opt,
+            home_question_opt,
+            home_card_badge_opt,
         ) {
             self.text_formats = Some(CachedTextFormats {
                 dpi_scale_bits: bits,
@@ -1001,6 +1248,7 @@ impl NotchRenderer {
                 lyric_active,
                 lyric_dim,
                 lyric_single,
+                lyric_single_marquee,
                 lyric_status,
                 spotlight_query,
                 spotlight_title,
@@ -1015,8 +1263,267 @@ impl NotchRenderer {
                 chat_input,
                 screen_time_total,
                 screen_time_dur,
+                home_greeting,
+                home_nickname,
+                home_clock,
+                home_weekday,
+                home_day_month,
+                home_question,
+                home_card_badge,
             });
         }
+    }
+
+    /// Returns `true` when an animated multi-frame Lycoduck GIF is loaded and ready to tick.
+    pub fn has_animated_lycoduck(&self) -> bool {
+        self.lycoduck_asset
+            .as_ref()
+            .is_some_and(LycoduckAsset::is_animated)
+    }
+
+    /// Returns `true` while the background WebP decode thread is still delivering sheets.
+    pub fn is_lycoduck_decoding(&self) -> bool {
+        self.lycoduck_decode_rx.is_some()
+    }
+
+    /// Non-blocking Lycoduck asset manager:
+    /// 1. Loads the lightweight static `assets/icons/icon.png` placeholder immediately once (<2 ms)
+    ///    so the Home tab opens instantaneously with zero freeze.
+    /// 2. Spawns a single background thread (`lycoduck-webp-decode`) once to decode the 3 WebP
+    ///    sprite sheets in active-mode-first order (`active_mode` first, then the remaining two).
+    /// 3. Polls the channel non-blockingly (`try_recv`) and uploads at most 1 decoded sheet per
+    ///    frame to a Direct2D GPU bitmap cache.
+    pub fn ensure_lycoduck_asset(&mut self, active_mode: LycoduckMode) {
+        // 1. Upload at most 1 newly decoded WebP sheet per tick so GPU upload never hitches.
+        if let Some(ref rx) = self.lycoduck_decode_rx {
+            match rx.try_recv() {
+                Ok(decoded) => {
+                    if let Some(grid) = self.upload_decoded_webp_sheet(&decoded) {
+                        tracing::info!(
+                            mode = ?decoded.mode,
+                            cols = grid.cols,
+                            frames = grid.total_frames,
+                            "Uploaded background-decoded WebP Lycoduck sprite grid to GPU"
+                        );
+                        let cache = self.lycoduck_asset.get_or_insert_with(|| LycoduckAsset {
+                            sheets: [None, None, None],
+                            static_fallback: None,
+                        });
+                        cache.sheets[decoded.mode.index()] = Some(grid);
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.lycoduck_decode_rx = None;
+                }
+            }
+        }
+
+        if self.lycoduck_worker_started {
+            return;
+        }
+        self.lycoduck_worker_started = true;
+
+        // 2. Load lightweight static placeholder immediately so UI is 100% responsive while decoding.
+        let static_fallback = lycoduck_static_candidates()
+            .into_iter()
+            .filter(|p| p.is_file())
+            .find_map(|p| {
+                std::fs::read(&p)
+                    .ok()
+                    .and_then(|b| self.decode_lycoduck_static_png(&b))
+            })
+            .or_else(|| self.decode_lycoduck_static_png(EMBEDDED_LYCODUCK_PNG));
+
+        self.lycoduck_asset = Some(LycoduckAsset {
+            sheets: [None, None, None],
+            static_fallback,
+        });
+
+        // 3. Spawn background thread prioritizing `active_mode` first, then the other two modes.
+        let mut order = Vec::with_capacity(3);
+        order.push(active_mode);
+        for mode in LycoduckMode::ALL {
+            if mode != active_mode {
+                order.push(mode);
+            }
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let notify_hwnd_raw = self.notify_hwnd_raw;
+        match std::thread::Builder::new()
+            .name("lycoduck-webp-decode".to_owned())
+            .spawn(move || {
+                for mode in order {
+                    let (rel_path, embedded_bytes): (&str, &'static [u8]) = match mode {
+                        LycoduckMode::WakeUp => (
+                            "assets/animation/morning_sheet.webp",
+                            EMBEDDED_LYCODUCK_MORNING_WEBP,
+                        ),
+                        LycoduckMode::Productive => (
+                            "assets/animation/afternoon_sheet.webp",
+                            EMBEDDED_LYCODUCK_AFTERNOON_WEBP,
+                        ),
+                        LycoduckMode::Sleep => (
+                            "assets/animation/evening_sheet.webp",
+                            EMBEDDED_LYCODUCK_EVENING_WEBP,
+                        ),
+                    };
+
+                    let mut decoded = None;
+                    for candidate in lycoduck_rel_candidates(rel_path) {
+                        if !candidate.is_file() {
+                            continue;
+                        }
+                        match std::fs::read(&candidate) {
+                            Ok(bytes) => {
+                                if let Some(sheet) = decode_webp_sheet_cpu(mode, &bytes) {
+                                    tracing::info!(
+                                        mode = ?mode,
+                                        path = %candidate.display(),
+                                        cols = sheet.cols,
+                                        frames = sheet.total_frames,
+                                        "Decoded WebP Lycoduck sprite sheet from disk"
+                                    );
+                                    decoded = Some(sheet);
+                                    break;
+                                } else {
+                                    tracing::warn!(
+                                        mode = ?mode,
+                                        path = %candidate.display(),
+                                        "Disk WebP Lycoduck file failed to decode; trying next candidate"
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    mode = ?mode,
+                                    path = %candidate.display(),
+                                    error = %err,
+                                    "Could not read disk WebP Lycoduck file"
+                                );
+                            }
+                        }
+                    }
+                    if decoded.is_none() {
+                        decoded = decode_webp_sheet_cpu(mode, embedded_bytes);
+                        if decoded.is_some() {
+                            tracing::info!(
+                                mode = ?mode,
+                                "Decoded embedded WebP Lycoduck sprite sheet"
+                            );
+                        }
+                    }
+                    if let Some(sheet) = decoded {
+                        if tx.send(sheet).is_err() {
+                            break;
+                        }
+                        if notify_hwnd_raw != 0 {
+                            let _ = unsafe {
+                                PostMessageW(
+                                    Some(HWND(notify_hwnd_raw as *mut c_void)),
+                                    WM_APP_NOTCH_LYCODUCK_READY,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                )
+                            };
+                        }
+                    } else {
+                        tracing::warn!(
+                            mode = ?mode,
+                            rel_path,
+                            "All WebP decode attempts failed for Lycoduck mode; falling back"
+                        );
+                    }
+                }
+            }) {
+            Ok(_) => {
+                self.lycoduck_decode_rx = Some(rx);
+            }
+            Err(err) => {
+                tracing::warn!("Could not spawn Lycoduck WebP decoder thread: {err}");
+            }
+        }
+    }
+
+    /// Uploads a background-decoded premultiplied-BGRA WebP sprite sheet to a Direct2D GPU bitmap.
+    fn upload_decoded_webp_sheet(&self, decoded: &DecodedWebpSheet) -> Option<LycoduckSpriteGrid> {
+        let stride = decoded.width.checked_mul(4)?;
+        let expected_len = (stride as usize).checked_mul(decoded.height as usize)?;
+        if decoded.bgra.len() < expected_len {
+            return None;
+        }
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+            ..Default::default()
+        };
+        let bitmap = unsafe {
+            self.d2d_ctx.CreateBitmap(
+                D2D_SIZE_U {
+                    width: decoded.width,
+                    height: decoded.height,
+                },
+                Some(decoded.bgra.as_ptr() as *const c_void),
+                stride,
+                &props,
+            )
+        }
+        .ok()?;
+        Some(LycoduckSpriteGrid {
+            bitmap,
+            cols: decoded.cols,
+            total_frames: decoded.total_frames,
+            frame_size: decoded.frame_size,
+            crop_x: decoded.crop_x,
+            crop_y: decoded.crop_y,
+            crop_w: decoded.crop_w,
+            crop_h: decoded.crop_h,
+        })
+    }
+
+    /// Decodes a static PNG fallback (`assets/icons/icon.png`) once into a cached Direct2D bitmap.
+    fn decode_lycoduck_static_png(&self, bytes: &[u8]) -> Option<LycoduckStaticBitmap> {
+        if bytes.is_empty() {
+            return None;
+        }
+        let wic = self.wic_factory.as_ref()?;
+        let stream = unsafe { wic.CreateStream() }.ok()?;
+        unsafe { stream.InitializeFromMemory(bytes) }.ok()?;
+        let decoder = unsafe {
+            wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
+        }
+        .ok()?;
+        let frame = unsafe { decoder.GetFrame(0) }.ok()?;
+        let converter = unsafe { wic.CreateFormatConverter() }.ok()?;
+        unsafe {
+            converter.Initialize(
+                &frame,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+        }
+        .ok()?;
+        let mut w = 0u32;
+        let mut h = 0u32;
+        unsafe { converter.GetSize(&mut w, &mut h) }.ok()?;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let bitmap = unsafe { self.d2d_ctx.CreateBitmapFromWicBitmap(&converter, None) }.ok()?;
+        Some(LycoduckStaticBitmap {
+            bitmap,
+            width: w,
+            height: h,
+        })
     }
 
     fn draw_peek_handle(&self, pill: PillRect, scale: f32, alpha: f32) {
@@ -1068,10 +1575,11 @@ impl NotchRenderer {
     ) {
         // Smooth Ask Gemini enter/exit cross-fade + vertical glide (`dy`):
         // - Single unified `ease_out_cubic` curve driven by linear `ask_gemini_progress`.
-        // - Content & blue aura wait until pill dimensions have begun transitioning so
-        //   the input bar never snaps or renders squeezed at compact/starting size.
+        // - On exit (`mode != AskGemini`), Ask Gemini fades out cleanly in `1.0 -> 0.50` before the
+        //   destination Notch/Compact content fades in during `0.50 -> 0.0`, preventing overlap.
         if state.mode == NotchMode::AskGemini || state.ask_gemini_progress > 0.004 {
             let raw_t = safe_clamp_f32(state.ask_gemini_progress, 0.0, 1.0);
+            let entering = state.mode == NotchMode::AskGemini;
             let ask_t = ease_out_cubic(raw_t);
             let compact_h = cfg.compact_height * scale;
 
@@ -1079,9 +1587,13 @@ impl NotchRenderer {
                 let cross_with_expanded = matches!(
                     state.mode,
                     NotchMode::MediaExpanded | NotchMode::LyricsSplit
-                ) || (state.mode == NotchMode::AskGemini && state.ask_gemini_from_expanded);
+                ) || (entering && state.ask_gemini_from_expanded);
+                let other_fade = if entering {
+                    ease_out_cubic((1.0 - raw_t / 0.42).clamp(0.0, 1.0))
+                } else {
+                    ease_out_cubic(((0.50 - raw_t) / 0.50).clamp(0.0, 1.0))
+                };
                 if cross_with_expanded {
-                    let other_fade = ease_out_cubic((1.0 - raw_t / 0.42).clamp(0.0, 1.0));
                     let other_alpha = opacity * other_fade;
                     if other_alpha > 0.01 {
                         self.draw_expanded_media(state, cfg, pill, scale, other_alpha);
@@ -1090,11 +1602,10 @@ impl NotchRenderer {
                     let compact_vis =
                         ((pill.height() - 16.0 * scale) / (compact_h - 16.0 * scale).max(1.0))
                             .clamp(0.0, 1.0);
-                    let c_fade = ease_out_cubic((1.0 - raw_t / 0.42).clamp(0.0, 1.0));
-                    let c_alpha = opacity * compact_vis * c_fade;
+                    let c_alpha = opacity * compact_vis * other_fade;
                     if c_alpha > 0.01 {
                         if state.mode == NotchMode::LyricsSingle {
-                            self.draw_lyrics_single(state, pill, scale, c_alpha);
+                            self.draw_lyrics_single(state, cfg.is_indonesian(), pill, scale, c_alpha);
                         } else {
                             self.draw_compact_contents(state, cfg, pill, scale, c_alpha);
                         }
@@ -1113,10 +1624,14 @@ impl NotchRenderer {
             .clamp(0.0, 1.0);
             let geom_ready = ease_out_cubic(w_ready.min(h_ready));
 
-            let time_fade = ease_out_cubic(((raw_t - 0.16) / 0.84).clamp(0.0, 1.0));
+            let time_fade = if entering {
+                ease_out_cubic(((raw_t - 0.16) / 0.84).clamp(0.0, 1.0))
+            } else {
+                ease_out_cubic(((raw_t - 0.50) / 0.50).clamp(0.0, 1.0))
+            };
             let chat_alpha = opacity * time_fade * geom_ready;
             if chat_alpha > 0.01 {
-                // Blue ambient aura fades in smoothly anchored to the pill bottom (no vertical jump).
+                // Blue ambient aura fades in/out smoothly anchored to the pill bottom (no jump).
                 self.draw_ask_gemini_ambient_glow(cfg, pill, scale, chat_alpha);
 
                 let dy = -(1.0 - ask_t) * 8.0 * scale;
@@ -1150,28 +1665,101 @@ impl NotchRenderer {
             return;
         }
 
-        if state.mode == NotchMode::Spotlight {
-            let morph_t = safe_clamp_f32(
-                (pill.width() - cfg.compact_width * scale) / (160.0 * scale).max(1.0),
-                0.0,
-                1.0,
-            );
-            let spotlight_alpha = opacity * smoothstep(morph_t);
+        // Smooth Spotlight enter/exit cross-fade + vertical glide (`dy`):
+        // Mirrors Ask Gemini's non-overlapping `ease_out_cubic` handoff so returning to an
+        // expanded Notch tab or Compact/Hidden pill never cuts or overlaps content.
+        if state.mode == NotchMode::Spotlight || state.spotlight_progress > 0.004 {
+            let raw_t = safe_clamp_f32(state.spotlight_progress, 0.0, 1.0);
+            let entering = state.mode == NotchMode::Spotlight;
+            let spot_t = ease_out_cubic(raw_t);
+            let compact_h = cfg.compact_height * scale;
+
+            if spot_t < 0.995 {
+                let other_fade = if entering {
+                    ease_out_cubic((1.0 - raw_t / 0.42).clamp(0.0, 1.0))
+                } else {
+                    ease_out_cubic(((0.50 - raw_t) / 0.50).clamp(0.0, 1.0))
+                };
+                if matches!(
+                    state.mode,
+                    NotchMode::MediaExpanded | NotchMode::LyricsSplit
+                ) {
+                    let other_alpha = opacity * other_fade;
+                    if other_alpha > 0.01 {
+                        self.draw_expanded_media(state, cfg, pill, scale, other_alpha);
+                    }
+                } else if matches!(state.mode, NotchMode::Compact | NotchMode::LyricsSingle) {
+                    let compact_vis =
+                        ((pill.height() - 16.0 * scale) / (compact_h - 16.0 * scale).max(1.0))
+                            .clamp(0.0, 1.0);
+                    let c_alpha = opacity * compact_vis * other_fade;
+                    if c_alpha > 0.01 {
+                        if state.mode == NotchMode::LyricsSingle {
+                            self.draw_lyrics_single(state, cfg.is_indonesian(), pill, scale, c_alpha);
+                        } else {
+                            self.draw_compact_contents(state, cfg, pill, scale, c_alpha);
+                        }
+                    }
+                }
+            }
+
+            let target_w_px = cfg.spotlight_width * scale;
+            let w_ready = ((pill.width() - target_w_px * 0.50) / (target_w_px * 0.30).max(1.0))
+                .clamp(0.0, 1.0);
+            let h_ready = ((pill.height() - SPOTLIGHT_INPUT_HEIGHT_DIP * scale * 0.65)
+                / (SPOTLIGHT_INPUT_HEIGHT_DIP * scale * 0.35).max(1.0))
+            .clamp(0.0, 1.0);
+            let geom_ready = ease_out_cubic(w_ready.min(h_ready));
+
+            let time_fade = if entering {
+                ease_out_cubic(((raw_t - 0.16) / 0.84).clamp(0.0, 1.0))
+            } else {
+                ease_out_cubic(((raw_t - 0.50) / 0.50).clamp(0.0, 1.0))
+            };
+            let spotlight_alpha = opacity * time_fade * geom_ready;
             if spotlight_alpha > 0.01 {
-                let spot_rgb = cfg
-                    .lyco_palet
-                    .solid_rgb()
-                    .unwrap_or([0x94 as f32 / 255.0, 0xA3 as f32 / 255.0, 0xB8 as f32 / 255.0]);
-                self.draw_panel_ambient_glow(
-                    cfg,
-                    pill,
-                    spot_rgb,
-                    0.18,
-                    0.11,
-                    scale,
-                    spotlight_alpha,
-                );
-                self.draw_spotlight_contents(state, pill, scale, spotlight_alpha);
+                if !cfg.lyco_palet.is_disabled() {
+                    let spot_rgb = cfg.lyco_palet.solid_rgb().unwrap_or([
+                        0x94 as f32 / 255.0,
+                        0xA3 as f32 / 255.0,
+                        0xB8 as f32 / 255.0,
+                    ]);
+                    self.draw_panel_ambient_glow(
+                        cfg,
+                        pill,
+                        spot_rgb,
+                        0.18,
+                        0.11,
+                        scale,
+                        spotlight_alpha,
+                    );
+                }
+
+                let dy = -(1.0 - spot_t) * 6.0 * scale;
+                let prev_xf = {
+                    let mut m = Matrix3x2::identity();
+                    unsafe { self.d2d_ctx.GetTransform(&mut m) };
+                    m
+                };
+                unsafe {
+                    self.d2d_ctx
+                        .SetTransform(&Matrix3x2::translation(0.0, dy));
+                }
+                let layer_params = D2D1_LAYER_PARAMETERS1 {
+                    contentBounds: to_d2d_rect(pill),
+                    geometricMask: std::mem::ManuallyDrop::new(None),
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: Matrix3x2::identity(),
+                    opacity: spotlight_alpha,
+                    opacityBrush: std::mem::ManuallyDrop::new(None),
+                    layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                };
+                unsafe { self.d2d_ctx.PushLayer(&layer_params, None) };
+                self.draw_spotlight_contents(state, pill, scale, 1.0);
+                unsafe {
+                    self.d2d_ctx.PopLayer();
+                    self.d2d_ctx.SetTransform(&prev_xf);
+                }
             }
             return;
         }
@@ -1189,7 +1777,7 @@ impl NotchRenderer {
                 let c_alpha = opacity * compact_vis * c_fade;
                 if c_alpha > 0.01 {
                     if state.mode == NotchMode::LyricsSingle {
-                        self.draw_lyrics_single(state, pill, scale, c_alpha);
+                        self.draw_lyrics_single(state, cfg.is_indonesian(), pill, scale, c_alpha);
                     } else {
                         self.draw_compact_contents(state, cfg, pill, scale, c_alpha);
                     }
@@ -1221,7 +1809,7 @@ impl NotchRenderer {
             if compact_fade > 0.01 {
                 let c_alpha = opacity * smoothstep(compact_fade);
                 if state.mode == NotchMode::LyricsSingle {
-                    self.draw_lyrics_single(state, pill, scale, c_alpha);
+                    self.draw_lyrics_single(state, cfg.is_indonesian(), pill, scale, c_alpha);
                 } else {
                     self.draw_compact_contents(state, cfg, pill, scale, c_alpha);
                 }
@@ -1264,12 +1852,10 @@ impl NotchRenderer {
             let compact_alpha = opacity * compact_vis * smoothstep(compact_fade);
             if compact_alpha > 0.01 {
                 let show_single = state.mode == NotchMode::LyricsSingle
-                    || (state.lyrics_enabled
-                        && state.lyrics_pinned_single
-                        && state.media.has_session
+                    || (state.should_show_lyrics_single()
                         && pill.width() > (cfg.compact_width + 24.0) * scale);
                 if show_single {
-                    self.draw_lyrics_single(state, pill, scale, compact_alpha);
+                    self.draw_lyrics_single(state, cfg.is_indonesian(), pill, scale, compact_alpha);
                 } else {
                     self.draw_compact_contents(state, cfg, pill, scale, compact_alpha);
                 }
@@ -1391,7 +1977,65 @@ impl NotchRenderer {
         };
 
         let input_h = SPOTLIGHT_INPUT_HEIGHT_DIP * scale;
-        let lens_cx = pill.left + 24.0 * scale;
+        let show_back = state.spotlight_opened_from_notch;
+        let left_shift = if show_back { 26.0 * scale } else { 0.0 };
+
+        if show_back {
+            let back_rect = super::state::spotlight_back_btn_rect(pill, scale);
+            let (bcx, bcy) = back_rect.center();
+            let fg = self.palette.foreground;
+            if state.spotlight_back_hovered {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: to_d2d_rect(back_rect),
+                    radiusX: back_rect.height() * 0.5,
+                    radiusY: back_rect.height() * 0.5,
+                };
+                self.set_raw_color(fg[0], fg[1], fg[2], 0.12 * alpha);
+                unsafe {
+                    self.d2d_ctx.FillRoundedRectangle(&rr, &self.accent_brush);
+                }
+            }
+            let ch_dx = 3.2 * scale;
+            let ch_dy = 5.0 * scale;
+            let ch_stroke = (1.6 * scale).max(1.0);
+            let ch_alpha = (if state.spotlight_back_hovered {
+                0.96
+            } else {
+                0.62
+            }) * alpha;
+            self.set_raw_color(fg[0], fg[1], fg[2], ch_alpha);
+            let st = self.round_stroke_style.as_ref();
+            unsafe {
+                self.d2d_ctx.DrawLine(
+                    Vector2 {
+                        x: bcx + ch_dx * 0.5,
+                        y: bcy - ch_dy,
+                    },
+                    Vector2 {
+                        x: bcx - ch_dx * 0.5,
+                        y: bcy,
+                    },
+                    &self.accent_brush,
+                    ch_stroke,
+                    st,
+                );
+                self.d2d_ctx.DrawLine(
+                    Vector2 {
+                        x: bcx - ch_dx * 0.5,
+                        y: bcy,
+                    },
+                    Vector2 {
+                        x: bcx + ch_dx * 0.5,
+                        y: bcy + ch_dy,
+                    },
+                    &self.accent_brush,
+                    ch_stroke,
+                    st,
+                );
+            }
+        }
+
+        let lens_cx = pill.left + 24.0 * scale + left_shift;
         let lens_cy = pill.top + input_h * 0.5 - 1.0 * scale;
         let lens_r = 6.5 * scale;
         let stroke = (1.7 * scale).max(1.0);
@@ -1426,12 +2070,75 @@ impl NotchRenderer {
             );
         }
 
+        let close_rect = super::state::spotlight_close_btn_rect(pill, scale);
+        let input_left = pill.left + 44.0 * scale + left_shift;
         let input_rect = D2D_RECT_F {
-            left: pill.left + 44.0 * scale,
+            left: input_left,
             top: pill.top + 4.0 * scale,
-            right: (pill.right - 16.0 * scale).max(pill.left + 48.0 * scale),
+            right: (close_rect.left - 8.0 * scale).max(input_left + 20.0 * scale),
             bottom: pill.top + input_h - 4.0 * scale,
         };
+
+        // Close button `×` (Esc equivalent, visually aligned with Ask Gemini's `×` button).
+        {
+            let fg = self.palette.foreground;
+            let (ccx, ccy) = close_rect.center();
+            if state.spotlight_close_hovered {
+                let r = close_rect.width() * 0.5;
+                self.set_raw_color(fg[0], fg[1], fg[2], 0.10 * alpha);
+                unsafe {
+                    self.d2d_ctx.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: Vector2 { x: ccx, y: ccy },
+                            radiusX: r,
+                            radiusY: r,
+                        },
+                        &self.accent_brush,
+                    );
+                }
+            }
+            let x_arm = 4.0 * scale;
+            self.set_raw_color(
+                fg[0],
+                fg[1],
+                fg[2],
+                (if state.spotlight_close_hovered {
+                    0.92
+                } else {
+                    0.52
+                }) * alpha,
+            );
+            let st = self.round_stroke_style.as_ref();
+            let x_stroke = (1.4 * scale).max(1.0);
+            unsafe {
+                self.d2d_ctx.DrawLine(
+                    Vector2 {
+                        x: ccx - x_arm,
+                        y: ccy - x_arm,
+                    },
+                    Vector2 {
+                        x: ccx + x_arm,
+                        y: ccy + x_arm,
+                    },
+                    &self.accent_brush,
+                    x_stroke,
+                    st,
+                );
+                self.d2d_ctx.DrawLine(
+                    Vector2 {
+                        x: ccx + x_arm,
+                        y: ccy - x_arm,
+                    },
+                    Vector2 {
+                        x: ccx - x_arm,
+                        y: ccy + x_arm,
+                    },
+                    &self.accent_brush,
+                    x_stroke,
+                    st,
+                );
+            }
+        }
 
         if state.spotlight_query.is_empty() {
             self.set_accent(0.78, 0.80, 0.86, 0.48 * alpha);
@@ -1467,12 +2174,7 @@ impl NotchRenderer {
                 }
             }
         } else {
-            let display = if state.spotlight_caret_visible {
-                format!("{}|", state.spotlight_query)
-            } else {
-                state.spotlight_query.clone()
-            };
-            let wide: Vec<u16> = display.encode_utf16().collect();
+            let wide: Vec<u16> = state.spotlight_query.encode_utf16().collect();
             self.set_accent(0.97, 0.97, 0.99, alpha);
             unsafe {
                 self.d2d_ctx.DrawText(
@@ -1483,6 +2185,52 @@ impl NotchRenderer {
                     D2D1_DRAW_TEXT_OPTIONS_CLIP,
                     DWRITE_MEASURING_MODE_NATURAL,
                 );
+            }
+            if state.spotlight_caret_visible {
+                let input_w = (input_rect.right - input_rect.left).max(1.0);
+                let mut caret_offset_x = 0.0f32;
+                if let Ok(dwrite_layout) = unsafe {
+                    self.dwrite_factory.CreateTextLayout(
+                        &wide,
+                        &formats.spotlight_query,
+                        input_w,
+                        input_h,
+                    )
+                } {
+                    let cursor_u16 = state.spotlight_cursor_utf16_offset();
+                    let mut caret_y = 0.0f32;
+                    let mut hit_m = DWRITE_HIT_TEST_METRICS::default();
+                    let _ = unsafe {
+                        dwrite_layout.HitTestTextPosition(
+                            cursor_u16,
+                            false,
+                            &mut caret_offset_x,
+                            &mut caret_y,
+                            &mut hit_m,
+                        )
+                    };
+                }
+                let caret_x = safe_clamp_f32(
+                    input_rect.left + caret_offset_x,
+                    input_rect.left,
+                    input_rect.right,
+                );
+                self.set_accent(0.38, 0.68, 1.0, 0.95 * alpha);
+                unsafe {
+                    self.d2d_ctx.DrawLine(
+                        Vector2 {
+                            x: caret_x,
+                            y: pill.top + 14.0 * scale,
+                        },
+                        Vector2 {
+                            x: caret_x,
+                            y: pill.top + input_h - 14.0 * scale,
+                        },
+                        &self.accent_brush,
+                        (1.6 * scale).max(1.0),
+                        None,
+                    );
+                }
             }
         }
 
@@ -1777,14 +2525,29 @@ impl NotchRenderer {
         } else {
             20.0 * scale
         };
+        let bat_mode = cfg.battery_display;
+        let bat_visible = state.battery.present && bat_mode != BatteryDisplayMode::None;
+        let date_visible =
+            !state.media.has_session && state.battery.present && cfg.compact_date_format != CompactDateFormat::None;
+        let left_visible = state.media.has_session || date_visible;
+        // Shift clock center slightly when only one side zone is active (e.g. battery or date = None)
+        // so spacing remains balanced without awkward dead space.
+        let center_x = if left_visible && !bat_visible {
+            (pill.right - 20.0 * scale - clock_half_w).max(pill.left + pill.width() * 0.5)
+        } else if !left_visible && bat_visible {
+            (pill.left + 20.0 * scale + clock_half_w).min(pill.left + pill.width() * 0.5)
+        } else {
+            center_x
+        };
         let clock_left = center_x - clock_half_w;
         let clock_right = center_x + clock_half_w;
 
-        let bat_mode = cfg.battery_display;
         // Shared outer margin for `IconAndPercent` battery `%` right edge.
         let side_padding = 20.0 * scale;
-        let is_single_right_element =
-            matches!(bat_mode, BatteryDisplayMode::Icon | BatteryDisplayMode::Percent);
+        let is_single_right_element = matches!(
+            bat_mode,
+            BatteryDisplayMode::Icon | BatteryDisplayMode::Percent | BatteryDisplayMode::None
+        );
 
         // Optional collapsed urgency badge (`● N`) placed cleanly just left of `clock_left`.
         let urgent_count = state.urgent_items_cache.len();
@@ -1839,7 +2602,7 @@ impl NotchRenderer {
                     alpha,
                 );
             }
-        } else if state.battery.present {
+        } else if date_visible {
             let short_date = state.compact_date_text(cfg.compact_date_format);
             let (date_left, date_right) = if is_single_right_element && urgent_count == 0 {
                 (
@@ -1863,9 +2626,9 @@ impl NotchRenderer {
                     let date_utf16: Vec<u16> = short_date.encode_utf16().collect();
                     let date_fmt = match bat_mode {
                         BatteryDisplayMode::Icon => &tf.compact_date_small,
-                        BatteryDisplayMode::Percent | BatteryDisplayMode::IconAndPercent => {
-                            &tf.compact_date_centered
-                        }
+                        BatteryDisplayMode::Percent
+                        | BatteryDisplayMode::IconAndPercent
+                        | BatteryDisplayMode::None => &tf.compact_date_centered,
                     };
                     let date_alpha = if bat_mode == BatteryDisplayMode::Icon {
                         0.72 * alpha
@@ -1890,7 +2653,8 @@ impl NotchRenderer {
         // 2. Right zone: vertical battery anchored identically in BOTH idle and active media modes.
         //    - `Icon` & `Percent`: centered at `right_zone_cx = (clock_right + pill.right) * 0.5`.
         //    - `IconAndPercent`: flush to `pill.right - side_padding` matching the spectrum margin.
-        if state.battery.present {
+        //    - `None`: hidden.
+        if bat_visible {
             let bat_group_w = battery_indicator_width_px(state.battery, bat_mode, scale, true);
             let min_bat_x = clock_right + 6.0 * scale;
             let max_bat_x = (pill.right - 10.0 * scale - bat_group_w).max(min_bat_x);
@@ -1985,7 +2749,14 @@ impl NotchRenderer {
         }
     }
 
-    fn draw_lyrics_single(&self, state: &NotchState, pill: PillRect, scale: f32, alpha: f32) {
+    fn draw_lyrics_single(
+        &self,
+        state: &NotchState,
+        is_id: bool,
+        pill: PillRect,
+        scale: f32,
+        alpha: f32,
+    ) {
         let pad_x = 10.0 * scale;
         let urgent_count = state.urgent_items_cache.len();
         let mut left_extra = 0.0f32;
@@ -2036,10 +2807,16 @@ impl NotchRenderer {
                 };
 
                 let (text, text_alpha, is_ready_line) = match state.lyrics_status {
-                    LyricsStatus::Loading => ("Searching...", 0.50 * alpha, false),
+                    LyricsStatus::Loading => {
+                        (tr(is_id, "Searching...", "Mencari..."), 0.50 * alpha, false)
+                    }
                     LyricsStatus::OfflineUnavailable
                     | LyricsStatus::NotFound
-                    | LyricsStatus::Idle => ("Not Available", 0.45 * alpha, false),
+                    | LyricsStatus::Idle => (
+                        tr(is_id, "Not Available", "Tidak Tersedia"),
+                        0.45 * alpha,
+                        false,
+                    ),
                     LyricsStatus::Ready(ref lines) => {
                         if let Some(line) =
                             state.lyrics_active_line.and_then(|idx| lines.get(idx))
@@ -2048,7 +2825,11 @@ impl NotchRenderer {
                         } else if let Some(first) = lines.first() {
                             (first.text.as_str(), 0.48 * alpha, false)
                         } else {
-                            ("Not Available", 0.45 * alpha, false)
+                            (
+                                tr(is_id, "Not Available", "Tidak Tersedia"),
+                                0.45 * alpha,
+                                false,
+                            )
                         }
                     }
                 };
@@ -2061,44 +2842,62 @@ impl NotchRenderer {
                         .PushAxisAlignedClip(&text_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 }
 
-                if is_ready_line && state.lyric_anim_progress < 0.999 {
-                    let eased = ease_out_cubic(state.lyric_anim_progress);
-                    if !state.prev_lyric_text.is_empty() {
-                        let prev_alpha = text_alpha * (1.0 - eased);
-                        if prev_alpha > 0.005 {
-                            let prev_utf16: Vec<u16> = state.prev_lyric_text.encode_utf16().collect();
-                            self.set_accent(1.0, 1.0, 1.0, prev_alpha);
-                            unsafe {
-                                self.d2d_ctx.DrawText(
-                                    &prev_utf16,
-                                    &tf.lyric_single,
-                                    &text_rect,
-                                    &self.accent_brush,
-                                    text_opts,
-                                    DWRITE_MEASURING_MODE_NATURAL,
-                                );
+                let draw_single_lyric_line = |line_text: &str, line_alpha: f32, allow_marquee: bool| {
+                    if line_alpha <= 0.005 || line_text.is_empty() {
+                        return;
+                    }
+                    let utf16: Vec<u16> = line_text.encode_utf16().collect();
+                    let avail_w = (text_rect.right - text_rect.left).max(1.0);
+                    let avail_h = (text_rect.bottom - text_rect.top).max(1.0);
+                    self.set_accent(1.0, 1.0, 1.0, line_alpha);
+
+                    if allow_marquee {
+                        if let Ok(layout) = unsafe {
+                            self.dwrite_factory.CreateTextLayout(
+                                &utf16,
+                                &tf.lyric_single_marquee,
+                                10_000.0,
+                                avail_h,
+                            )
+                        } {
+                            let mut metrics = DWRITE_TEXT_METRICS::default();
+                            if unsafe { layout.GetMetrics(&mut metrics) }.is_ok()
+                                && metrics.widthIncludingTrailingWhitespace > avail_w + 1.0
+                            {
+                                const MARQUEE_HOLD_SECS: f32 = 1.0;
+                                const MARQUEE_SPEED_DIP_PER_SEC: f32 = 34.0;
+                                let text_w = metrics.widthIncludingTrailingWhitespace;
+                                let overflow_px = (text_w - avail_w + 10.0 * scale).max(0.0);
+                                let elapsed = state.lyric_line_changed_at.elapsed().as_secs_f32();
+                                let scroll_px = if elapsed <= MARQUEE_HOLD_SECS {
+                                    0.0
+                                } else {
+                                    ((elapsed - MARQUEE_HOLD_SECS)
+                                        * MARQUEE_SPEED_DIP_PER_SEC
+                                        * scale)
+                                        .min(overflow_px)
+                                };
+                                let scroll_rect = D2D_RECT_F {
+                                    left: text_rect.left - scroll_px,
+                                    top: text_rect.top,
+                                    right: text_rect.left - scroll_px + text_w + 16.0 * scale,
+                                    bottom: text_rect.bottom,
+                                };
+                                unsafe {
+                                    self.d2d_ctx.DrawText(
+                                        &utf16,
+                                        &tf.lyric_single_marquee,
+                                        &scroll_rect,
+                                        &self.accent_brush,
+                                        text_opts,
+                                        DWRITE_MEASURING_MODE_NATURAL,
+                                    );
+                                }
+                                return;
                             }
                         }
                     }
 
-                    let curr_alpha = text_alpha * eased;
-                    if curr_alpha > 0.005 {
-                        let utf16: Vec<u16> = text.encode_utf16().collect();
-                        self.set_accent(1.0, 1.0, 1.0, curr_alpha);
-                        unsafe {
-                            self.d2d_ctx.DrawText(
-                                &utf16,
-                                &tf.lyric_single,
-                                &text_rect,
-                                &self.accent_brush,
-                                text_opts,
-                                DWRITE_MEASURING_MODE_NATURAL,
-                            );
-                        }
-                    }
-                } else {
-                    let utf16: Vec<u16> = text.encode_utf16().collect();
-                    self.set_accent(1.0, 1.0, 1.0, text_alpha);
                     unsafe {
                         self.d2d_ctx.DrawText(
                             &utf16,
@@ -2109,6 +2908,16 @@ impl NotchRenderer {
                             DWRITE_MEASURING_MODE_NATURAL,
                         );
                     }
+                };
+
+                if is_ready_line && state.lyric_anim_progress < 0.999 {
+                    let eased = ease_out_cubic(state.lyric_anim_progress);
+                    if !state.prev_lyric_text.is_empty() {
+                        draw_single_lyric_line(&state.prev_lyric_text, text_alpha * (1.0 - eased), false);
+                    }
+                    draw_single_lyric_line(text, text_alpha * eased, true);
+                } else {
+                    draw_single_lyric_line(text, text_alpha, is_ready_line);
                 }
 
                 unsafe {
@@ -2121,7 +2930,7 @@ impl NotchRenderer {
     fn draw_top_status_strip(
         &self,
         state: &NotchState,
-        _cfg: &NotchConfig,
+        cfg: &NotchConfig,
         pill: PillRect,
         pad_x_dip: f32,
         scale: f32,
@@ -2142,10 +2951,13 @@ impl NotchRenderer {
         let line2_top = strip_cy - 2.0 * scale;
         let line2_bottom = strip_cy + 14.0 * scale;
 
-        // Left: two-line stacked date (symmetric with right side):
+        // Left: two-line stacked date (symmetric with right side, 10 DIP gap before Home button):
         //   Line 1 (top):    `DD/MM/YYYY` (smaller, muted gray)
-        //   Line 2 (bottom): full weekday e.g. `Friday` (larger, full white, matches clock size)
-        let left_bound_right = (nav.prev_rect.left - 8.0 * scale).max(pill.left + pad_x);
+        //   Line 2 (bottom): full weekday e.g. `Saturday` (larger, full white, matches clock size)
+        let home_btn = super::state::home_corner_btn_rect(pill, scale);
+        let left_bound_right = (home_btn.left - 10.0 * scale)
+            .min(nav.prev_rect.left - 8.0 * scale)
+            .max(pill.left + pad_x);
         if let Some(ref tf) = self.text_formats {
             if !state.header_weekday.is_empty() && left_bound_right > pill.left + pad_x + 12.0 * scale
             {
@@ -2162,7 +2974,12 @@ impl NotchRenderer {
                     bottom: line2_bottom,
                 };
                 let dmy_utf16: Vec<u16> = state.header_date_dmy.encode_utf16().collect();
-                let weekday_utf16: Vec<u16> = state.header_weekday.encode_utf16().collect();
+                let weekday_str = if cfg.is_indonesian() {
+                    state.home_weekday_id.as_str()
+                } else {
+                    state.header_weekday.as_str()
+                };
+                let weekday_utf16: Vec<u16> = weekday_str.encode_utf16().collect();
                 self.set_accent(1.0, 1.0, 1.0, 0.58 * alpha);
                 unsafe {
                     self.d2d_ctx.DrawText(
@@ -2188,18 +3005,18 @@ impl NotchRenderer {
             }
         }
 
-        // Right: two-line right-aligned stack symmetric with left side:
+        // Right: two-line right-aligned stack symmetric with left side (10 DIP gap after Spotlight button):
         //   Line 1 (top):    `100% [battery icon]` (matches date size & muted tone)
         //   Line 2 (bottom): `21.28` (`HH.mm` clock, exact same font/size/white as weekday)
         let search_btn = super::state::spotlight_corner_btn_rect(pill, scale);
-        let right_bound_left = (search_btn.right + 4.0 * scale)
+        let right_bound_left = (search_btn.right + 10.0 * scale)
             .max(nav.next_rect.right + 8.0 * scale)
             .min(pill.right - pad_x);
         let right_edge = (pill.right - pad_x).max(right_bound_left);
         if right_edge > right_bound_left + 16.0 * scale {
 
             // Line 1: percentage text to the left of a compact battery icon, flush right.
-            if state.battery.present {
+            if state.battery.present && cfg.battery_display != BatteryDisplayMode::None {
                 let icon_w = 7.6 * scale;
                 let icon_h = 11.2 * scale;
                 let nub_w = 3.4 * scale;
@@ -2404,7 +3221,7 @@ impl NotchRenderer {
         text_alpha: f32,
         compact_size: bool,
     ) {
-        if !bat.present {
+        if !bat.present || mode == BatteryDisplayMode::None {
             return;
         }
 
@@ -2643,11 +3460,13 @@ impl NotchRenderer {
         let media_vis = slide_vis(NotchSlide::Media);
 
         // ── Z-Layer 1: Ambient Aura (strictly BELOW header, text, icons, buttons & content) ──
+        // Translate aura is essential and always stays enabled even when `lyco-palet = "disable"`.
         let translate_vis = slide_vis(NotchSlide::Translate);
         if translate_vis > 0.01 {
             self.draw_translate_ambient_glow(cfg, pill, scale, alpha * smoothstep(translate_vis));
         }
 
+        let aura_disabled = cfg.lyco_palet.is_disabled();
         let solid_override = cfg.lyco_palet.solid_rgb();
         let draw_slide_aura = |slide: NotchSlide, default_rgb: [f32; 3], dark_a: f32, light_a: f32| {
             let vis = slide_vis(slide);
@@ -2665,13 +3484,17 @@ impl NotchRenderer {
             }
         };
 
-        // Media Player: dynamic album art dominant color (fallback Emerald #1DB954) or solid override.
-        let media_default_rgb = if state.media.has_session && state.media.thumbnail.is_some() {
-            state.spectrum_accent_rgb
-        } else {
-            [0x1D as f32 / 255.0, 0xB9 as f32 / 255.0, 0x54 as f32 / 255.0]
-        };
-        draw_slide_aura(NotchSlide::Media, media_default_rgb, 0.24, 0.15);
+        // Media Player: dynamic album art dominant color stays enabled even in `Disable` mode;
+        // fallback green (when no album art) is suppressed when `Disable` is active.
+        let has_media_art = state.media.has_session && state.media.thumbnail.is_some();
+        if has_media_art || !aura_disabled {
+            let media_default_rgb = if has_media_art {
+                state.spectrum_accent_rgb
+            } else {
+                [0x1D as f32 / 255.0, 0xB9 as f32 / 255.0, 0x54 as f32 / 255.0]
+            };
+            draw_slide_aura(NotchSlide::Media, media_default_rgb, 0.24, 0.15);
+        }
 
         // Todo (Tasks): urgency phase color in `default` mode when urgent, else Emerald (#10B981).
         let tasks_default_rgb = if cfg.lyco_palet == LycoPalette::Default
@@ -2681,7 +3504,6 @@ impl NotchRenderer {
         } else {
             [0x10 as f32 / 255.0, 0xB9 as f32 / 255.0, 0x81 as f32 / 255.0]
         };
-        draw_slide_aura(NotchSlide::Tasks, tasks_default_rgb, 0.24, 0.15);
 
         // Timer (expanded tab): Amber (#F59E0B) while normal/running, Coral Red (#EF4444) when done.
         let timer_default_rgb = if state.timer_finished {
@@ -2689,35 +3511,47 @@ impl NotchRenderer {
         } else {
             [0xF5 as f32 / 255.0, 0x9E as f32 / 255.0, 0x0B as f32 / 255.0]
         };
-        draw_slide_aura(NotchSlide::Timer, timer_default_rgb, 0.24, 0.15);
 
-        // Notes (Notepad): Softened Warm Amber / Gold (#EAB308).
-        draw_slide_aura(
-            NotchSlide::Notepad,
-            [0xEA as f32 / 255.0, 0xB3 as f32 / 255.0, 0x08 as f32 / 255.0],
-            0.16,
-            0.10,
-        );
+        if !aura_disabled {
+            // Home: gentle warm Lycoduck gold glow (#FBBF24).
+            draw_slide_aura(
+                NotchSlide::Home,
+                [0xFB as f32 / 255.0, 0xBF as f32 / 255.0, 0x24 as f32 / 255.0],
+                0.15,
+                0.09,
+            );
 
-        // Clipboard: Softened Slate Blue / Cool Silver (#94A3B8).
-        draw_slide_aura(
-            NotchSlide::Clipboard,
-            [0x94 as f32 / 255.0, 0xA3 as f32 / 255.0, 0xB8 as f32 / 255.0],
-            0.20,
-            0.12,
-        );
+            draw_slide_aura(NotchSlide::Tasks, tasks_default_rgb, 0.24, 0.15);
+            draw_slide_aura(NotchSlide::Timer, timer_default_rgb, 0.24, 0.15);
 
-        // Screen Time: Softened Violet / Indigo (#8B5CF6).
-        draw_slide_aura(
-            NotchSlide::ScreenTime,
-            [0x8B as f32 / 255.0, 0x5C as f32 / 255.0, 0xF6 as f32 / 255.0],
-            0.24,
-            0.15,
-        );
+            // Notes (Notepad): Softened Warm Amber / Gold (#EAB308).
+            draw_slide_aura(
+                NotchSlide::Notepad,
+                [0xEA as f32 / 255.0, 0xB3 as f32 / 255.0, 0x08 as f32 / 255.0],
+                0.16,
+                0.10,
+            );
+
+            // Clipboard: Softened Slate Blue / Cool Silver (#94A3B8).
+            draw_slide_aura(
+                NotchSlide::Clipboard,
+                [0x94 as f32 / 255.0, 0xA3 as f32 / 255.0, 0xB8 as f32 / 255.0],
+                0.20,
+                0.12,
+            );
+
+            // Screen Time: Softened Violet / Indigo (#8B5CF6).
+            draw_slide_aura(
+                NotchSlide::ScreenTime,
+                [0x8B as f32 / 255.0, 0x5C as f32 / 255.0, 0xF6 as f32 / 255.0],
+                0.24,
+                0.15,
+            );
+        }
 
         // ── Z-Layer 1b: Focal radial glows (strictly ABOVE base notch background,
         //    BELOW header, cards, text, icons, and buttons) ──
-        // 1) Media: album-art dominant color radial glow (unchanged).
+        // 1) Media: album-art dominant color radial glow (essential — stays active in `Disable`).
         let media_tab_vis = slide_vis(NotchSlide::Media);
         if media_tab_vis > 0.01 {
             let has_art = state.media.has_session && state.media.thumbnail.is_some();
@@ -2744,10 +3578,9 @@ impl NotchRenderer {
             }
         }
 
-        // 2) Todo / Calendar: gentle radial glow emanating from behind the task card & calendar panel,
-        //    plus a subtle top-left side aura so the `Todo List` area feels balanced and connected.
+        // 2) Todo / Calendar focal glows (suppressed when `lyco-palet = "disable"`).
         let tasks_tab_vis = slide_vis(NotchSlide::Tasks);
-        if tasks_tab_vis > 0.01 {
+        if !aura_disabled && tasks_tab_vis > 0.01 {
             let t_layout = TasksPaneLayout::compute(pill, state, scale);
             let panel_left = t_layout.task_card_rect.left;
             let panel_right = if state.calendar_progress > 0.05 {
@@ -2782,9 +3615,9 @@ impl NotchRenderer {
             );
         }
 
-        // 3) Timer: wide, ultra-soft radial glow centered behind the large `MM:SS` countdown display.
+        // 3) Timer focal glow (suppressed when `lyco-palet = "disable"`).
         let timer_tab_vis = slide_vis(NotchSlide::Timer);
-        if timer_tab_vis > 0.01 {
+        if !aura_disabled && timer_tab_vis > 0.01 {
             let tm_layout = TimerPaneLayout::compute(pill, scale);
             let (fcx, fcy) = tm_layout.display_rect.center();
             let rx = (pill.width() * 0.62).max(200.0 * scale);
@@ -2795,10 +3628,10 @@ impl NotchRenderer {
             self.draw_soft_focal_radial_glow(pill, fcx, fcy, rx, ry, timer_rgb, peak);
         }
 
-        // 4) Screen Time: wider & slightly stronger soft radial glow centered behind TOTAL hours.
+        // 4) Screen Time / Activity focal glow (suppressed when `lyco-palet = "disable"`).
         let st_tab_vis = slide_vis(NotchSlide::ScreenTime);
-        if st_tab_vis > 0.01 {
-            let st_layout = ScreenTimePaneLayout::compute(pill, scale);
+        if !aura_disabled && st_tab_vis > 0.01 {
+            let st_layout = ScreenTimePaneLayout::compute(pill, state, scale);
             let (_, all_apps) = state.activity.summary_for(ActivityRange::Today);
             let others_secs: u64 = if all_apps.len() > 5 {
                 all_apps[5..].iter().map(|a| a.seconds).sum()
@@ -2809,20 +3642,22 @@ impl NotchRenderer {
             let ring_area_h = (st_layout.right_col_rect.height() - legend_h).max(70.0 * scale);
             let fcx = (st_layout.right_col_rect.left + st_layout.right_col_rect.right) * 0.5;
             let fcy = st_layout.right_col_rect.top + ring_area_h * 0.5;
-            let ring_r =
-                (ring_area_h.min(st_layout.right_col_rect.width()) * 0.42).clamp(32.0 * scale, 56.0 * scale);
-            let rx = ring_r * 2.55;
-            let ry = ring_r * 2.25;
+            let rx = (pill.width() * 0.62).max(200.0 * scale);
+            let ry = (pill.height() * 0.92).max(115.0 * scale);
             let st_rgb = solid_override
                 .unwrap_or([0x8B as f32 / 255.0, 0x5C as f32 / 255.0, 0xF6 as f32 / 255.0]);
             let is_light = cfg.effective_theme() == NotchTheme::Light;
-            let peak = (if is_light { 0.20 } else { 0.30 }) * alpha * smoothstep(st_tab_vis);
+            let peak = (if is_light { 0.14 } else { 0.22 }) * alpha * smoothstep(st_tab_vis);
             self.draw_soft_focal_radial_glow(pill, fcx, fcy, rx, ry, st_rgb, peak);
         }
 
-        // ── Z-Layer 2: Unified top status strip ──
-        let strip_pad = 16.0 - 2.0 * lyrics_t * media_vis;
-        self.draw_top_status_strip(state, cfg, pill, strip_pad, scale, alpha);
+        // ── Z-Layer 2: Unified top status strip (hidden cleanly on Home tab) ──
+        let home_vis = slide_vis(NotchSlide::Home);
+        let status_strip_alpha = alpha * (1.0 - smoothstep(home_vis));
+        if status_strip_alpha > 0.005 {
+            let strip_pad = 16.0 - 2.0 * lyrics_t * media_vis;
+            self.draw_top_status_strip(state, cfg, pill, strip_pad, scale, status_strip_alpha);
+        }
 
         // Clip all slide contents cleanly from right below the fixed top bar down to the bottom edge.
         let content_clip = D2D_RECT_F {
@@ -2867,22 +3702,31 @@ impl NotchRenderer {
             }
             let inner_alpha = if use_layer { 1.0 } else { final_opacity };
             match slide {
+                NotchSlide::Home => self.draw_home_slide(state, cfg, pill, scale, inner_alpha),
                 NotchSlide::Media => {
                     let split_layout =
                         LyricsSplitLayout::compute_with_progress(pill, scale, lyrics_t);
                     self.draw_media_pane(state, cfg, pill, split_layout.media, true, scale, inner_alpha);
                     if lyrics_t > 0.02 {
                         let lyrics_alpha = inner_alpha * smoothstep(lyrics_t);
-                        self.draw_lyrics_right_pane(state, split_layout, scale, lyrics_alpha);
+                        self.draw_lyrics_right_pane(
+                            state,
+                            cfg.is_indonesian(),
+                            split_layout,
+                            scale,
+                            lyrics_alpha,
+                        );
                     }
                 }
                 NotchSlide::Tasks => self.draw_tasks_slide(state, cfg, pill, scale, inner_alpha),
-                NotchSlide::Timer => self.draw_timer_slide(state, pill, scale, inner_alpha),
+                NotchSlide::Timer => {
+                    self.draw_timer_slide(state, cfg.is_indonesian(), pill, scale, inner_alpha);
+                }
                 NotchSlide::Notepad => {
-                    self.draw_notepad_slide(state, pill, scale, inner_alpha);
+                    self.draw_notepad_slide(state, cfg.is_indonesian(), pill, scale, inner_alpha);
                 }
                 NotchSlide::Clipboard => {
-                    self.draw_clipboard_slide(state, pill, scale, inner_alpha);
+                    self.draw_clipboard_slide(state, cfg.is_indonesian(), pill, scale, inner_alpha);
                 }
                 NotchSlide::Translate => {
                     self.draw_translate_slide(state, cfg, pill, scale, inner_alpha);
@@ -2930,7 +3774,72 @@ impl NotchRenderer {
         }
 
         self.draw_slide_nav_controls(state, cfg, pill, scale, alpha);
+        self.draw_home_corner_button(state, cfg, pill, scale, alpha);
         self.draw_spotlight_corner_button(state, cfg, pill, scale, alpha);
+    }
+
+    /// Minimal top-left Home icon button, exact horizontal mirror of `draw_spotlight_corner_button`.
+    fn draw_home_corner_button(
+        &self,
+        state: &NotchState,
+        cfg: &NotchConfig,
+        pill: PillRect,
+        scale: f32,
+        alpha: f32,
+    ) {
+        let is_light = cfg.effective_theme() == NotchTheme::Light;
+        let btn = super::state::home_corner_btn_rect_for_slide(pill, state.active_slide, scale);
+        let (cx, cy) = btn.center();
+        let active = state.active_slide == NotchSlide::Home;
+        let hovered = state.home_corner_hovered;
+
+        if active {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: to_d2d_rect(btn),
+                radiusX: btn.height() * 0.5,
+                radiusY: btn.height() * 0.5,
+            };
+            if is_light {
+                self.set_raw_color(0.09, 0.10, 0.12, 0.94 * alpha);
+            } else {
+                self.set_raw_color(1.0, 1.0, 1.0, 0.96 * alpha);
+            }
+            unsafe {
+                self.d2d_ctx.FillRoundedRectangle(&rr, &self.accent_brush);
+            }
+        } else if hovered {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: to_d2d_rect(btn),
+                radiusX: btn.height() * 0.5,
+                radiusY: btn.height() * 0.5,
+            };
+            if is_light {
+                self.set_raw_color(0.0, 0.0, 0.0, 0.08 * alpha);
+            } else {
+                self.set_raw_color(1.0, 1.0, 1.0, 0.12 * alpha);
+            }
+            unsafe {
+                self.d2d_ctx.FillRoundedRectangle(&rr, &self.accent_brush);
+            }
+        }
+
+        let fg = self.palette.foreground;
+        let rgb = if active {
+            if is_light {
+                [1.0, 1.0, 1.0]
+            } else {
+                [0.08, 0.09, 0.11]
+            }
+        } else {
+            [fg[0], fg[1], fg[2]]
+        };
+        let icon_a = if active {
+            0.98 * alpha
+        } else {
+            (if hovered { 0.96 } else { 0.50 }) * alpha
+        };
+        let stroke = (1.35 * scale).max(1.0);
+        self.draw_slide_icon(NotchSlide::Home, cx, cy, scale * 0.94, stroke, rgb, icon_a);
     }
 
     /// Minimal bottom-right Search (Spotlight) icon button with hover tooltip,
@@ -2944,7 +3853,7 @@ impl NotchRenderer {
         alpha: f32,
     ) {
         let is_light = cfg.effective_theme() == NotchTheme::Light;
-        let btn = super::state::spotlight_corner_btn_rect(pill, scale);
+        let btn = super::state::spotlight_corner_btn_rect_for_slide(pill, state.active_slide, scale);
         let (cx, cy) = btn.center();
         let hovered = state.spotlight_corner_hovered;
 
@@ -3183,39 +4092,42 @@ impl NotchRenderer {
         }
 
         // Sliding solid active pill inside the capsule (follows `ease_out_cubic(slide_anim_progress)`).
-        let active_idx = state.active_slide.index();
+        // When `NotchSlide::Home` is active, no tab inside the capsule is highlighted.
+        let active_pill_idx = state.active_slide.pill_index();
         let eased_t = ease_out_cubic(safe_clamp_f32(state.slide_anim_progress, 0.0, 1.0));
-        let prev_idx_opt = state
+        let prev_pill_idx = state
             .prev_slide
             .filter(|_| state.slide_anim_progress < 0.999)
-            .map(|s| s.index());
+            .and_then(|s| s.pill_index());
 
-        let active_rect = nav.icon_rects[active_idx];
-        let pill_rect = if let Some(prev_idx) = prev_idx_opt {
-            let prev_rect = nav.icon_rects[prev_idx];
-            PillRect {
-                left: prev_rect.left + (active_rect.left - prev_rect.left) * eased_t,
-                top: active_rect.top,
-                right: prev_rect.right + (active_rect.right - prev_rect.right) * eased_t,
-                bottom: active_rect.bottom,
+        if let Some(active_idx) = active_pill_idx {
+            let active_rect = nav.icon_rects[active_idx];
+            let pill_rect = if let Some(prev_idx) = prev_pill_idx {
+                let prev_rect = nav.icon_rects[prev_idx];
+                PillRect {
+                    left: prev_rect.left + (active_rect.left - prev_rect.left) * eased_t,
+                    top: active_rect.top,
+                    right: prev_rect.right + (active_rect.right - prev_rect.right) * eased_t,
+                    bottom: active_rect.bottom,
+                }
+            } else {
+                active_rect
+            };
+            let active_pill_r = pill_rect.height() * 0.5;
+            let active_pill_rr = D2D1_ROUNDED_RECT {
+                rect: to_d2d_rect(pill_rect),
+                radiusX: active_pill_r,
+                radiusY: active_pill_r,
+            };
+            if is_light {
+                self.set_raw_color(0.09, 0.10, 0.12, 0.94 * alpha);
+            } else {
+                self.set_raw_color(1.0, 1.0, 1.0, 0.98 * alpha);
             }
-        } else {
-            active_rect
-        };
-        let active_pill_r = pill_rect.height() * 0.5;
-        let active_pill_rr = D2D1_ROUNDED_RECT {
-            rect: to_d2d_rect(pill_rect),
-            radiusX: active_pill_r,
-            radiusY: active_pill_r,
-        };
-        if is_light {
-            self.set_raw_color(0.09, 0.10, 0.12, 0.94 * alpha);
-        } else {
-            self.set_raw_color(1.0, 1.0, 1.0, 0.98 * alpha);
-        }
-        unsafe {
-            self.d2d_ctx
-                .FillRoundedRectangle(&active_pill_rr, &self.accent_brush);
+            unsafe {
+                self.d2d_ctx
+                    .FillRoundedRectangle(&active_pill_rr, &self.accent_brush);
+            }
         }
 
         // Subtle hover pill for inactive items.
@@ -3232,17 +4144,17 @@ impl NotchRenderer {
         let icon_stroke = (1.35 * scale).max(1.0);
         let icon_scale = scale * 1.0;
 
-        for (i, slide) in NotchSlide::ALL.iter().enumerate() {
+        for (i, slide) in NotchSlide::PILL_SLIDES.iter().enumerate() {
             let rect = nav.icon_rects[i];
             let cx = (rect.left + rect.right) * 0.5;
             let icon_cy = (rect.top + rect.bottom) * 0.5;
-            let activeness = if i == active_idx {
-                if prev_idx_opt.is_some() {
+            let activeness = if active_pill_idx == Some(i) {
+                if prev_pill_idx.is_some() {
                     eased_t
                 } else {
                     1.0
                 }
-            } else if prev_idx_opt == Some(i) {
+            } else if active_pill_idx.is_some() && prev_pill_idx == Some(i) {
                 1.0 - eased_t
             } else {
                 0.0
@@ -3326,6 +4238,14 @@ impl NotchRenderer {
             );
         };
         match slide {
+            NotchSlide::Home => {
+                // Minimalist house glyph: pitched roof + clean rectangular base.
+                line(cx - 4.8 * s, cy - 0.3 * s, cx, cy - 4.7 * s);
+                line(cx, cy - 4.7 * s, cx + 4.8 * s, cy - 0.3 * s);
+                line(cx - 3.5 * s, cy - 1.0 * s, cx - 3.5 * s, cy + 4.4 * s);
+                line(cx - 3.5 * s, cy + 4.4 * s, cx + 3.5 * s, cy + 4.4 * s);
+                line(cx + 3.5 * s, cy + 4.4 * s, cx + 3.5 * s, cy - 1.0 * s);
+            }
             NotchSlide::Media => {
                 // Music note: hollow head + stem + flag.
                 let head = D2D1_ELLIPSE {
@@ -3457,7 +4377,286 @@ impl NotchRenderer {
         }
     }
 
-    fn draw_timer_slide(&self, state: &NotchState, pill: PillRect, scale: f32, alpha: f32) {
+    fn draw_home_slide(
+        &self,
+        state: &NotchState,
+        cfg: &NotchConfig,
+        pill: PillRect,
+        scale: f32,
+        alpha: f32,
+    ) {
+        let Some(ref tf) = self.text_formats else {
+            return;
+        };
+        let nickname = cfg.effective_home_nickname();
+        let has_nickname = !nickname.is_empty();
+        // Lock Home layout coordinates to the FINAL expanded target rect so elements never
+        // shift left/right or up/down while the outer notch spring is animating.
+        let target_w = super::state::HOME_SLIDE_WIDTH_DIP * scale;
+        let target_h = super::state::HOME_SLIDE_HEIGHT_DIP * scale;
+        let target_left = ((self.width_px as f32 - target_w) * 0.5).round();
+        let target_top = (state.offset_y.target.max(0.0) * scale).round();
+        let target_pill = PillRect {
+            left: target_left,
+            top: target_top,
+            right: target_left + target_w,
+            bottom: target_top + target_h,
+        };
+        let layout = HomePaneLayout::compute(target_pill, has_nickname, scale);
+        let fg = self.palette.foreground;
+        let sec = self.palette.secondary;
+        let text_opts = D2D1_DRAW_TEXT_OPTIONS_CLIP;
+        let active_mode = state.active_lycoduck_mode();
+
+        // Entrance animation: pure fade-in (no vertical slide or stagger) with easeOutCubic,
+        // gated until the Notch has expanded >= 35% so content never looks cramped or jitters.
+        let open_frac = (pill.width() / target_w.max(1.0))
+            .min(pill.height() / target_h.max(1.0))
+            .clamp(0.0, 1.0);
+        let gate_t = ((open_frac - 0.35) / 0.50).clamp(0.0, 1.0);
+        let gate_alpha = 1.0 - (1.0 - gate_t).powi(3);
+        let elapsed_s = state.home_enter_started_at.elapsed().as_secs_f32();
+        let fade_t = (elapsed_s / 0.180).clamp(0.0, 1.0);
+        let fade_alpha = 1.0 - (1.0 - fade_t).powi(3);
+        let content_alpha = alpha * gate_alpha * fade_alpha;
+        if content_alpha <= 0.005 {
+            return;
+        }
+        let round_rect = |r: PillRect| -> PillRect {
+            PillRect {
+                left: r.left.round(),
+                top: r.top.round(),
+                right: r.right.round(),
+                bottom: r.bottom.round(),
+            }
+        };
+
+        // ── Left Column: Lycoduck tightly matched to right info stack ──
+        if let Some(ref asset) = self.lycoduck_asset {
+            if let Some((bmp, src_rect, fw, fh)) =
+                asset.frame_at(active_mode, state.home_anim_started_at)
+            {
+                let dst = fit_aspect_rect(round_rect(layout.mascot_rect), fw, fh);
+                unsafe {
+                    self.d2d_ctx.DrawBitmap(
+                        bmp,
+                        Some(&to_d2d_rect(dst)),
+                        content_alpha,
+                        D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                        src_rect.as_ref().map(|r| r as *const D2D_RECT_F),
+                        None,
+                    );
+                }
+            }
+        }
+
+        // ── Right Column: Greeting (+ optional Nickname), Side-by-Side Clock + 2-line Day/Date, Quick Ask ──
+        let is_id = cfg.is_indonesian();
+        let base_greeting = if state.home_lycoduck_override.is_some() {
+            active_mode.greeting_for_lang(is_id)
+        } else if is_id {
+            state.home_greeting_id.as_str()
+        } else {
+            state.home_greeting.as_str()
+        };
+
+        // Row 1: Single-line Greeting (`Selamat Sore, varzy!`) — equal font size (`15.5 DIP`),
+        // brighter gray greeting (`#C0C0C8` / 0.86 alpha) + bold pure white nickname.
+        if !base_greeting.is_empty() {
+            let greet_text = if has_nickname {
+                format!("{base_greeting}, ")
+            } else {
+                base_greeting.to_owned()
+            };
+            let greet_w: Vec<u16> = greet_text.encode_utf16().collect();
+            let g_rect = round_rect(layout.greeting_rect);
+            let greet_px = self
+                .measure_text_width_px(
+                    &greet_w,
+                    &tf.home_greeting,
+                    g_rect.width().max(1.0),
+                    g_rect.height().max(1.0),
+                )
+                .unwrap_or(0.0);
+
+            self.set_raw_color(sec[0], sec[1], sec[2], 0.86 * content_alpha);
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &greet_w,
+                    &tf.home_greeting,
+                    &to_d2d_rect(g_rect),
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+
+            if has_nickname && greet_px > 1.0 {
+                let nick_left = (g_rect.left + greet_px).round().min(g_rect.right);
+                if g_rect.right > nick_left + 4.0 * scale {
+                    let nick_rect = D2D_RECT_F {
+                        left: nick_left,
+                        top: g_rect.top,
+                        right: g_rect.right,
+                        bottom: g_rect.bottom,
+                    };
+                    let nick_w: Vec<u16> = format!("{nickname}!").encode_utf16().collect();
+                    self.set_raw_color(fg[0], fg[1], fg[2], 0.98 * content_alpha);
+                    unsafe {
+                        self.d2d_ctx.DrawText(
+                            &nick_w,
+                            &tf.home_nickname,
+                            &nick_rect,
+                            &self.accent_brush,
+                            text_opts,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Row 2: Clock (left) in active theme accent color + stacked 2-line Day/Date
+        if !state.clock_text.is_empty() {
+            let clock_rgb = cfg.lyco_palet.solid_rgb().unwrap_or([
+                0xFB as f32 / 255.0,
+                0xBF as f32 / 255.0,
+                0x24 as f32 / 255.0,
+            ]);
+            let clock_w: Vec<u16> = state.clock_text.encode_utf16().collect();
+            let c_rect = round_rect(layout.clock_rect);
+            self.set_raw_color(
+                clock_rgb[0],
+                clock_rgb[1],
+                clock_rgb[2],
+                0.98 * content_alpha,
+            );
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &clock_w,
+                    &tf.home_clock,
+                    &to_d2d_rect(c_rect),
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+
+        let weekday_str = if is_id {
+            state.home_weekday_id.as_str()
+        } else {
+            state.header_weekday.as_str()
+        };
+        if !weekday_str.is_empty() {
+            let day_w: Vec<u16> = weekday_str.encode_utf16().collect();
+            let wd_rect = round_rect(layout.weekday_rect);
+            self.set_raw_color(fg[0], fg[1], fg[2], 0.96 * content_alpha);
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &day_w,
+                    &tf.home_weekday,
+                    &to_d2d_rect(wd_rect),
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+        let day_month_str = if is_id {
+            state.home_day_month_id.as_str()
+        } else {
+            state.home_day_month.as_str()
+        };
+        if !day_month_str.is_empty() {
+            let dm_w: Vec<u16> = day_month_str.encode_utf16().collect();
+            let dm_rect = round_rect(layout.day_month_rect);
+            self.set_raw_color(sec[0], sec[1], sec[2], 0.68 * content_alpha);
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &dm_w,
+                    &tf.home_day_month,
+                    &to_d2d_rect(dm_rect),
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+
+        // Row 3: Single-line borderless plain text `Ada Pertanyaan?   Ctrl + Alt + Space`
+        {
+            let q_rect = round_rect(layout.question_card);
+            let hovered = state.hovered_home_card == Some(HomeCardHit::AskQuestion);
+            let question_label = if is_id {
+                "Ada Pertanyaan?"
+            } else {
+                "Have Any Question?"
+            };
+            let label_w: Vec<u16> = question_label.encode_utf16().collect();
+            let label_px = self
+                .measure_text_width_px(
+                    &label_w,
+                    &tf.home_question,
+                    q_rect.width().max(1.0),
+                    q_rect.height().max(1.0),
+                )
+                .unwrap_or(92.0 * scale);
+
+            self.set_raw_color(
+                fg[0],
+                fg[1],
+                fg[2],
+                (if hovered { 1.0 } else { 0.82 }) * content_alpha,
+            );
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &label_w,
+                    &tf.home_question,
+                    &to_d2d_rect(q_rect),
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+
+            let shortcut_left = (q_rect.left + label_px + 11.0 * scale).round();
+            if q_rect.right > shortcut_left + 16.0 * scale {
+                let shortcut_rect = D2D_RECT_F {
+                    left: shortcut_left,
+                    top: (q_rect.top + 0.5 * scale).round(),
+                    right: q_rect.right,
+                    bottom: q_rect.bottom,
+                };
+                let shortcut_w: Vec<u16> = "Ctrl + Alt + Space".encode_utf16().collect();
+                self.set_raw_color(
+                    sec[0],
+                    sec[1],
+                    sec[2],
+                    (if hovered { 0.76 } else { 0.48 }) * content_alpha,
+                );
+                unsafe {
+                    self.d2d_ctx.DrawText(
+                        &shortcut_w,
+                        &tf.home_card_badge,
+                        &shortcut_rect,
+                        &self.accent_brush,
+                        text_opts,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
+        }
+    }
+
+    fn draw_timer_slide(
+        &self,
+        state: &NotchState,
+        is_id: bool,
+        pill: PillRect,
+        scale: f32,
+        alpha: f32,
+    ) {
         let Some(ref tf) = self.text_formats else {
             return;
         };
@@ -3677,15 +4876,31 @@ impl NotchRenderer {
             radiusY: 14.0 * scale,
         };
         let (start_label, start_text_rgb, start_bg_a) = if state.timer_running {
-            ("Pause", 0.04, if start_hover { 1.0 } else { 0.92 })
+            (
+                tr(is_id, "Pause", "Jeda"),
+                0.04,
+                if start_hover { 1.0 } else { 0.92 },
+            )
         } else if is_paused {
-            ("Resume", 0.04, if start_hover { 1.0 } else { 0.92 })
+            (
+                tr(is_id, "Resume", "Lanjut"),
+                0.04,
+                if start_hover { 1.0 } else { 0.92 },
+            )
         } else if state.timer_finished {
-            ("Restart", 0.95, if start_hover { 0.08 } else { 0.0 })
+            (
+                tr(is_id, "Restart", "Ulang"),
+                0.95,
+                if start_hover { 0.08 } else { 0.0 },
+            )
         } else if remaining_now == 0 {
-            ("Start", 0.55, 0.08)
+            (tr(is_id, "Start", "Mulai"), 0.55, 0.08)
         } else {
-            ("Start", 0.04, if start_hover { 1.0 } else { 0.92 })
+            (
+                tr(is_id, "Start", "Mulai"),
+                0.04,
+                if start_hover { 1.0 } else { 0.92 },
+            )
         };
         if start_bg_a > 0.001 {
             self.set_accent(1.0, 1.0, 1.0, start_bg_a * alpha);
@@ -3723,7 +4938,7 @@ impl NotchRenderer {
             unsafe {
                 self.d2d_ctx.FillRoundedRectangle(&reset_rr, &self.accent_brush);
             }
-            let stop_w: Vec<u16> = "Stop".encode_utf16().collect();
+            let stop_w: Vec<u16> = tr(is_id, "Stop", "Henti").encode_utf16().collect();
             self.set_accent(1.0, 1.0, 1.0, 0.98 * alpha);
             unsafe {
                 self.d2d_ctx.DrawText(
@@ -3742,7 +4957,7 @@ impl NotchRenderer {
                     self.d2d_ctx.FillRoundedRectangle(&reset_rr, &self.accent_brush);
                 }
             }
-            let reset_w: Vec<u16> = "Reset".encode_utf16().collect();
+            let reset_w: Vec<u16> = tr(is_id, "Reset", "Atur Ulang").encode_utf16().collect();
             self.set_accent(
                 0.96,
                 0.50,
@@ -3762,10 +4977,153 @@ impl NotchRenderer {
         }
     }
 
-    fn draw_notepad_slide(&self, state: &NotchState, pill: PillRect, scale: f32, alpha: f32) {
+    pub fn last_notepad_scroll_px(&self) -> f32 {
+        self.notepad_last_scroll_y.get()
+    }
+
+    pub fn last_notepad_max_scroll_px(&self) -> f32 {
+        self.notepad_max_scroll_y.get()
+    }
+
+    pub fn last_translate_input_max_scroll_px(&self) -> f32 {
+        self.translate_input_max_scroll_px.get()
+    }
+
+    pub fn last_translate_output_max_scroll_px(&self) -> f32 {
+        self.translate_output_max_scroll_px.get()
+    }
+
+    /// Moves the Notepad caret up or down one visual line using the cached DirectWrite layout.
+    pub fn notepad_vertical_target_byte(
+        &self,
+        state: &NotchState,
+        scale: f32,
+        move_up: bool,
+    ) -> Option<usize> {
+        if state.notepad_text.is_empty() {
+            return None;
+        }
+        let cache_ref = self.notepad_layout_cache.borrow();
+        let cached = cache_ref.as_ref()?;
+        let cursor_u16 = state.notepad_cursor_utf16_offset();
+        let mut cx = 0.0f32;
+        let mut cy = 0.0f32;
+        let mut hit_m = DWRITE_HIT_TEST_METRICS::default();
+        if unsafe {
+            cached
+                .layout
+                .HitTestTextPosition(cursor_u16, false, &mut cx, &mut cy, &mut hit_m)
+        }
+        .is_err()
+        {
+            return None;
+        }
+        let line_h = if hit_m.height > 1.0 {
+            hit_m.height
+        } else {
+            16.0 * scale
+        };
+        let target_y = if move_up {
+            (cy - line_h * 0.5).max(0.0)
+        } else {
+            cy + line_h * 1.5
+        };
+        let mut is_trailing = FALSE;
+        let mut is_inside = FALSE;
+        let mut dst_m = DWRITE_HIT_TEST_METRICS::default();
+        if unsafe {
+            cached
+                .layout
+                .HitTestPoint(cx, target_y, &mut is_trailing, &mut is_inside, &mut dst_m)
+        }
+        .is_err()
+        {
+            return None;
+        }
+        let target_u16 = if is_trailing.as_bool() {
+            dst_m.textPosition.saturating_add(dst_m.length)
+        } else {
+            dst_m.textPosition
+        };
+        let mut acc_u16 = 0u32;
+        for (byte_idx, ch) in state.notepad_text.char_indices() {
+            if acc_u16 >= target_u16 {
+                return Some(byte_idx);
+            }
+            acc_u16 = acc_u16.saturating_add(ch.len_utf16() as u32);
+        }
+        Some(state.notepad_text.len())
+    }
+
+    /// Maps a client pixel coordinate inside the Notepad body to a valid UTF-8 byte offset
+    /// using the cached DirectWrite `IDWriteTextLayout::HitTestPoint`.
+    pub fn hit_test_notepad_point(
+        &self,
+        state: &NotchState,
+        pill: PillRect,
+        scale: f32,
+        x_px: f32,
+        y_px: f32,
+    ) -> Option<usize> {
+        if state.notepad_text.is_empty() {
+            return Some(0);
+        }
+        let s = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let layout = NotepadPaneLayout::compute(pill, s);
+        let pad = 12.0 * s;
+        let text_left = layout.body_rect.left + pad;
+        let text_top = layout.body_rect.top + pad;
+        let scroll_y = self.notepad_last_scroll_y.get();
+
+        let cache_ref = self.notepad_layout_cache.borrow();
+        let cached = cache_ref.as_ref()?;
+        let mut is_trailing = FALSE;
+        let mut is_inside = FALSE;
+        let mut hit_m = DWRITE_HIT_TEST_METRICS::default();
+        if unsafe {
+            cached.layout.HitTestPoint(
+                x_px - text_left,
+                (y_px - text_top) + scroll_y,
+                &mut is_trailing,
+                &mut is_inside,
+                &mut hit_m,
+            )
+        }
+        .is_err()
+        {
+            return None;
+        }
+        let target_u16 = if is_trailing.as_bool() {
+            hit_m.textPosition.saturating_add(hit_m.length)
+        } else {
+            hit_m.textPosition
+        };
+        let mut acc_u16 = 0u32;
+        for (byte_idx, ch) in state.notepad_text.char_indices() {
+            if acc_u16 >= target_u16 {
+                return Some(byte_idx);
+            }
+            acc_u16 = acc_u16.saturating_add(ch.len_utf16() as u32);
+        }
+        Some(state.notepad_text.len())
+    }
+
+    fn draw_notepad_slide(
+        &self,
+        state: &NotchState,
+        is_id: bool,
+        pill: PillRect,
+        scale: f32,
+        alpha: f32,
+    ) {
         let Some(ref tf) = self.text_formats else {
             return;
         };
+        let t_notes_start = Instant::now();
         let layout = NotepadPaneLayout::compute(pill, scale);
         let text_opts = D2D1_DRAW_TEXT_OPTIONS_CLIP;
 
@@ -3799,17 +5157,15 @@ impl NotchRenderer {
         }
 
         let pad = 12.0 * scale;
-        let line_h = 17.0 * scale;
         let text_left = layout.body_rect.left + pad;
+        let text_top = layout.body_rect.top + pad;
         let text_w = (layout.body_rect.width() - pad * 2.0).max(8.0 * scale);
-        let max_lines =
-            (((layout.body_rect.height() - pad * 2.0) / line_h).floor() as usize).max(1);
-        let lines: Vec<&str> = state.notepad_text.split('\n').collect();
-        let start = lines.len().saturating_sub(max_lines);
-        let visible = &lines[start..];
+        let text_h = (layout.body_rect.height() - pad * 2.0).max(16.0 * scale);
 
         if state.notepad_text.is_empty() && !state.notepad_editing {
-            let hint: Vec<u16> = "Click to type\u{2026}".encode_utf16().collect();
+            let hint: Vec<u16> = tr(is_id, "Click to type\u{2026}", "Klik untuk mengetik\u{2026}")
+                .encode_utf16()
+                .collect();
             self.set_accent(1.0, 1.0, 1.0, 0.35 * alpha);
             unsafe {
                 self.d2d_ctx.DrawText(
@@ -3821,77 +5177,192 @@ impl NotchRenderer {
                     DWRITE_MEASURING_MODE_NATURAL,
                 );
             }
+            return;
         }
 
-        for (i, line) in visible.iter().enumerate() {
-            let y0 = layout.body_rect.top + pad + i as f32 * line_h;
-            let line_rect = D2D_RECT_F {
-                left: text_left,
-                top: y0,
-                right: text_left + text_w,
-                bottom: y0 + line_h,
-            };
-            let wide: Vec<u16> = line.encode_utf16().collect();
-            self.set_accent(1.0, 1.0, 1.0, 0.88 * alpha);
-            unsafe {
-                self.d2d_ctx.DrawText(
-                    &wide,
-                    &tf.artist,
-                    &line_rect,
-                    &self.accent_brush,
-                    text_opts,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
+        // Reuse cached `IDWriteTextLayout` unless text revision, width, or DPI scale changed.
+        let width_key = text_w.round().max(1.0) as u32;
+        let scale_bits = scale.to_bits();
+        let mut cache_ref = self.notepad_layout_cache.borrow_mut();
+        let needs_rebuild = match cache_ref.as_ref() {
+            Some(c) => {
+                c.revision != state.notepad_revision
+                    || c.width_px != width_key
+                    || c.scale_bits != scale_bits
             }
-        }
-
-        // Steady caret at the end of the last visible line while editing.
-        if state.notepad_editing {
-            let last_i = visible.len().saturating_sub(1);
-            let last_line = visible.last().copied().unwrap_or("");
-            let y0 = layout.body_rect.top + pad + last_i as f32 * line_h;
-            let mut caret_x = text_left;
-            let wide: Vec<u16> = last_line.encode_utf16().collect();
-            if let Ok(text_layout) = unsafe {
+            None => true,
+        };
+        if needs_rebuild {
+            let wide: Vec<u16> = state.notepad_text.encode_utf16().collect();
+            if let Ok(new_layout) = unsafe {
                 self.dwrite_factory.CreateTextLayout(
                     &wide,
-                    &tf.artist,
+                    &tf.translate_body,
                     text_w,
-                    line_h,
+                    4096.0,
                 )
             } {
-                let mut metrics = DWRITE_TEXT_METRICS::default();
-                if unsafe { text_layout.GetMetrics(&mut metrics) }.is_ok() {
-                    caret_x += metrics.widthIncludingTrailingWhitespace.min(text_w);
+                *cache_ref = Some(CachedNotepadLayout {
+                    revision: state.notepad_revision,
+                    width_px: width_key,
+                    scale_bits,
+                    layout: new_layout,
+                });
+            }
+        }
+
+        if let Some(ref cached) = *cache_ref {
+            let dwrite_layout = &cached.layout;
+            let mut caret_x = 0.0f32;
+            let mut caret_y = 0.0f32;
+            let mut hit_m = DWRITE_HIT_TEST_METRICS::default();
+            let cursor_u16 = state.notepad_cursor_utf16_offset();
+            let _ = unsafe {
+                dwrite_layout.HitTestTextPosition(
+                    cursor_u16,
+                    false,
+                    &mut caret_x,
+                    &mut caret_y,
+                    &mut hit_m,
+                )
+            };
+            let caret_h = if hit_m.height > 1.0 {
+                hit_m.height
+            } else {
+                16.0 * scale
+            };
+
+            let mut total_m = DWRITE_TEXT_METRICS::default();
+            let total_h = if unsafe { dwrite_layout.GetMetrics(&mut total_m) }.is_ok() {
+                total_m.height.max(caret_y + caret_h)
+            } else {
+                caret_y + caret_h
+            };
+            let max_scroll = (total_h - text_h).max(0.0);
+            self.notepad_max_scroll_y.set(max_scroll);
+            let mut scroll_y = safe_clamp_f32(state.notepad_scroll_y, 0.0, max_scroll);
+            if state.notepad_editing && state.notepad_follow_caret {
+                if caret_y + caret_h > scroll_y + text_h {
+                    scroll_y = (caret_y + caret_h - text_h).min(max_scroll);
+                } else if caret_y < scroll_y {
+                    scroll_y = caret_y.max(0.0);
                 }
             }
-            self.set_accent(1.0, 1.0, 1.0, 0.90 * alpha);
+            self.notepad_last_scroll_y.set(scroll_y);
+
+            let clip_rect = D2D_RECT_F {
+                left: text_left - 2.0 * scale,
+                top: text_top - 1.0 * scale,
+                right: text_left + text_w + 2.0 * scale,
+                bottom: text_top + text_h + 1.0 * scale,
+            };
             unsafe {
-                self.d2d_ctx.DrawLine(
-                    Vector2 {
-                        x: caret_x + 1.0 * scale,
-                        y: y0 + 2.0 * scale,
-                    },
-                    Vector2 {
-                        x: caret_x + 1.0 * scale,
-                        y: y0 + line_h - 2.0 * scale,
-                    },
-                    &self.accent_brush,
-                    (1.2 * scale).max(1.0),
-                    None,
-                );
+                self.d2d_ctx
+                    .PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             }
+
+            // Selection highlight (`Ctrl+A` / `Shift+Arrow` / mouse drag) via cached `IDWriteTextLayout`.
+            if state.notepad_editing {
+                if let Some((sel_start, sel_len)) = state.notepad_selection_utf16_range() {
+                    let mut actual_count = 0u32;
+                    let _ = unsafe {
+                        dwrite_layout.HitTestTextRange(
+                            sel_start,
+                            sel_len,
+                            text_left,
+                            text_top - scroll_y,
+                            None,
+                            &mut actual_count,
+                        )
+                    };
+                    if actual_count > 0 && actual_count <= 256 {
+                        let mut sel_boxes =
+                            vec![DWRITE_HIT_TEST_METRICS::default(); actual_count as usize];
+                        if unsafe {
+                            dwrite_layout.HitTestTextRange(
+                                sel_start,
+                                sel_len,
+                                text_left,
+                                text_top - scroll_y,
+                                Some(&mut sel_boxes),
+                                &mut actual_count,
+                            )
+                        }
+                        .is_ok()
+                        {
+                            self.set_raw_color(0.32, 0.60, 1.0, 0.30 * alpha);
+                            for b in sel_boxes.iter().take(actual_count as usize) {
+                                let r = D2D_RECT_F {
+                                    left: b.left,
+                                    top: b.top,
+                                    right: b.left + b.width.max(3.0 * scale),
+                                    bottom: b.top + b.height,
+                                };
+                                unsafe {
+                                    self.d2d_ctx.FillRectangle(&r, &self.accent_brush);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !state.notepad_text.is_empty() {
+                self.set_accent(1.0, 1.0, 1.0, 0.88 * alpha);
+                unsafe {
+                    self.d2d_ctx.DrawTextLayout(
+                        Vector2 {
+                            x: text_left,
+                            y: text_top - scroll_y,
+                        },
+                        dwrite_layout,
+                        &self.accent_brush,
+                        text_opts,
+                    );
+                }
+            }
+            if state.notepad_editing {
+                let cx = text_left + caret_x.min(text_w);
+                let cy0 = text_top + caret_y - scroll_y + 1.5 * scale;
+                let cy1 = text_top + caret_y + caret_h - scroll_y - 1.5 * scale;
+                self.set_accent(1.0, 1.0, 1.0, 0.92 * alpha);
+                unsafe {
+                    self.d2d_ctx.DrawLine(
+                        Vector2 { x: cx, y: cy0 },
+                        Vector2 { x: cx, y: cy1 },
+                        &self.accent_brush,
+                        (1.4 * scale).max(1.0),
+                        None,
+                    );
+                }
+            }
+            unsafe {
+                self.d2d_ctx.PopAxisAlignedClip();
+            }
+            tracing::debug!(
+                notes_draw_ms = format_args!("{:.3}", t_notes_start.elapsed().as_secs_f64() * 1000.0),
+                layout_rebuilt = needs_rebuild,
+                chars = state.notepad_text.len(),
+                "notch draw_notepad_slide profile"
+            );
         }
     }
 
-    fn draw_clipboard_slide(&self, state: &NotchState, pill: PillRect, scale: f32, alpha: f32) {
+    fn draw_clipboard_slide(
+        &self,
+        state: &NotchState,
+        is_id: bool,
+        pill: PillRect,
+        scale: f32,
+        alpha: f32,
+    ) {
         let Some(ref tf) = self.text_formats else {
             return;
         };
         let layout = ClipboardPaneLayout::compute(pill, state, scale);
         let text_opts = D2D1_DRAW_TEXT_OPTIONS_CLIP;
 
-        let title_w: Vec<u16> = "Clipboard".encode_utf16().collect();
+        let title_w: Vec<u16> = tr(is_id, "Clipboard", "Papan Klip").encode_utf16().collect();
         self.set_accent(0.97, 0.98, 0.99, alpha);
         unsafe {
             self.d2d_ctx.DrawText(
@@ -3907,7 +5378,9 @@ impl NotchRenderer {
         // Right side of Clipboard title row: subtle item count beside the Clear button.
         let total_items = state.clipboard_history.len() + state.file_shelf.len();
         if total_items > 0 {
-            let count_str = if total_items == 1 {
+            let count_str = if is_id {
+                format!("{total_items} item")
+            } else if total_items == 1 {
                 "1 item".to_owned()
             } else {
                 format!("{total_items} items")
@@ -3933,7 +5406,7 @@ impl NotchRenderer {
         }
 
         // Clear-history action: plain text with soft red accent (no border or pill background).
-        let clear_w: Vec<u16> = "Clear".encode_utf16().collect();
+        let clear_w: Vec<u16> = tr(is_id, "Clear", "Hapus").encode_utf16().collect();
         let is_light_clip = self.palette.foreground[0] < 0.5;
         if is_light_clip {
             self.set_raw_color(0.86, 0.15, 0.15, 0.85 * alpha);
@@ -3987,9 +5460,9 @@ impl NotchRenderer {
             ));
             let hint_alpha = alpha * expand_t;
             let header_hint_text: Vec<u16> = if drag_active {
-                "Drop to add to shelf"
+                tr(is_id, "Drop to add to shelf", "Lepas untuk tambah ke rak")
             } else {
-                "Drag & drop"
+                tr(is_id, "Drag & drop", "Seret & lepas")
             }
             .encode_utf16()
             .collect();
@@ -4113,9 +5586,9 @@ impl NotchRenderer {
             );
 
             let empty_caption: Vec<u16> = if drag_active {
-                "Drop to add to shelf"
+                tr(is_id, "Drop to add to shelf", "Lepas untuk tambah ke rak")
             } else {
-                "Drag & drop files"
+                tr(is_id, "Drag & drop files", "Seret & lepas file")
             }
             .encode_utf16()
             .collect();
@@ -4166,7 +5639,7 @@ impl NotchRenderer {
                 item.name.clone()
             };
             if !exists {
-                label.push_str("  (missing)");
+                label.push_str(tr(is_id, "  (missing)", "  (hilang)"));
             } else if let Some(size) = item.size_bytes {
                 label.push_str(&format!("  {} B", size));
             }
@@ -4212,7 +5685,11 @@ impl NotchRenderer {
         if state.clipboard_history.is_empty() {
             // The shelf empty state already advertises dropped files, so only the
             // clipboard list itself needs a placeholder here.
-            let hint_text = "No clipboard text yet";
+            let hint_text = tr(
+                is_id,
+                "No clipboard text yet",
+                "Belum ada riwayat papan klip",
+            );
             let hint: Vec<u16> = hint_text.encode_utf16().collect();
             let hint_top = if state.file_shelf.is_empty() {
                 layout.file_shelf_empty_rect.bottom + 8.0 * scale
@@ -4313,7 +5790,7 @@ impl NotchRenderer {
                         None,
                     );
                 }
-                let badge: Vec<u16> = "Copied".encode_utf16().collect();
+                let badge: Vec<u16> = tr(is_id, "Copied", "Disalin").encode_utf16().collect();
                 let badge_rect = D2D_RECT_F {
                     left: ck_x + 10.0 * scale,
                     top: rect.top,
@@ -4349,44 +5826,23 @@ impl NotchRenderer {
         let layout = TasksPaneLayout::compute(pill, state, scale);
         let text_opts = D2D1_DRAW_TEXT_OPTIONS_CLIP;
         let cal_t = safe_clamp_f32(state.calendar_progress, 0.0, 1.0);
+        let is_id = cfg.is_indonesian();
 
         // Green accent `#22C55E`
         const GREEN_R: f32 = 34.0 / 255.0;
         const GREEN_G: f32 = 197.0 / 255.0;
         const GREEN_B: f32 = 94.0 / 255.0;
 
-        // 1. Left Column Title: "Todo List" in crisp theme-aware white/dark ink.
-        let todo_rect = D2D_RECT_F {
-            left: layout.header_brand_rect.left,
-            top: layout.header_brand_rect.top,
-            right: layout.header_brand_rect.left + 38.0 * scale,
-            bottom: layout.header_brand_rect.bottom,
-        };
-        let list_rect = D2D_RECT_F {
-            left: todo_rect.right - 2.0 * scale,
-            top: layout.header_brand_rect.top,
-            right: layout.header_brand_rect.right,
-            bottom: layout.header_brand_rect.bottom,
-        };
-        let todo_w: Vec<u16> = "Todo".encode_utf16().collect();
-        let list_w: Vec<u16> = "List".encode_utf16().collect();
+        // 1. Left Column Title: "Todo List" / "Daftar Tugas" in crisp theme-aware white/dark ink.
+        let todo_title_w: Vec<u16> = tr(is_id, "Todo List", "Daftar Tugas")
+            .encode_utf16()
+            .collect();
         self.set_accent(0.97, 0.98, 0.99, alpha);
         unsafe {
             self.d2d_ctx.DrawText(
-                &todo_w,
+                &todo_title_w,
                 &tf.title,
-                &todo_rect,
-                &self.accent_brush,
-                text_opts,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
-        }
-        self.set_accent(0.97, 0.98, 0.99, alpha);
-        unsafe {
-            self.d2d_ctx.DrawText(
-                &list_w,
-                &tf.title,
-                &list_rect,
+                &to_d2d_rect(layout.header_brand_rect),
                 &self.accent_brush,
                 text_opts,
                 DWRITE_MEASURING_MODE_NATURAL,
@@ -4503,8 +5959,8 @@ impl NotchRenderer {
                     .FillRoundedRectangle(&active_rr, &self.accent_brush);
             }
 
-            let week_w: Vec<u16> = "Week".encode_utf16().collect();
-            let month_w: Vec<u16> = "Month".encode_utf16().collect();
+            let week_w: Vec<u16> = tr(is_id, "Week", "Minggu").encode_utf16().collect();
+            let month_w: Vec<u16> = tr(is_id, "Month", "Bulan").encode_utf16().collect();
             self.set_accent(
                 1.0,
                 1.0,
@@ -4692,8 +6148,10 @@ impl NotchRenderer {
             );
         }
 
-        // Subtitle "Task Done Today"
-        let sub_w: Vec<u16> = "Task Done Today".encode_utf16().collect();
+        // Subtitle "Task Done Today" / "Tugas Selesai Hari Ini"
+        let sub_w: Vec<u16> = tr(is_id, "Task Done Today", "Tugas Selesai Hari Ini")
+            .encode_utf16()
+            .collect();
         self.set_accent(0.74, 0.76, 0.82, 0.78 * alpha);
         unsafe {
             self.d2d_ctx.DrawText(
@@ -4706,29 +6164,40 @@ impl NotchRenderer {
             );
         }
 
-        // Bottom Left Pill Buttons: "+ Add Task" & "Edit Task"
+        // Bottom Left Pill Buttons: "Add Task" & "Edit Task"
         let add_rr = D2D1_ROUNDED_RECT {
             rect: to_d2d_rect(layout.add_btn_rect),
             radiusX: 14.0 * scale,
             radiusY: 14.0 * scale,
         };
-        self.set_accent(
-            1.0,
-            1.0,
-            1.0,
-            (if state.is_adding_task { 0.22 } else { 0.10 }) * alpha,
-        );
+        let add_fill_a = if state.is_adding_task {
+            if state.add_task_hovered { 0.28 } else { 0.22 }
+        } else if state.add_task_hovered {
+            0.20
+        } else {
+            0.10
+        };
+        self.set_accent(1.0, 1.0, 1.0, add_fill_a * alpha);
         unsafe {
             self.d2d_ctx.FillRoundedRectangle(&add_rr, &self.accent_brush);
         }
         let add_lbl: Vec<u16> = (if state.is_adding_task {
-            "Cancel"
+            tr(is_id, "Cancel", "Batal")
         } else {
-            "+ Add Task"
+            tr(is_id, "Add Task", "Tambah Tugas")
         })
         .encode_utf16()
         .collect();
-        self.set_accent(0.95, 0.96, 0.98, 0.92 * alpha);
+        self.set_accent(
+            0.95,
+            0.96,
+            0.98,
+            (if state.add_task_hovered || state.is_adding_task {
+                1.0
+            } else {
+                0.92
+            }) * alpha,
+        );
         unsafe {
             self.d2d_ctx.DrawText(
                 &add_lbl,
@@ -4745,24 +6214,35 @@ impl NotchRenderer {
             radiusX: 14.0 * scale,
             radiusY: 14.0 * scale,
         };
-        self.set_accent(
-            1.0,
-            1.0,
-            1.0,
-            (if state.is_editing_tasks { 0.22 } else { 0.10 }) * alpha,
-        );
+        let edit_fill_a = if state.is_editing_tasks {
+            if state.edit_task_hovered { 0.28 } else { 0.22 }
+        } else if state.edit_task_hovered {
+            0.20
+        } else {
+            0.10
+        };
+        self.set_accent(1.0, 1.0, 1.0, edit_fill_a * alpha);
         unsafe {
             self.d2d_ctx
                 .FillRoundedRectangle(&edit_rr, &self.accent_brush);
         }
         let edit_lbl: Vec<u16> = (if state.is_editing_tasks {
-            "Done Edit"
+            tr(is_id, "Done Edit", "Selesai Edit")
         } else {
-            "Edit Task"
+            tr(is_id, "Edit Task", "Edit Tugas")
         })
         .encode_utf16()
         .collect();
-        self.set_accent(0.95, 0.96, 0.98, 0.92 * alpha);
+        self.set_accent(
+            0.95,
+            0.96,
+            0.98,
+            (if state.edit_task_hovered || state.is_editing_tasks {
+                1.0
+            } else {
+                0.92
+            }) * alpha,
+        );
         unsafe {
             self.d2d_ctx.DrawText(
                 &edit_lbl,
@@ -4823,7 +6303,15 @@ impl NotchRenderer {
                     bottom: inp.bottom,
                 };
                 let (txt, col_a) = if state.new_task_title.is_empty() {
-                    ("Type task title + Enter...".to_owned(), 0.45 * alpha)
+                    (
+                        tr(
+                            is_id,
+                            "Type task title + Enter...",
+                            "Ketik judul tugas + Enter...",
+                        )
+                        .to_owned(),
+                        0.45 * alpha,
+                    )
                 } else {
                     (format!("{}|", state.new_task_title), 0.96 * alpha)
                 };
@@ -4885,7 +6373,7 @@ impl NotchRenderer {
                 let lt: Vec<u16> = "<".encode_utf16().collect();
                 let gt: Vec<u16> = ">".encode_utf16().collect();
                 let due_display = if state.new_task_no_date {
-                    "No Date"
+                    tr(is_id, "No Date", "Tanpa Tanggal")
                 } else {
                     state.new_task_due_date.as_str()
                 };
@@ -4926,7 +6414,7 @@ impl NotchRenderer {
                     self.d2d_ctx
                         .FillRoundedRectangle(&save_bg, &self.accent_brush);
                 }
-                let sv_lbl: Vec<u16> = "Save".encode_utf16().collect();
+                let sv_lbl: Vec<u16> = tr(is_id, "Save", "Simpan").encode_utf16().collect();
                 self.set_accent(1.0, 1.0, 1.0, alpha);
                 unsafe {
                     self.d2d_ctx.DrawText(
@@ -4955,9 +6443,17 @@ impl NotchRenderer {
                 bottom: layout.task_card_rect.bottom - 8.0 * scale,
             };
             let empty_text = if cfg.effective_google_calendar_ics_url().is_none() {
-                "No tasks \u{2014} click + Add Task\nCalendar belum diatur \u{2014} tambahkan di Settings \u{2192} Integrations (lokal & private)."
+                tr(
+                    is_id,
+                    "No tasks \u{2014} click Add Task\nCalendar not set \u{2014} add in Settings \u{2192} Integrations (local & private).",
+                    "Belum ada tugas \u{2014} klik Tambah Tugas\nCalendar belum diatur \u{2014} tambahkan di Settings \u{2192} Integrations (lokal & private).",
+                )
             } else {
-                "No tasks \u{2014} click + Add Task"
+                tr(
+                    is_id,
+                    "No tasks \u{2014} click Add Task",
+                    "Belum ada tugas \u{2014} klik Tambah Tugas",
+                )
             };
             let msg: Vec<u16> = empty_text.encode_utf16().collect();
             self.set_accent(0.75, 0.77, 0.82, 0.50 * alpha);
@@ -5318,13 +6814,15 @@ impl NotchRenderer {
                 );
             }
 
-            const DOW: [&str; 7] = ["S", "M", "T", "W", "T", "F", "S"];
+            const DOW_EN: [&str; 7] = ["S", "M", "T", "W", "T", "F", "S"];
+            const DOW_ID: [&str; 7] = ["M", "S", "S", "R", "K", "J", "S"];
+            let dow = if is_id { &DOW_ID } else { &DOW_EN };
             let cal_left = layout.cal_prev_rect.left;
             let cal_w = (layout.month_btn_rect.right - cal_left).max(70.0 * scale);
             let col_w = cal_w / 7.0;
             let dow_top = layout.cal_prev_rect.bottom + 2.0 * scale;
             self.set_accent(0.68, 0.72, 0.78, 0.65 * cal_alpha);
-            for (i, label) in DOW.iter().enumerate() {
+            for (i, label) in dow.iter().enumerate() {
                 let r = D2D_RECT_F {
                     left: cal_left + (i as f32) * col_w,
                     top: dow_top,
@@ -5680,6 +7178,7 @@ impl NotchRenderer {
     fn draw_lyrics_right_pane(
         &self,
         state: &NotchState,
+        is_id: bool,
         layout: LyricsSplitLayout,
         scale: f32,
         alpha: f32,
@@ -5702,25 +7201,61 @@ impl NotchRenderer {
             );
         }
 
-        // Top-right collapse icon inside lyrics panel: facing chevrons (`><`).
+        // Top-right one-line lyrics toggle icon (`^` when OFF, `v` when ON).
         let min_hovered = state.hovered_button == Some(MediaButton::LyricsMinimizeSingle);
-        self.draw_control_backdrop(layout.minimize_rect, min_hovered, false, alpha);
+        self.draw_control_backdrop(
+            layout.minimize_rect,
+            min_hovered,
+            state.lyrics_pinned_single,
+            alpha,
+        );
         self.draw_minimize_single_icon(
             layout.minimize_rect,
+            state.lyrics_pinned_single,
             scale,
-            if min_hovered {
+            if min_hovered || state.lyrics_pinned_single {
                 0.96 * alpha
             } else {
                 0.68 * alpha
             },
         );
+        if min_hovered {
+            if let Some(ref tf) = self.text_formats {
+                let tip = if state.lyrics_pinned_single {
+                    tr(is_id, "Turn off one-line lyrics", "Matikan lirik satu baris")
+                } else {
+                    tr(is_id, "Pin one-line lyrics", "Sematkan lirik satu baris")
+                };
+                let tip_w: Vec<u16> = tip.encode_utf16().collect();
+                let tip_rc = D2D_RECT_F {
+                    left: (layout.minimize_rect.left - 148.0 * scale).max(layout.divider_x + 6.0 * scale),
+                    top: layout.minimize_rect.top,
+                    right: layout.minimize_rect.left - 6.0 * scale,
+                    bottom: layout.minimize_rect.bottom,
+                };
+                let fg = self.palette.foreground;
+                self.set_raw_color(fg[0], fg[1], fg[2], 0.68 * alpha);
+                unsafe {
+                    self.d2d_ctx.DrawText(
+                        &tip_w,
+                        &tf.screen_time_dur,
+                        &tip_rc,
+                        &self.accent_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
+        }
 
         // Right pane: 3 synced lyric lines or dimmed status text.
         if let Some(ref tf) = self.text_formats {
             let text_opts = D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
             match state.lyrics_status {
                 LyricsStatus::Loading => {
-                    let utf16: Vec<u16> = "Searching...".encode_utf16().collect();
+                    let utf16: Vec<u16> = tr(is_id, "Searching...", "Mencari...")
+                        .encode_utf16()
+                        .collect();
                     let rect = to_d2d_rect(layout.status_rect);
                     self.set_accent(1.0, 1.0, 1.0, 0.45 * alpha);
                     unsafe {
@@ -5737,7 +7272,7 @@ impl NotchRenderer {
                 LyricsStatus::OfflineUnavailable
                 | LyricsStatus::NotFound
                 | LyricsStatus::Idle => {
-                    let utf16: Vec<u16> = "Not Available".encode_utf16().collect();
+                    let utf16: Vec<u16> = tr(is_id, "Not Available", "Tidak Tersedia").encode_utf16().collect();
                     let rect = to_d2d_rect(layout.status_rect);
                     self.set_accent(1.0, 1.0, 1.0, 0.45 * alpha);
                     unsafe {
@@ -5753,7 +7288,7 @@ impl NotchRenderer {
                 }
                 LyricsStatus::Ready(ref lines) => {
                     if lines.is_empty() {
-                        let utf16: Vec<u16> = "Not Available".encode_utf16().collect();
+                        let utf16: Vec<u16> = tr(is_id, "Not Available", "Tidak Tersedia").encode_utf16().collect();
                         let rect = to_d2d_rect(layout.status_rect);
                         self.set_accent(1.0, 1.0, 1.0, 0.45 * alpha);
                         unsafe {
@@ -5911,24 +7446,28 @@ impl NotchRenderer {
     ) {
         self.draw_album_art_box(layout.art_rect, 12.0 * scale, scale, alpha);
 
+        let is_id = cfg.is_indonesian();
         let (title_text, artist_text) = if state.media.has_session {
             let t = if state.media.title.is_empty() {
-                "Unknown Title"
+                tr(is_id, "Unknown Title", "Judul Tidak Diketahui")
             } else {
                 state.media.title.as_str()
             };
             let a = if state.media.artist.is_empty() {
                 if state.media.is_playing {
-                    "Playing"
+                    tr(is_id, "Playing", "Memutar")
                 } else {
-                    "Paused"
+                    tr(is_id, "Paused", "Dijeda")
                 }
             } else {
                 state.media.artist.as_str()
             };
             (t, a)
         } else {
-            ("Not Playing", "No active media session")
+            (
+                tr(is_id, "Not Playing", "Tidak Memutar"),
+                tr(is_id, "No active media session", "Tidak ada sesi media aktif"),
+            )
         };
 
         // Mini 4-bar equalizer at the right edge of the title row (animated while playing, calm idle when paused).
@@ -6547,38 +8086,44 @@ impl NotchRenderer {
         }
     }
 
-    /// Draws a slim upward chevron (`^`) minimize icon with round stroke caps,
-    /// signifying collapsing `LyricsSplit` upward into a single-line pill.
-    fn draw_minimize_single_icon(&self, rect: PillRect, scale: f32, alpha: f32) {
+    /// Draws a slim chevron toggle icon with round stroke caps:
+    /// - `pinned_single == false`: upward chevron (`^`) to enable/pin one-line lyrics.
+    /// - `pinned_single == true`: downward chevron (`v`) to disable one-line lyrics.
+    fn draw_minimize_single_icon(
+        &self,
+        rect: PillRect,
+        pinned_single: bool,
+        scale: f32,
+        alpha: f32,
+    ) {
         let (cx, cy) = rect.center();
         let stroke = (1.7 * scale).max(1.2);
         let half_w = 5.0 * scale;
         let half_h = 2.8 * scale;
         let style = self.round_stroke_style.as_ref();
+        let (edge_y, apex_y) = if pinned_single {
+            (cy - half_h, cy + half_h)
+        } else {
+            (cy + half_h, cy - half_h)
+        };
 
         self.set_accent(1.0, 1.0, 1.0, alpha);
         unsafe {
             self.d2d_ctx.DrawLine(
                 Vector2 {
                     x: cx - half_w,
-                    y: cy + half_h,
+                    y: edge_y,
                 },
-                Vector2 {
-                    x: cx,
-                    y: cy - half_h,
-                },
+                Vector2 { x: cx, y: apex_y },
                 &self.accent_brush,
                 stroke,
                 style,
             );
             self.d2d_ctx.DrawLine(
-                Vector2 {
-                    x: cx,
-                    y: cy - half_h,
-                },
+                Vector2 { x: cx, y: apex_y },
                 Vector2 {
                     x: cx + half_w,
-                    y: cy + half_h,
+                    y: edge_y,
                 },
                 &self.accent_brush,
                 stroke,
@@ -6792,10 +8337,11 @@ impl NotchRenderer {
             if let Ok(grad_brush) =
                 unsafe { self.d2d_ctx.CreateRadialGradientBrush(&props, None, &stop_coll) }
             {
+                let ear_pad = (24.0 * scale).max(pill.width() * 0.14);
                 let glow_band = D2D_RECT_F {
-                    left: pill.left,
+                    left: pill.left - ear_pad,
                     top: (pill.bottom - ry).max(pill.top),
-                    right: pill.right,
+                    right: pill.right + ear_pad,
                     bottom: pill.bottom,
                 };
                 unsafe {
@@ -7267,7 +8813,13 @@ impl NotchRenderer {
                 self.d2d_ctx
                     .CreateRadialGradientBrush(&props, None, &stop_coll)
             } {
-                let bg_rc = to_d2d_rect(pill);
+                let ear_pad = (pill.width() * 0.14).max(24.0);
+                let bg_rc = D2D_RECT_F {
+                    left: pill.left - ear_pad,
+                    top: pill.top,
+                    right: pill.right + ear_pad,
+                    bottom: pill.bottom,
+                };
                 unsafe {
                     self.d2d_ctx.FillRectangle(&bg_rc, &brush);
                 }
@@ -7356,7 +8908,13 @@ impl NotchRenderer {
                 self.d2d_ctx
                     .CreateRadialGradientBrush(&props, None, &stop_coll)
             } {
-                let bg_rc = to_d2d_rect(pill);
+                let ear_pad = (pill.width() * 0.14).max(24.0);
+                let bg_rc = D2D_RECT_F {
+                    left: pill.left - ear_pad,
+                    top: pill.top,
+                    right: pill.right + ear_pad,
+                    bottom: pill.bottom,
+                };
                 unsafe {
                     self.d2d_ctx.FillRectangle(&bg_rc, &brush);
                 }
@@ -7453,10 +9011,11 @@ impl NotchRenderer {
                 self.d2d_ctx
                     .CreateRadialGradientBrush(&props, None, &stop_collection)
             } {
+                let ear_pad = (24.0 * scale).max(pill.width() * 0.14);
                 let glow_rect = D2D_RECT_F {
-                    left: pill.left,
+                    left: pill.left - ear_pad,
                     top: (pill.bottom - ry).max(pill.top),
-                    right: pill.right,
+                    right: pill.right + ear_pad,
                     bottom: pill.bottom,
                 };
                 unsafe {
@@ -7551,10 +9110,11 @@ impl NotchRenderer {
             if let Ok(grad_brush) =
                 unsafe { self.d2d_ctx.CreateRadialGradientBrush(&props, None, &stop_collection) }
             {
+                let ear_pad = (24.0 * scale).max(pill.width() * 0.14);
                 let glow_band = D2D_RECT_F {
-                    left: pill.left,
+                    left: pill.left - ear_pad,
                     top: (pill.bottom - ry).max(pill.top),
-                    right: pill.right,
+                    right: pill.right + ear_pad,
                     bottom: pill.bottom,
                 };
                 unsafe {
@@ -7607,6 +9167,8 @@ impl NotchRenderer {
             layout.source_next_rect,
             tr.source_lang_name(),
             tr.hovered_hit == Some(TranslateHit::SourcePrev),
+            tr.hovered_hit == Some(TranslateHit::SourceLabel)
+                || tr.open_dropdown == Some(crate::notch::translate::TranslateDropdown::Source),
             tr.hovered_hit == Some(TranslateHit::SourceNext),
             surf_rgb,
             pill_fill_a,
@@ -7625,6 +9187,8 @@ impl NotchRenderer {
             layout.target_next_rect,
             tr.target_lang_name(),
             tr.hovered_hit == Some(TranslateHit::TargetPrev),
+            tr.hovered_hit == Some(TranslateHit::TargetLabel)
+                || tr.open_dropdown == Some(crate::notch::translate::TranslateDropdown::Target),
             tr.hovered_hit == Some(TranslateHit::TargetNext),
             surf_rgb,
             pill_fill_a,
@@ -7774,8 +9338,15 @@ impl NotchRenderer {
                 .PushAxisAlignedClip(&in_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
 
+        let is_id = cfg.is_indonesian();
         if tr.input_text.is_empty() {
-            let placeholder: Vec<u16> = "Type or paste text to translate…".encode_utf16().collect();
+            let placeholder: Vec<u16> = self::tr(
+                is_id,
+                "Type or paste text to translate\u{2026}",
+                "Ketik atau tempel teks untuk diterjemahkan\u{2026}",
+            )
+            .encode_utf16()
+            .collect();
             self.set_raw_color(sec[0], sec[1], sec[2], 0.52 * alpha);
             unsafe {
                 self.d2d_ctx.DrawText(
@@ -7839,6 +9410,7 @@ impl NotchRenderer {
                     caret_y + caret_h
                 };
                 let max_scroll = (total_h - in_h).max(0.0);
+                self.translate_input_max_scroll_px.set(max_scroll);
                 let mut scroll_y = safe_clamp_f32(tr.input_scroll_px, 0.0, max_scroll);
                 if tr.editing {
                     if caret_y + caret_h > scroll_y + in_h {
@@ -8052,7 +9624,9 @@ impl NotchRenderer {
                 }
             }
             TranslateStatus::Loading if tr.output_text.is_empty() => {
-                let wide: Vec<u16> = "Translating…".encode_utf16().collect();
+                let wide: Vec<u16> = self::tr(is_id, "Translating\u{2026}", "Menerjemahkan\u{2026}")
+                    .encode_utf16()
+                    .collect();
                 self.set_raw_color(sec[0], sec[1], sec[2], 0.65 * alpha);
                 unsafe {
                     self.d2d_ctx.DrawText(
@@ -8092,6 +9666,7 @@ impl NotchRenderer {
                         out_h
                     };
                     let max_scroll = (total_h - out_h).max(0.0);
+                    self.translate_output_max_scroll_px.set(max_scroll);
                     let scroll_y = safe_clamp_f32(tr.output_scroll_px, 0.0, max_scroll);
                     let text_alpha = if tr.status == TranslateStatus::Loading {
                         0.58 * alpha
@@ -8152,9 +9727,13 @@ impl NotchRenderer {
             self.d2d_ctx
                 .DrawRoundedRectangle(&copy_rr, &self.accent_brush, stroke_1px, None);
         }
-        let copy_label: Vec<u16> = if copied_fresh { "Copied" } else { "Copy" }
-            .encode_utf16()
-            .collect();
+        let copy_label: Vec<u16> = if copied_fresh {
+            self::tr(is_id, "Copied", "Disalin")
+        } else {
+            self::tr(is_id, "Copy", "Salin")
+        }
+        .encode_utf16()
+        .collect();
         if copied_fresh {
             self.set_raw_color(accent_blue[0], accent_blue[1], accent_blue[2], 0.98 * alpha);
         } else if can_copy {
@@ -8179,9 +9758,13 @@ impl NotchRenderer {
         }
 
         // ── 4. FOOTER: `Translated by Gemini · Ctrl+Z undo · Ctrl+Shift+Z redo` ──
-        let footer_w: Vec<u16> = "Translated by Gemini · Ctrl+Z undo · Ctrl+Shift+Z redo"
-            .encode_utf16()
-            .collect();
+        let footer_w: Vec<u16> = self::tr(
+            is_id,
+            "Translated by Gemini \u{00B7} Ctrl+Z undo \u{00B7} Ctrl+Shift+Z redo",
+            "Diterjemahkan oleh Gemini \u{00B7} Ctrl+Z urung \u{00B7} Ctrl+Shift+Z ulang",
+        )
+        .encode_utf16()
+        .collect();
         self.set_raw_color(sec[0], sec[1], sec[2], 0.62 * alpha);
         unsafe {
             self.d2d_ctx.DrawText(
@@ -8373,6 +9956,7 @@ impl NotchRenderer {
         next_rect: PillRect,
         lang_name: &str,
         prev_hovered: bool,
+        label_hovered: bool,
         next_hovered: bool,
         surf_rgb: [f32; 3],
         fill_a: f32,
@@ -8470,8 +10054,34 @@ impl NotchRenderer {
             }
         }
 
+        if label_hovered {
+            let inset = 2.0 * scale;
+            let h_rect = PillRect {
+                left: label_rect.left + inset,
+                top: label_rect.top + inset,
+                right: (label_rect.right - inset).max(label_rect.left + inset),
+                bottom: (label_rect.bottom - inset).max(label_rect.top + inset),
+            };
+            let hr = h_rect.height() * 0.5;
+            self.set_raw_color(surf_rgb[0], surf_rgb[1], surf_rgb[2], hover_a * alpha);
+            unsafe {
+                self.d2d_ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: to_d2d_rect(h_rect),
+                        radiusX: hr,
+                        radiusY: hr,
+                    },
+                    &self.accent_brush,
+                );
+            }
+        }
         let lang_w: Vec<u16> = lang_name.encode_utf16().collect();
-        self.set_raw_color(fg[0], fg[1], fg[2], 0.95 * alpha);
+        self.set_raw_color(
+            fg[0],
+            fg[1],
+            fg[2],
+            (if label_hovered { 1.0 } else { 0.92 }) * alpha,
+        );
         unsafe {
             self.d2d_ctx.DrawText(
                 &lang_w,
@@ -8603,53 +10213,84 @@ impl NotchRenderer {
         Some(metrics.widthIncludingTrailingWhitespace.max(0.0))
     }
 
-    /// Builds the filled hardware-notch silhouette (concave top ears fused flush with `y = 0`
-    /// and smooth spring-driven bottom corners) alongside an open inner rim border path.
+    /// Builds the filled notch silhouette and rim border path, smoothly morphing between:
+    /// - `hanging_t = 1.0`: docked hardware notch with concave top ears fused to `pill.top`,
+    /// - `hanging_t = 0.0`: detached 4-corner rounded floating pill.
+    ///
+    /// Returns `(fill_geo, border_geo, ear_r)` so the caller can size the layer `contentBounds`
+    /// to include both concave ears.
     fn build_notch_geometries(
         &self,
         pill: PillRect,
         dpi_scale: f32,
         animated_bottom_r_px: f32,
         stroke_px: f32,
-    ) -> Result<(ID2D1PathGeometry, ID2D1PathGeometry), String> {
+        hanging_t: f32,
+    ) -> Result<(ID2D1PathGeometry, ID2D1PathGeometry, f32), String> {
         let w = pill.width();
         let h = pill.height();
 
         let expand_factor = ((h - 34.0 * dpi_scale) / (116.0 * dpi_scale)).clamp(0.0, 1.0);
         let target_ear_r = (11.0 + 5.0 * expand_factor) * dpi_scale;
+        // Clamp ear radius proportionally to the active pill height & width so short alert pills
+        // (e.g. Timer Done 52 DIP, Compact 34 DIP) keep a clean vertical side wall without pinching.
+        let full_ear_r = target_ear_r.min(h * 0.28).min(w * 0.10);
+        let full_pill_r = animated_bottom_r_px.min(h * 0.5).min(w * 0.5);
 
-        let ear_r = target_ear_r.min(h * 0.36).min(w * 0.12);
-        let bottom_r = animated_bottom_r_px
-            .min((h - ear_r).max(2.0))
-            .min(w * 0.45);
+        let t = hanging_t.clamp(0.0, 1.0);
+        let (ear_r, top_r) = if t >= 0.5 {
+            let ear_t = (t - 0.5) * 2.0;
+            (full_ear_r * ear_t, 0.0)
+        } else {
+            let round_t = (0.5 - t) * 2.0;
+            (0.0, full_pill_r * round_t)
+        };
+
+        let max_bottom_r = if ear_r > 0.05 {
+            // Reserve at least ~20% vertical side wall between concave top ear and bottom corner.
+            (h - ear_r - (h * 0.18).max(4.0 * dpi_scale)).max(4.0 * dpi_scale)
+        } else {
+            (h - top_r).max(2.0)
+        };
+        let bottom_r = animated_bottom_r_px.min(max_bottom_r).min(w * 0.45);
 
         let fill_geo = create_notch_path(
             &self.gpu,
             pill.left,
+            pill.top,
             pill.right,
             pill.bottom,
             ear_r,
+            top_r,
             bottom_r,
             true,
         )?;
 
         let half_stroke = stroke_px * 0.5;
         let inset_left = pill.left + half_stroke;
+        let inset_top = if ear_r > 0.05 {
+            pill.top
+        } else {
+            pill.top + half_stroke
+        };
         let inset_right = (pill.right - half_stroke).max(inset_left + 1.0);
-        let inset_bottom = (pill.bottom - half_stroke).max(1.0);
+        let inset_bottom = (pill.bottom - half_stroke).max(inset_top + 1.0);
+        let inset_top_r = (top_r - half_stroke).max(0.0);
         let inset_bottom_r = (bottom_r - half_stroke).max(1.0);
 
         let border_geo = create_notch_path(
             &self.gpu,
             inset_left,
+            inset_top,
             inset_right,
             inset_bottom,
             ear_r,
+            inset_top_r,
             inset_bottom_r,
             false,
         )?;
 
-        Ok((fill_geo, border_geo))
+        Ok((fill_geo, border_geo, ear_r))
     }
 
     /// Renders a smooth 4-point Gemini sparkle glyph centered at `(cx, cy)`.
@@ -8796,10 +10437,11 @@ impl NotchRenderer {
                 self.d2d_ctx
                     .CreateRadialGradientBrush(&props, None, &stop_collection)
             } {
+                let ear_pad = (24.0 * scale).max(pill.width() * 0.14);
                 let glow_rect = D2D_RECT_F {
-                    left: pill.left,
+                    left: pill.left - ear_pad,
                     top: (pill.bottom - ry).max(pill.top),
-                    right: pill.right,
+                    right: pill.right + ear_pad,
                     bottom: pill.bottom,
                 };
                 unsafe {
@@ -9075,10 +10717,15 @@ impl NotchRenderer {
 
         if state.chat.input_text.is_empty() {
             let missing_api_key = cfg.effective_gemini_api_key().is_none();
+            let is_id = cfg.is_indonesian();
             let placeholder_str = if missing_api_key {
-                "API key belum diatur \u{2014} tambahkan di Settings \u{2192} Integrations (disimpan lokal & private)."
+                tr(
+                    is_id,
+                    "API key not set \u{2014} add in Settings \u{2192} Integrations (stored locally & private).",
+                    "API key belum diatur \u{2014} tambahkan di Settings \u{2192} Integrations (disimpan lokal & private).",
+                )
             } else {
-                "Ask anything..."
+                tr(is_id, "Ask anything...", "Tanya apa saja...")
             };
             let placeholder: Vec<u16> = placeholder_str.encode_utf16().collect();
             let placeholder_tf = if missing_api_key {
@@ -9666,7 +11313,10 @@ impl NotchRenderer {
                     );
                 }
 
-                let thinking_w: Vec<u16> = "Thinking...".encode_utf16().collect();
+        let is_id = cfg.is_indonesian();
+        let thinking_w: Vec<u16> = tr(is_id, "Thinking...", "Berpikir...")
+            .encode_utf16()
+            .collect();
                 let think_rc = D2D_RECT_F {
                     left: view.left + 2.0 * scale,
                     top: cursor_y + 21.0 * scale,
@@ -9737,9 +11387,13 @@ impl NotchRenderer {
             }
         }
 
-        let footer_w: Vec<u16> = "Press Enter to send \u{00B7} Shift+Enter for newline"
-            .encode_utf16()
-            .collect();
+        let footer_w: Vec<u16> = tr(
+            cfg.is_indonesian(),
+            "Press Enter to send \u{00B7} Shift+Enter for newline",
+            "Tekan Enter untuk kirim \u{00B7} Shift+Enter baris baru",
+        )
+        .encode_utf16()
+        .collect();
         self.set_raw_color(sec[0], sec[1], sec[2], 0.50 * alpha);
         unsafe {
             self.d2d_ctx.DrawText(
@@ -9818,10 +11472,11 @@ impl NotchRenderer {
                 self.d2d_ctx
                     .CreateRadialGradientBrush(&props, None, &stop_collection)
             } {
+                let ear_pad = (24.0 * scale).max(pill.width() * 0.14);
                 let glow_rect = D2D_RECT_F {
-                    left: pill.left,
+                    left: pill.left - ear_pad,
                     top: pill.top,
-                    right: pill.right,
+                    right: pill.right + ear_pad,
                     bottom: pill.bottom,
                 };
                 unsafe {
@@ -9858,13 +11513,15 @@ impl NotchRenderer {
         };
 
         let is_light = cfg.effective_theme() == NotchTheme::Light;
-        let breath_phase =
-            (state.whatsapp_toast_breath_secs / WHATSAPP_TOAST_BREATH_CYCLE_SECS)
-                * std::f32::consts::TAU;
-        // Gentle breathing range: 70%..=100% of peak aura opacity (no harsh blink).
-        let breath = 0.70 + 0.30 * (0.5 + 0.5 * breath_phase.sin());
-        let wa_peak = (if is_light { 0.18 } else { 0.28 }) * alpha * breath;
-        self.draw_toast_ambient_glow(pill, [0.145, 0.827, 0.400], wa_peak, scale);
+        if !cfg.lyco_palet.is_disabled() {
+            let breath_phase =
+                (state.whatsapp_toast_breath_secs / WHATSAPP_TOAST_BREATH_CYCLE_SECS)
+                    * std::f32::consts::TAU;
+            // Gentle breathing range: 70%..=100% of peak aura opacity (no harsh blink).
+            let breath = 0.70 + 0.30 * (0.5 + 0.5 * breath_phase.sin());
+            let wa_peak = (if is_light { 0.18 } else { 0.28 }) * alpha * breath;
+            self.draw_toast_ambient_glow(pill, [0.145, 0.827, 0.400], wa_peak, scale);
+        }
 
         let fg = self.palette.foreground;
         let sec = self.palette.secondary;
@@ -10277,10 +11934,16 @@ impl NotchRenderer {
         self.draw_toast_ambient_glow(pill, COLOR_CRITICAL_RED_RGB, red_peak, scale);
 
         if state.whatsapp_toast_hovered {
+            let ear_pad = (24.0 * scale).max(pill.width() * 0.14);
+            let hover_rc = D2D_RECT_F {
+                left: pill.left - ear_pad,
+                top: pill.top,
+                right: pill.right + ear_pad,
+                bottom: pill.bottom,
+            };
             self.set_raw_color(fg[0], fg[1], fg[2], 0.06 * alpha);
             unsafe {
-                self.d2d_ctx
-                    .FillRectangle(&to_d2d_rect(pill), &self.accent_brush);
+                self.d2d_ctx.FillRectangle(&hover_rc, &self.accent_brush);
             }
         }
 
@@ -10515,6 +12178,181 @@ impl NotchRenderer {
         }
     }
 
+    /// Renders the flat, borderless left-extend System Monitor panel (`CPU`, `Memory`, `Disk`, `GPU`).
+    fn draw_sysmon_panel(
+        &self,
+        state: &NotchState,
+        is_light: bool,
+        panel: PillRect,
+        scale: f32,
+        alpha: f32,
+        tf: &CachedTextFormats,
+    ) {
+        if alpha <= 0.01 || panel.width() < 24.0 * scale {
+            return;
+        }
+        let fg = self.palette.foreground;
+        let sec = self.palette.secondary;
+        let text_opts = D2D1_DRAW_TEXT_OPTIONS_CLIP;
+        let snap = &state.sysmon;
+
+        // Calm header: "System" flush left.
+        let hdr_rect = D2D_RECT_F {
+            left: panel.left,
+            top: panel.top,
+            right: panel.right,
+            bottom: panel.top + 22.0 * scale,
+        };
+        let hdr_w: Vec<u16> = "System".encode_utf16().collect();
+        self.set_raw_color(fg[0], fg[1], fg[2], 0.90 * alpha);
+        unsafe {
+            self.d2d_ctx.DrawText(
+                &hdr_w,
+                &tf.title,
+                &hdr_rect,
+                &self.accent_brush,
+                text_opts,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+
+        let mem_sub = if snap.memory_total_gb > 0.1 {
+            format!("{:.1} / {:.0} GB", snap.memory_used_gb, snap.memory_total_gb)
+        } else {
+            String::new()
+        };
+        let gpu_sub = if snap.gpu_label.is_empty() {
+            "GPU".to_owned()
+        } else {
+            snap.gpu_label.clone()
+        };
+
+        let metrics: [(&str, Option<f32>, &str, [f32; 3]); 4] = [
+            ("CPU", snap.cpu_percent, "", [0.357, 0.608, 1.000]),
+            ("Memory", snap.memory_percent, &mem_sub, [0.204, 0.827, 0.600]),
+            ("Disk", snap.disk_percent, &snap.disk_detail, [0.961, 0.620, 0.043]),
+            ("GPU", snap.gpu_percent, &gpu_sub, [0.655, 0.545, 0.980]),
+        ];
+
+        let list_top = panel.top + 28.0 * scale;
+        let avail_h = (panel.bottom - list_top).max(80.0 * scale);
+        let row_gap = 6.0 * scale;
+        let row_h = ((avail_h - row_gap * 3.0) / 4.0).max(24.0 * scale);
+        let track_alpha = if is_light { 0.10 } else { 0.09 };
+        let bar_h = 3.0 * scale;
+
+        for (i, (label, pct_opt, detail, accent)) in metrics.iter().enumerate() {
+            let y0 = list_top + (i as f32) * (row_h + row_gap);
+            let top_line_h = 14.0 * scale;
+
+            // Left metric label
+            let lbl_rect = D2D_RECT_F {
+                left: panel.left,
+                top: y0,
+                right: (panel.right - 42.0 * scale).max(panel.left + 20.0 * scale),
+                bottom: y0 + top_line_h,
+            };
+            let lbl_w: Vec<u16> = label.encode_utf16().collect();
+            self.set_raw_color(fg[0], fg[1], fg[2], 0.90 * alpha);
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &lbl_w,
+                    &tf.spotlight_title,
+                    &lbl_rect,
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+
+            // Right-aligned percentage (or "—" while warming up / unavailable)
+            let pct_str = match pct_opt {
+                Some(p) => format!("{:.0}%", p.clamp(0.0, 100.0)),
+                None => "\u{2014}".to_owned(),
+            };
+            let pct_rect = D2D_RECT_F {
+                left: (panel.right - 44.0 * scale).max(panel.left),
+                top: y0,
+                right: panel.right,
+                bottom: y0 + top_line_h,
+            };
+            let pct_w: Vec<u16> = pct_str.encode_utf16().collect();
+            self.set_raw_color(fg[0], fg[1], fg[2], 0.94 * alpha);
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &pct_w,
+                    &tf.screen_time_dur,
+                    &pct_rect,
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+
+            // Optional compact detail line (e.g. "9.8 / 16 GB", "C: 182 GB free", "dGPU · RTX 4060")
+            let bar_y = if !detail.is_empty() {
+                let det_rect = D2D_RECT_F {
+                    left: panel.left,
+                    top: y0 + top_line_h + 1.0 * scale,
+                    right: panel.right,
+                    bottom: y0 + top_line_h + 13.0 * scale,
+                };
+                let det_w: Vec<u16> = detail.encode_utf16().collect();
+                self.set_raw_color(sec[0], sec[1], sec[2], 0.62 * alpha);
+                unsafe {
+                    self.d2d_ctx.DrawText(
+                        &det_w,
+                        &tf.spotlight_subtitle,
+                        &det_rect,
+                        &self.accent_brush,
+                        text_opts,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+                (y0 + top_line_h + 15.0 * scale).min(y0 + row_h - bar_h - 1.0 * scale)
+            } else {
+                (y0 + top_line_h + 5.0 * scale).min(y0 + row_h - bar_h - 1.0 * scale)
+            };
+
+            // Thin flat progress bar track + accent fill
+            let track_rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: panel.left,
+                    top: bar_y,
+                    right: panel.right,
+                    bottom: bar_y + bar_h,
+                },
+                radiusX: bar_h * 0.5,
+                radiusY: bar_h * 0.5,
+            };
+            self.set_raw_color(fg[0], fg[1], fg[2], track_alpha * alpha);
+            unsafe {
+                self.d2d_ctx
+                    .FillRoundedRectangle(&track_rr, &self.accent_brush);
+            }
+
+            let frac = pct_opt.unwrap_or(0.0).clamp(0.0, 100.0) / 100.0;
+            let fill_w = (panel.width() * frac).max(if frac > 0.005 { bar_h } else { 0.0 });
+            if fill_w > 0.5 {
+                let fill_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: panel.left,
+                        top: bar_y,
+                        right: (panel.left + fill_w).min(panel.right),
+                        bottom: bar_y + bar_h,
+                    },
+                    radiusX: bar_h * 0.5,
+                    radiusY: bar_h * 0.5,
+                };
+                self.set_raw_color(accent[0], accent[1], accent[2], 0.88 * alpha);
+                unsafe {
+                    self.d2d_ctx
+                        .FillRoundedRectangle(&fill_rr, &self.accent_brush);
+                }
+            }
+        }
+    }
+
     /// Renders the borderless 2-column Screen Time (Activity Monitor) slide:
     /// - Plain header: thin clock icon + `"Screen Time"` (left) and plain `"Today · Week"` toggle (right).
     /// - Left column (~55%): Top 5 apps with descending icon sizes (`32, 26, 22, 18, 15` DIP) in a
@@ -10541,7 +12379,7 @@ impl NotchRenderer {
             [0.957, 0.447, 0.714], // #F472B6 Muted Rose
         ];
 
-        let layout = ScreenTimePaneLayout::compute(pill, scale);
+        let layout = ScreenTimePaneLayout::compute(pill, state, scale);
         let is_light = cfg.effective_theme() == NotchTheme::Light;
         let fg = self.palette.foreground;
         let sec = self.palette.secondary;
@@ -10552,11 +12390,29 @@ impl NotchRenderer {
         };
         let text_opts = D2D1_DRAW_TEXT_OPTIONS_CLIP;
 
+        // ── 0. EXPANDABLE RIGHT PANEL: System Monitor (CPU, Memory, Disk, GPU) ──
+        let sm_t = safe_clamp_f32(state.sysmon_progress, 0.0, 1.0);
+        if sm_t > 0.01 && layout.sysmon_panel_rect.width() > 6.0 * scale {
+            let sm_alpha = alpha * ease_out_cubic(sm_t);
+            let clip_rc = to_d2d_rect(layout.sysmon_panel_rect);
+            unsafe {
+                self.d2d_ctx
+                    .PushAxisAlignedClip(&clip_rc, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            }
+            self.draw_sysmon_panel(state, is_light, layout.sysmon_panel_rect, scale, sm_alpha, tf);
+            unsafe {
+                self.d2d_ctx.PopAxisAlignedClip();
+            }
+        }
+
         // Gather Top 5 + Others data for Today
         let (total_secs, all_apps) = state.activity.summary_for(ActivityRange::Today);
 
-        // ── 1. CLEAN HEADER: "Screen Time" flush left (duplicate total removed) ──
-        let title_w: Vec<u16> = "Screen Time".encode_utf16().collect();
+        let is_id = cfg.is_indonesian();
+        // ── 1. CLEAN HEADER: "Activity" / "Aktivitas" flush left + System Monitor pulse icon toggle on right ──
+        let title_w: Vec<u16> = tr(is_id, "Activity", "Aktivitas")
+            .encode_utf16()
+            .collect();
         self.set_raw_color(fg[0], fg[1], fg[2], 0.96 * alpha);
         unsafe {
             self.d2d_ctx.DrawText(
@@ -10567,6 +12423,55 @@ impl NotchRenderer {
                 text_opts,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
+        }
+
+        // Minimalist pulse/activity waveform toggle button for System Monitor left-extend panel.
+        let btn_hovered =
+            state.hovered_screen_time_hit == Some(super::state::ScreenTimeHit::ToggleSysMon);
+        let btn_active = state.show_sysmon;
+        let (bcx, bcy) = layout.sysmon_btn_rect.center();
+        if btn_hovered || btn_active {
+            let r = layout.sysmon_btn_rect.width() * 0.5;
+            let fill_a = if btn_active {
+                if btn_hovered { 0.18 } else { 0.13 }
+            } else {
+                0.09
+            };
+            self.set_raw_color(fg[0], fg[1], fg[2], fill_a * alpha);
+            unsafe {
+                self.d2d_ctx.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { x: bcx, y: bcy },
+                        radiusX: r,
+                        radiusY: r,
+                    },
+                    &self.accent_brush,
+                );
+            }
+        }
+        let icon_a = if btn_active {
+            0.96
+        } else if btn_hovered {
+            0.88
+        } else {
+            0.54
+        } * alpha;
+        self.set_raw_color(fg[0], fg[1], fg[2], icon_a);
+        let st = self.round_stroke_style.as_ref();
+        let sw = (1.35 * scale).max(1.0);
+        let pts = [
+            Vector2 { x: bcx - 6.0 * scale, y: bcy },
+            Vector2 { x: bcx - 3.2 * scale, y: bcy },
+            Vector2 { x: bcx - 1.5 * scale, y: bcy - 4.5 * scale },
+            Vector2 { x: bcx + 1.2 * scale, y: bcy + 4.2 * scale },
+            Vector2 { x: bcx + 3.0 * scale, y: bcy },
+            Vector2 { x: bcx + 6.0 * scale, y: bcy },
+        ];
+        unsafe {
+            for seg in pts.windows(2) {
+                self.d2d_ctx
+                    .DrawLine(seg[0], seg[1], &self.accent_brush, sw, st);
+            }
         }
         let top_count = all_apps.len().min(5);
         let top_apps = &all_apps[..top_count];
@@ -10579,7 +12484,13 @@ impl NotchRenderer {
 
         // ── 2. LEFT COLUMN (~55%): Top 5 Apps (No Rank Numbers, Descending Icon Sizes) ──
         if top_apps.is_empty() || total_secs == 0 {
-            let empty_w: Vec<u16> = "No activity recorded yet".encode_utf16().collect();
+            let empty_w: Vec<u16> = tr(
+                is_id,
+                "No activity recorded yet",
+                "Belum ada aktivitas tercatat",
+            )
+            .encode_utf16()
+            .collect();
             self.set_raw_color(sec[0], sec[1], sec[2], 0.56 * alpha);
             unsafe {
                 self.d2d_ctx.DrawText(
@@ -10871,7 +12782,8 @@ impl NotchRenderer {
                 .min(rc.bottom - 30.0 * scale);
             let others_pct = ((others_secs as f64 / total_secs as f64) * 100.0).round() as u32;
             let legend_str = format!(
-                "\u{25CF} Others \u{00B7} {} ({others_pct}%)",
+                "\u{25CF} {} \u{00B7} {} ({others_pct}%)",
+                tr(is_id, "Others", "Lainnya"),
                 format_activity_duration(others_secs)
             );
             let legend_w: Vec<u16> = legend_str.encode_utf16().collect();
@@ -10957,7 +12869,7 @@ fn compact_spectrum_6_metrics(mode: BatteryDisplayMode, scale: f32) -> (f32, f32
     match mode {
         BatteryDisplayMode::IconAndPercent => ((2.4 * scale).max(1.6), 3.0 * scale),
         BatteryDisplayMode::Percent => ((2.2 * scale).max(1.5), 2.4 * scale),
-        BatteryDisplayMode::Icon => ((2.0 * scale).max(1.4), 2.2 * scale),
+        BatteryDisplayMode::Icon | BatteryDisplayMode::None => ((2.0 * scale).max(1.4), 2.2 * scale),
     }
 }
 
@@ -10986,6 +12898,7 @@ fn battery_indicator_width_px(
         BatteryDisplayMode::Icon => capsule_w,
         BatteryDisplayMode::IconAndPercent => capsule_w + 4.5 * scale + text_w,
         BatteryDisplayMode::Percent => text_w,
+        BatteryDisplayMode::None => 0.0,
     }
 }
 
@@ -11094,12 +13007,15 @@ fn create_triangle_path(
     Ok(path)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_notch_path(
     gpu: &SharedGpuContext,
     left: f32,
+    top: f32,
     right: f32,
     bottom: f32,
     ear_r: f32,
+    top_r: f32,
     bottom_r: f32,
     filled: bool,
 ) -> Result<ID2D1PathGeometry, String> {
@@ -11115,99 +13031,444 @@ fn create_notch_path(
     } else {
         D2D1_FIGURE_BEGIN_HOLLOW
     };
-    let end_mode = if filled {
-        D2D1_FIGURE_END_CLOSED
-    } else {
-        D2D1_FIGURE_END_OPEN
-    };
 
     let c = 1.0 - BEZIER_KAPPA;
 
     unsafe {
-        sink.BeginFigure(Vector2 { x: left - ear_r, y: 0.0 }, begin_mode);
+        if ear_r > 0.05 {
+            // Hanging / morphing concave top-ears silhouette anchored at `y = top`.
+            let end_mode = if filled {
+                D2D1_FIGURE_END_CLOSED
+            } else {
+                D2D1_FIGURE_END_OPEN
+            };
 
-        // Top-left concave bezel ear flare: (left - ear_r, 0) -> (left, ear_r)
-        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-            point1: Vector2 {
-                x: left - ear_r * c,
-                y: 0.0,
-            },
-            point2: Vector2 {
+            sink.BeginFigure(Vector2 { x: left - ear_r, y: top }, begin_mode);
+
+            // Top-left concave bezel ear flare: (left - ear_r, top) -> (left, top + ear_r)
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: Vector2 {
+                    x: left - ear_r * c,
+                    y: top,
+                },
+                point2: Vector2 {
+                    x: left,
+                    y: top + ear_r * c,
+                },
+                point3: Vector2 {
+                    x: left,
+                    y: top + ear_r,
+                },
+            });
+
+            // Left vertical edge
+            sink.AddLine(Vector2 {
                 x: left,
-                y: ear_r * c,
-            },
-            point3: Vector2 { x: left, y: ear_r },
-        });
+                y: (bottom - bottom_r).max(top + ear_r),
+            });
 
-        // Left vertical edge
-        sink.AddLine(Vector2 {
-            x: left,
-            y: (bottom - bottom_r).max(ear_r),
-        });
+            // Bottom-left rounded corner
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: Vector2 {
+                    x: left,
+                    y: bottom - bottom_r * c,
+                },
+                point2: Vector2 {
+                    x: left + bottom_r * c,
+                    y: bottom,
+                },
+                point3: Vector2 {
+                    x: left + bottom_r,
+                    y: bottom,
+                },
+            });
 
-        // Bottom-left rounded corner
-        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-            point1: Vector2 {
+            // Bottom horizontal edge
+            sink.AddLine(Vector2 {
+                x: (right - bottom_r).max(left + bottom_r),
+                y: bottom,
+            });
+
+            // Bottom-right rounded corner
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: Vector2 {
+                    x: right - bottom_r * c,
+                    y: bottom,
+                },
+                point2: Vector2 {
+                    x: right,
+                    y: bottom - bottom_r * c,
+                },
+                point3: Vector2 {
+                    x: right,
+                    y: (bottom - bottom_r).max(top + ear_r),
+                },
+            });
+
+            // Right vertical edge
+            sink.AddLine(Vector2 {
+                x: right,
+                y: top + ear_r,
+            });
+
+            // Top-right concave bezel ear flare: (right, top + ear_r) -> (right + ear_r, top)
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: Vector2 {
+                    x: right,
+                    y: top + ear_r * c,
+                },
+                point2: Vector2 {
+                    x: right + ear_r * c,
+                    y: top,
+                },
+                point3: Vector2 {
+                    x: right + ear_r,
+                    y: top,
+                },
+            });
+
+            sink.EndFigure(end_mode);
+        } else {
+            // Morphing convex top-corners phase (`ear_r == 0`, `top_r` smoothly growing to `pill_r`).
+            let h = (bottom - top).max(1.0);
+            let w = (right - left).max(1.0);
+            let tr = top_r.clamp(0.0, (h * 0.5).min(w * 0.5));
+            let br = bottom_r.clamp(0.0, (h - tr).max(0.0).min(w * 0.5));
+
+            sink.BeginFigure(Vector2 { x: left + tr, y: top }, begin_mode);
+
+            // Top horizontal edge
+            sink.AddLine(Vector2 {
+                x: (right - tr).max(left + tr),
+                y: top,
+            });
+
+            // Top-right convex corner
+            if tr > 0.05 {
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: Vector2 {
+                        x: right - tr * c,
+                        y: top,
+                    },
+                    point2: Vector2 {
+                        x: right,
+                        y: top + tr * c,
+                    },
+                    point3: Vector2 {
+                        x: right,
+                        y: top + tr,
+                    },
+                });
+            }
+
+            // Right vertical edge
+            sink.AddLine(Vector2 {
+                x: right,
+                y: (bottom - br).max(top + tr),
+            });
+
+            // Bottom-right convex corner
+            if br > 0.05 {
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: Vector2 {
+                        x: right,
+                        y: bottom - br * c,
+                    },
+                    point2: Vector2 {
+                        x: right - br * c,
+                        y: bottom,
+                    },
+                    point3: Vector2 {
+                        x: right - br,
+                        y: bottom,
+                    },
+                });
+            }
+
+            // Bottom horizontal edge
+            sink.AddLine(Vector2 {
+                x: (left + br).min(right - br),
+                y: bottom,
+            });
+
+            // Bottom-left convex corner
+            if br > 0.05 {
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: Vector2 {
+                        x: left + br * c,
+                        y: bottom,
+                    },
+                    point2: Vector2 {
+                        x: left,
+                        y: bottom - br * c,
+                    },
+                    point3: Vector2 {
+                        x: left,
+                        y: (bottom - br).max(top + tr),
+                    },
+                });
+            }
+
+            // Left vertical edge
+            sink.AddLine(Vector2 {
                 x: left,
-                y: bottom - bottom_r * c,
-            },
-            point2: Vector2 {
-                x: left + bottom_r * c,
-                y: bottom,
-            },
-            point3: Vector2 {
-                x: left + bottom_r,
-                y: bottom,
-            },
-        });
+                y: top + tr,
+            });
 
-        // Bottom horizontal edge
-        sink.AddLine(Vector2 {
-            x: (right - bottom_r).max(left + bottom_r),
-            y: bottom,
-        });
+            // Top-left convex corner
+            if tr > 0.05 {
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: Vector2 {
+                        x: left,
+                        y: top + tr * c,
+                    },
+                    point2: Vector2 {
+                        x: left + tr * c,
+                        y: top,
+                    },
+                    point3: Vector2 {
+                        x: left + tr,
+                        y: top,
+                    },
+                });
+            }
 
-        // Bottom-right rounded corner
-        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-            point1: Vector2 {
-                x: right - bottom_r * c,
-                y: bottom,
-            },
-            point2: Vector2 {
-                x: right,
-                y: bottom - bottom_r * c,
-            },
-            point3: Vector2 {
-                x: right,
-                y: (bottom - bottom_r).max(ear_r),
-            },
-        });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        }
 
-        // Right vertical edge
-        sink.AddLine(Vector2 { x: right, y: ear_r });
-
-        // Top-right concave bezel ear flare: (right, ear_r) -> (right + ear_r, 0)
-        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-            point1: Vector2 {
-                x: right,
-                y: ear_r * c,
-            },
-            point2: Vector2 {
-                x: right + ear_r * c,
-                y: 0.0,
-            },
-            point3: Vector2 {
-                x: right + ear_r,
-                y: 0.0,
-            },
-        });
-
-        sink.EndFigure(end_mode);
         sink.Close()
             .map_err(|err| format!("ID2D1GeometrySink::Close failed: {err}"))?;
     }
 
     Ok(path)
+}
+
+/// Computes an aspect-preserving centered destination rectangle inside `bounds`.
+fn fit_aspect_rect(bounds: PillRect, src_w: u32, src_h: u32) -> PillRect {
+    if src_w == 0 || src_h == 0 || bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+        return bounds;
+    }
+    let scale = (bounds.width() / src_w as f32).min(bounds.height() / src_h as f32);
+    let draw_w = src_w as f32 * scale;
+    let draw_h = src_h as f32 * scale;
+    let left = bounds.left + (bounds.width() - draw_w) * 0.5;
+    let top = bounds.top + (bounds.height() - draw_h) * 0.5;
+    PillRect {
+        left,
+        top,
+        right: left + draw_w,
+        bottom: top + draw_h,
+    }
+}
+
+fn asset_search_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            roots.push(dir.to_path_buf());
+            if let Some(parent) = dir.parent() {
+                roots.push(parent.to_path_buf());
+                if let Some(grandparent) = parent.parent() {
+                    roots.push(grandparent.to_path_buf());
+                }
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        if !roots.contains(&cwd) {
+            roots.push(cwd);
+        }
+    }
+    roots
+}
+
+/// Candidate disk paths for a relative asset path under exe / workspace roots.
+fn lycoduck_rel_candidates(rel_path: &str) -> Vec<PathBuf> {
+    asset_search_roots()
+        .into_iter()
+        .map(|root| root.join(rel_path))
+        .collect()
+}
+
+/// Pure-CPU WebP decoding + RGBA -> premultiplied BGRA conversion executed on the background worker thread.
+fn decode_webp_sheet_cpu(mode: LycoduckMode, bytes: &[u8]) -> Option<DecodedWebpSheet> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    let (sheet_w, sheet_h) = decoder.dimensions();
+    if sheet_w < LYCODUCK_GRID_FRAME_SIZE || sheet_h < LYCODUCK_GRID_FRAME_SIZE {
+        return None;
+    }
+    let has_alpha = decoder.has_alpha();
+    let out_size = decoder.output_buffer_size()?;
+    let mut raw = vec![0u8; out_size];
+    decoder.read_image(&mut raw).ok()?;
+
+    let pixel_count = (sheet_w as usize).checked_mul(sheet_h as usize)?;
+    let bgra_len = pixel_count.checked_mul(4)?;
+    let mut bgra = vec![0u8; bgra_len];
+
+    if has_alpha {
+        if raw.len() < bgra_len {
+            return None;
+        }
+        for (src, dst) in raw.chunks_exact(4).zip(bgra.chunks_exact_mut(4)) {
+            let a = src[3] as u32;
+            dst[0] = ((src[2] as u32 * a + 127) / 255) as u8;
+            dst[1] = ((src[1] as u32 * a + 127) / 255) as u8;
+            dst[2] = ((src[0] as u32 * a + 127) / 255) as u8;
+            dst[3] = src[3];
+        }
+    } else {
+        let rgb_len = pixel_count.checked_mul(3)?;
+        if raw.len() < rgb_len {
+            return None;
+        }
+        for (src, dst) in raw.chunks_exact(3).zip(bgra.chunks_exact_mut(4)) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = 255;
+        }
+    }
+
+    let cols = (sheet_w / LYCODUCK_GRID_FRAME_SIZE).max(1);
+    let rows = (sheet_h / LYCODUCK_GRID_FRAME_SIZE).max(1);
+    let effective_cols = if cols == LYCODUCK_GRID_COLS {
+        LYCODUCK_GRID_COLS
+    } else {
+        cols
+    };
+    let total_frames = (effective_cols as usize).saturating_mul(rows as usize);
+    if total_frames == 0 {
+        return None;
+    }
+
+    // Compute tight union non-transparent bounding box across all frames inside `[0..256)`
+    // so transparent padding is stripped without clipping the jump peak or feet.
+    let fs = LYCODUCK_GRID_FRAME_SIZE;
+    let mut min_x = fs;
+    let mut min_y = fs;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    if has_alpha {
+        for y in 0..sheet_h {
+            let local_y = y % fs;
+            let row_off = (y as usize) * (sheet_w as usize) * 4;
+            for x in 0..sheet_w {
+                let a = bgra[row_off + (x as usize) * 4 + 3];
+                if a > 8 {
+                    let local_x = x % fs;
+                    if local_x < min_x {
+                        min_x = local_x;
+                    }
+                    if local_x > max_x {
+                        max_x = local_x;
+                    }
+                    if local_y < min_y {
+                        min_y = local_y;
+                    }
+                    if local_y > max_y {
+                        max_y = local_y;
+                    }
+                }
+            }
+        }
+    }
+    let (crop_x, crop_y, crop_w, crop_h) = if min_x <= max_x && min_y <= max_y {
+        let cx = min_x.saturating_sub(1);
+        let cy = min_y.saturating_sub(1);
+        let cw = (max_x.saturating_add(2).min(fs)).saturating_sub(cx).max(1);
+        let ch = (max_y.saturating_add(2).min(fs)).saturating_sub(cy).max(1);
+        (cx, cy, cw, ch)
+    } else {
+        (0, 0, fs, fs)
+    };
+
+    Some(DecodedWebpSheet {
+        mode,
+        bgra,
+        width: sheet_w,
+        height: sheet_h,
+        cols: effective_cols,
+        total_frames,
+        frame_size: LYCODUCK_GRID_FRAME_SIZE,
+        crop_x,
+        crop_y,
+        crop_w,
+        crop_h,
+    })
+}
+
+/// Creates a left-aligned, vertically centered wrapped text format with character ellipsis
+/// trimming (used for expanded lyrics so long lines wrap cleanly up to 2 lines without overflow).
+fn create_wrapped_trimmed_text_format(
+    factory: &IDWriteFactory,
+    font_size_px: f32,
+    weight: DWRITE_FONT_WEIGHT,
+) -> Option<IDWriteTextFormat> {
+    let format = unsafe {
+        factory.CreateTextFormat(
+            w!("Segoe UI"),
+            None,
+            weight,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            font_size_px.max(6.0),
+            w!("en-US"),
+        )
+    }
+    .ok()?;
+    unsafe {
+        let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        if let Ok(ellipsis) = factory.CreateEllipsisTrimmingSign(&format) {
+            let trimming = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                delimiter: 0,
+                delimiterCount: 0,
+            };
+            let _ = format.SetTrimming(&trimming, &ellipsis);
+        }
+    }
+    Some(format)
+}
+
+/// Creates a single-line, left-aligned, vertically centered text format WITHOUT ellipsis trimming
+/// so horizontal marquee scrolling can measure and render the full unconstrained lyric width.
+fn create_untrimmed_single_line_text_format(
+    factory: &IDWriteFactory,
+    font_size_px: f32,
+    weight: DWRITE_FONT_WEIGHT,
+) -> Option<IDWriteTextFormat> {
+    let format = unsafe {
+        factory.CreateTextFormat(
+            w!("Segoe UI"),
+            None,
+            weight,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            font_size_px.max(6.0),
+            w!("en-US"),
+        )
+    }
+    .ok()?;
+    unsafe {
+        let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    }
+    Some(format)
+}
+
+/// Candidate paths for the static fallback icon (`assets/icons/icon.png`).
+fn lycoduck_static_candidates() -> Vec<PathBuf> {
+    asset_search_roots()
+        .into_iter()
+        .map(|root| root.join("assets/icons/icon.png"))
+        .collect()
 }
 
 #[cfg(test)]

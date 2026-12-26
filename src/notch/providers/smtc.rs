@@ -19,6 +19,7 @@ use windows::Win32::Graphics::Imaging::{
     WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand, WICRect,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::Interface;
@@ -427,6 +428,7 @@ fn query_playback_flags(session: &GlobalSystemMediaTransportControlsSession) -> 
 
 fn query_timeline_ms(
     session: &GlobalSystemMediaTransportControlsSession,
+    is_playing: bool,
 ) -> (u64, u64, Option<Instant>) {
     let Ok(timeline) = session.GetTimelineProperties() else {
         return (0, 0, None);
@@ -445,7 +447,28 @@ fn query_timeline_ms(
         .unwrap_or(0);
 
     let duration_ms = ((end_ticks.saturating_sub(start_ticks)).max(0) / 10_000) as u64;
-    let raw_pos_ms = ((pos_ticks.saturating_sub(start_ticks)).max(0) / 10_000) as u64;
+    let mut raw_pos_ms = ((pos_ticks.saturating_sub(start_ticks)).max(0) / 10_000) as u64;
+
+    // Compensate for stale SMTC Position() reports (common in Chrome/YouTube/Electron players)
+    // using `LastUpdatedTime` when actively playing.
+    if is_playing {
+        if let Ok(last_updated) = timeline.LastUpdatedTime() {
+            let updated_ticks = last_updated.universal_time;
+            if updated_ticks > 0 {
+                let ft = unsafe { GetSystemTimeAsFileTime() };
+                let now_ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+                let updated_u64 = updated_ticks as u64;
+                if now_ticks > updated_u64 {
+                    let age_ms = (now_ticks - updated_u64) / 10_000;
+                    // Guard against bogus/uninitialized timestamps (> 1 hour old).
+                    if age_ms < 3_600_000 {
+                        raw_pos_ms = raw_pos_ms.saturating_add(age_ms);
+                    }
+                }
+            }
+        }
+    }
+
     let pos_ms = if duration_ms > 0 {
         raw_pos_ms.min(duration_ms)
     } else {
@@ -486,7 +509,8 @@ fn emit_snapshot(
     };
 
     let flags = query_playback_flags(session);
-    let (position_ms, duration_ms, timeline_updated_at) = query_timeline_ms(session);
+    let (position_ms, duration_ms, timeline_updated_at) =
+        query_timeline_ms(session, flags.is_playing);
 
     // When only PlaybackInfoChanged / TimelinePropertiesChanged fired and we already know
     // the current track metadata, reuse `(title, artist, album)` without re-decoding art.

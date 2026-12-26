@@ -14,6 +14,7 @@ const FALLBACK_CONFIG: ConfigPayload = {
   dockTheme: "dark",
   dockMagnification: 50,
   dockSize: "small",
+  dockVisibility: "always_show",
   switcherScrimEnabled: true,
   pinnedAppsCount: 1,
   hiddenTaskbarPinsCount: 0,
@@ -73,6 +74,7 @@ export async function persistConfig(
       dockMagnification:
         input.dockMagnification ?? FALLBACK_CONFIG.dockMagnification,
       dockSize: input.dockSize ?? FALLBACK_CONFIG.dockSize,
+      dockVisibility: input.dockVisibility ?? FALLBACK_CONFIG.dockVisibility,
       switcherScrimEnabled:
         input.switcherScrimEnabled ?? FALLBACK_CONFIG.switcherScrimEnabled,
       hiddenTaskbarPinsCount: input.clearHiddenTaskbarPins
@@ -129,6 +131,16 @@ export async function persistConfig(
     };
   }
   return invoke<ConfigPayload>("save_config", { input });
+}
+
+export async function triggerReloadShell(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>("reload_shell");
+}
+
+export async function triggerReloadNotch(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>("reload_notch");
 }
 
 export async function fetchModuleStatus(): Promise<ModuleStatusPayload> {

@@ -1,15 +1,21 @@
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use windows::Win32::Foundation::{HWND, POINT, RECT};
-use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+};
 use windows::Win32::UI::Shell::{
     ABE_BOTTOM, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA, SHAppBarMessage,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-    IsZoomed,
+    EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, WS_EX_TOOLWINDOW,
 };
+use windows::core::BOOL;
+
+use crate::config::DockVisibilityMode;
 
 /// Visibility policy for the bottom-edge dock (`ABE_BOTTOM`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -22,6 +28,26 @@ pub enum VisibilityMode {
     AutoHideOnMaximize,
     /// Does not register an AppBar; stays hidden unless the cursor enters the bottom hotzone.
     AutoHide,
+}
+
+impl From<DockVisibilityMode> for VisibilityMode {
+    fn from(mode: DockVisibilityMode) -> Self {
+        match mode {
+            DockVisibilityMode::AlwaysShow => Self::AlwaysVisible,
+            DockVisibilityMode::SmartHide => Self::AutoHideOnMaximize,
+            DockVisibilityMode::AutoHide => Self::AutoHide,
+        }
+    }
+}
+
+impl From<VisibilityMode> for DockVisibilityMode {
+    fn from(mode: VisibilityMode) -> Self {
+        match mode {
+            VisibilityMode::AlwaysVisible => Self::AlwaysShow,
+            VisibilityMode::AutoHideOnMaximize => Self::SmartHide,
+            VisibilityMode::AutoHide => Self::AutoHide,
+        }
+    }
 }
 
 /// RAII wrapper around a Win32 bottom-edge AppBar (`ABE_BOTTOM`).
@@ -233,8 +259,24 @@ pub const fn rects_overlap(a: RECT, b: RECT) -> bool {
     a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
 }
 
-/// Returns `true` when `hwnd` is a visible, non-desktop window on `monitor_rect` that is
-/// either maximized/fullscreen OR whose visible bounds overlap `dock_rect`.
+/// Returns `true` if DWM reports the window as cloaked (e.g. UWP app on another virtual desktop
+/// or suspended background host).
+fn is_window_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        )
+    }
+    .is_ok();
+    ok && cloaked != 0
+}
+
+/// Returns `true` when `hwnd` is a visible, non-cloaked, non-desktop window on `monitor_rect`
+/// that is either maximized/fullscreen OR whose visible bounds overlap `dock_rect`.
 pub fn is_window_overlapping_dock(
     hwnd: HWND,
     self_hwnd: HWND,
@@ -248,6 +290,7 @@ pub fn is_window_overlapping_dock(
         || !unsafe { IsWindow(Some(hwnd)) }.as_bool()
         || !unsafe { IsWindowVisible(hwnd) }.as_bool()
         || unsafe { IsIconic(hwnd) }.as_bool()
+        || is_window_cloaked(hwnd)
     {
         return false;
     }
@@ -285,6 +328,64 @@ pub fn is_window_overlapping_dock(
     }
 
     rects_overlap(win_rect, dock_rect)
+}
+
+/// Lightweight top-level window enumeration for `smart_hide`: returns `true` as soon as any
+/// visible, non-minimized, non-cloaked, non-tool, non-desktop, non-`lyco-shell` window on
+/// `monitor_rect` is maximized/fullscreen or overlaps `dock_rect`.
+pub fn any_window_overlapping_dock(
+    self_hwnd: HWND,
+    dock_hwnd: HWND,
+    dock_rect: RECT,
+    monitor_rect: RECT,
+) -> bool {
+    struct OverlapCtx {
+        self_hwnd: HWND,
+        dock_hwnd: HWND,
+        dock_rect: RECT,
+        monitor_rect: RECT,
+        found: bool,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            if lparam.0 == 0 {
+                return BOOL(0);
+            }
+            let ctx = unsafe { &mut *(lparam.0 as *mut OverlapCtx) };
+            let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+            if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+                return BOOL(1);
+            }
+            if is_window_overlapping_dock(
+                hwnd,
+                ctx.self_hwnd,
+                ctx.dock_hwnd,
+                ctx.dock_rect,
+                ctx.monitor_rect,
+            ) {
+                ctx.found = true;
+                return BOOL(0); // Stop early on first overlapping window.
+            }
+            BOOL(1)
+        }));
+        outcome.unwrap_or(BOOL(0))
+    }
+
+    let mut ctx = OverlapCtx {
+        self_hwnd,
+        dock_hwnd,
+        dock_rect,
+        monitor_rect,
+        found: false,
+    };
+    let _ = unsafe {
+        EnumWindows(
+            Some(enum_proc),
+            LPARAM((&mut ctx as *mut OverlapCtx) as isize),
+        )
+    };
+    ctx.found
 }
 
 /// Returns `true` when `cursor` lies inside the bottom hotzone strip of `monitor_rect`

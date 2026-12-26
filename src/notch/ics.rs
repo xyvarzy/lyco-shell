@@ -151,6 +151,58 @@ fn clamp_poll_duration(mins: u64) -> Duration {
     Duration::from_secs(mins.clamp(10, 15) * 60)
 }
 
+fn normalize_ics_source(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        trimmed[1..trimmed.len() - 1].trim().to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn is_http_like_url(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("webcal://")
+}
+
+fn load_ics_from_local_file(raw_path: &str) -> Option<String> {
+    let cleaned = raw_path
+        .strip_prefix("file:///")
+        .or_else(|| raw_path.strip_prefix("file://"))
+        .unwrap_or(raw_path);
+    let path = std::path::Path::new(cleaned);
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(err) => {
+            tracing::warn!(error = %err, "Failed to read local .ics calendar file");
+            return None;
+        }
+    };
+    let capped = if bytes.len() > MAX_ICS_BYTES {
+        &bytes[..MAX_ICS_BYTES]
+    } else {
+        &bytes[..]
+    };
+    Some(String::from_utf8_lossy(capped).into_owned())
+}
+
+fn load_ics_source(raw: &str) -> Option<String> {
+    let normalized = normalize_ics_source(raw);
+    if normalized.is_empty() {
+        return None;
+    }
+    if is_http_like_url(&normalized) {
+        fetch_ics_over_winhttp(&normalized)
+    } else {
+        load_ics_from_local_file(&normalized)
+    }
+}
+
 fn run_ics_worker(
     hwnd_raw: isize,
     mut active_url: Option<String>,
@@ -164,11 +216,20 @@ fn run_ics_worker(
     loop {
         if should_fetch {
             should_fetch = false;
-            let update = match active_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(url) => match fetch_ics_over_winhttp(url) {
+            let normalized_url = active_url
+                .as_deref()
+                .map(normalize_ics_source)
+                .filter(|s| !s.is_empty());
+            let update = match normalized_url.as_deref() {
+                Some(src) => match load_ics_source(src) {
                     Some(raw_ics) => {
                         let today = today_wib_ymd();
                         let events = parse_ics_feed_for_wib(&raw_ics, today);
+                        tracing::info!(
+                            event_count = events.len(),
+                            is_remote = is_http_like_url(src),
+                            "Loaded and parsed .ics calendar feed"
+                        );
                         IcsUpdate {
                             events,
                             had_url: true,
@@ -203,10 +264,10 @@ fn run_ics_worker(
                 let mut apply_cmd = |c: WorkerCmd| match c {
                     WorkerCmd::Configure { url, poll_mins } => {
                         poll_interval = clamp_poll_duration(poll_mins);
-                        if active_url != url {
-                            active_url = url;
-                            should_fetch = true;
-                        }
+                        // Always invalidate cache and re-fetch/re-parse on Configure so live-reload
+                        // updates or local .ics edits take effect immediately.
+                        active_url = url;
+                        should_fetch = true;
                     }
                     WorkerCmd::RefreshNow => {
                         if active_url.as_deref().is_some_and(|u| !u.trim().is_empty()) {

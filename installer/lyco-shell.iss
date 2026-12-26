@@ -1,4 +1,4 @@
-﻿#ifndef MyAppVersion
+#ifndef MyAppVersion
   #define MyAppVersion "1.0.0"
 #endif
 
@@ -21,7 +21,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
 WizardStyle=modern
-SetupIconFile=..\assets\icons\lyco-shell.ico
+SetupIconFile=..\assets\icons\icon.ico
 UninstallDisplayIcon={app}\lyco-shell.exe
 
 [Languages]

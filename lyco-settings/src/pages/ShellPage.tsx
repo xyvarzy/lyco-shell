@@ -1,16 +1,17 @@
 import { useId } from "react";
-import { AlertCircle, Layers } from "lucide-react";
 import {
   SectionTitle,
   SegmentedControl,
   SettingCard,
   ToggleSwitch,
 } from "../components/ui";
+import type { LocalizedStrings } from "../i18n";
 import type {
   ConfigPayload,
   DockMagnification,
   DockSize,
   DockTheme,
+  DockVisibilityMode,
   ModuleStatusPayload,
   SaveConfigInput,
 } from "../types";
@@ -28,59 +29,26 @@ const DOCK_MAGNIFICATIONS: ReadonlyArray<{
   { value: "100", label: "100%" },
 ];
 
-const DOCK_SIZES: ReadonlyArray<{
-  value: DockSize;
-  label: string;
-}> = [
-  { value: "small", label: "Small" },
-  { value: "medium", label: "Medium" },
-  { value: "large", label: "Large" },
-];
-
-const DOCK_THEMES: ReadonlyArray<{
-  value: DockTheme;
-  label: string;
-  summary: string;
-}> = [
-  {
-    value: "dark",
-    label: "Dark",
-    summary:
-      "Semi-opaque #141416 monochrome surface (~82% opacity) with crisp light accents.",
-  },
-  {
-    value: "light",
-    label: "Light",
-    summary:
-      "High-contrast #F2F2F5 light surface (~85% opacity) with dark ink indicators.",
-  },
-  {
-    value: "acrylic",
-    label: "Acrylic",
-    summary:
-      "Translucent frosted tint with a soft top inner highlight and subtle hairline border.",
-  },
-  {
-    value: "translucent",
-    label: "Translucent",
-    summary:
-      "Zero-fill transparent dock showing only icons, dividers, and running dots.",
-  },
-];
-
 interface ShellPageProps {
   config: ConfigPayload;
   moduleStatus: ModuleStatusPayload;
+  strings: LocalizedStrings;
   onUpdate: (patch: SaveConfigInput) => void;
 }
 
 export function ShellPage({
   config,
   moduleStatus,
+  strings,
   onUpdate,
 }: ShellPageProps) {
+  const t = strings;
+  const s = t.shell;
+  const sec = t.nav.shell.sections;
+
   const dockEnableLabelId = useId();
   const switcherScrimLabelId = useId();
+  const stageManagerLabelId = useId();
 
   const shellInstalled = moduleStatus.shellInstalled;
   const shellRunning = moduleStatus.shellRunning;
@@ -88,54 +56,62 @@ export function ShellPage({
 
   const dockMagnification = config.dockMagnification ?? 50;
   const dockSize = config.dockSize ?? "small";
-  const activeThemeMeta =
-    DOCK_THEMES.find((t) => t.value === config.dockTheme) ?? DOCK_THEMES[0];
+  const dockVisibility: DockVisibilityMode =
+    config.dockVisibility ?? "always_show";
+
+  const visibilityOptions: ReadonlyArray<{
+    value: DockVisibilityMode;
+    label: string;
+  }> = [
+    { value: "always_show", label: s.visibilityModes.always_show.label },
+    { value: "smart_hide", label: s.visibilityModes.smart_hide.label },
+    { value: "auto_hide", label: s.visibilityModes.auto_hide.label },
+  ];
+
+  const themeOptions: ReadonlyArray<{ value: DockTheme; label: string }> = [
+    { value: "dark", label: s.dockThemes.dark.label },
+    { value: "light", label: s.dockThemes.light.label },
+    { value: "acrylic", label: s.dockThemes.acrylic.label },
+    { value: "translucent", label: s.dockThemes.translucent.label },
+  ];
+
+  const sizeOptions: ReadonlyArray<{ value: DockSize; label: string }> = [
+    { value: "small", label: s.dockSizes.small },
+    { value: "medium", label: s.dockSizes.medium },
+    { value: "large", label: s.dockSizes.large },
+  ];
+
+  const activeVisibilityMeta = s.visibilityModes[dockVisibility];
+  const activeThemeMeta = s.dockThemes[config.dockTheme] ?? s.dockThemes.dark;
 
   return (
-    <div className="space-y-6 pb-8">
+    <div className="space-y-8 pb-8">
       <div>
-        <div className="flex items-center gap-2.5">
-          <h1 className="text-[18px] font-semibold tracking-tight text-[var(--text-primary)]">
-            Shell
-          </h1>
-          {!shellInstalled ? (
-            <span className="rounded-full border border-[var(--border-banner-warn)] bg-[var(--bg-banner-warn)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-banner-warn)]">
-              Not Installed
-            </span>
-          ) : shellRunning ? (
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-500">
-              <span
-                aria-hidden="true"
-                className="h-1.5 w-1.5 rounded-full bg-emerald-500"
-              />
-              Running
-            </span>
-          ) : (
-            <span className="rounded-full border border-[var(--border-card)] bg-[var(--bg-badge)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
-              Stopped
+        <h1 className="text-[19px] font-semibold tracking-tight text-[var(--text-primary)]">
+          {s.title}
+        </h1>
+        <p className="mt-1 text-[12.5px] text-[var(--text-secondary)]">
+          {s.subtitle}
+          {!shellInstalled && (
+            <span className="ml-2 text-[var(--text-banner-warn)]">
+              · {t.status.notInstalled}
             </span>
           )}
-        </div>
-        <p className="mt-0.5 text-[12.5px] text-[var(--text-secondary)]">
-          Configure Dock, App Switcher, and Stage Manager. Changes apply live
-          and save automatically.
+          {shellInstalled && !shellRunning && (
+            <span className="ml-2 text-[var(--text-muted)]">
+              · {t.status.stopped}
+            </span>
+          )}
         </p>
       </div>
 
-      {/* Not Installed Banner */}
       {!shellInstalled && (
         <div
           role="status"
-          className="flex items-start gap-2.5 rounded-[10px] border border-[var(--border-banner-warn)] bg-[var(--bg-banner-warn)] px-3.5 py-3 text-[12px] text-[var(--text-banner-warn)]"
+          className="border-l-2 border-[var(--border-banner-warn)] py-1 pl-3 text-[12px] text-[var(--text-banner-warn)]"
         >
-          <AlertCircle size={15} className="mt-0.5 shrink-0" aria-hidden="true" />
-          <div>
-            <span className="font-medium">lyco-shell.exe not detected.</span>{" "}
-            Place <code className="font-mono">lyco-shell.exe</code> beside{" "}
-            <code className="font-mono">lyco-settings.exe</code> or in{" "}
-            <code className="font-mono">C:\Program Files\lyco-shell\</code> to
-            unlock Shell controls.
-          </div>
+          <span className="font-medium">{t.general.notDetectedTitle}</span>{" "}
+          {s.notDetectedBody}
         </div>
       )}
 
@@ -148,20 +124,18 @@ export function ShellPage({
           controlsLocked ? "opacity-60" : "",
         ].join(" ")}
       >
-        <SectionTitle title="Dock" />
+        <SectionTitle title={sec["shell-dock"]} />
         <SettingCard>
-          <div className="flex items-start justify-between gap-4 px-4 py-3.5">
+          <div className="flex items-start justify-between gap-6 py-3.5">
             <div>
               <div
                 id={dockEnableLabelId}
                 className="text-[13.5px] font-medium text-[var(--text-primary)]"
               >
-                Enable Dock
+                {s.enableDock}
               </div>
-              <p className="mt-1 text-[12px] leading-relaxed text-[var(--text-secondary)]">
-                Replaces the Windows Taskbar with the Intellihide Floating
-                Bottom Dock. Turning this off automatically restores the native
-                Windows Taskbar and adjusts tray popup anchors.
+              <p className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
+                {s.enableDockDesc}
               </p>
             </div>
             <div className="pt-0.5">
@@ -175,32 +149,54 @@ export function ShellPage({
             </div>
           </div>
 
-          <div className="p-4">
+          <div className="py-3.5">
+            <div>
+              <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                {s.dockVisibility}
+              </div>
+              <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
+                {activeVisibilityMeta.summary}
+              </p>
+            </div>
+            <div className="mt-3">
+              <SegmentedControl
+                fullWidth
+                ariaLabel={s.dockVisibilityAria}
+                options={visibilityOptions}
+                value={dockVisibility}
+                disabled={controlsLocked || !config.dockEnabled}
+                onChange={(next) => onUpdate({ dockVisibility: next })}
+              />
+            </div>
+          </div>
+
+          <div className="py-3.5">
             <div className="flex items-center justify-between gap-2">
               <div>
                 <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
-                  Dock Theme
+                  {s.dockTheme}
                 </div>
                 <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
-                  Select the surface finish for the bottom pill and tray drawer.
+                  {s.dockThemeDesc}
                 </p>
               </div>
-              <kbd className="rounded border border-[var(--border-card)] bg-[var(--bg-kbd)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+              <kbd className="rounded bg-[var(--bg-kbd)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-muted)]">
                 Ctrl+Shift+Alt+D
               </kbd>
             </div>
 
-            <div className="mt-3.5">
+            <div className="mt-3">
               <SegmentedControl
-                ariaLabel="Dock Theme"
-                options={DOCK_THEMES}
+                fullWidth
+                ariaLabel={s.dockThemeAria}
+                options={themeOptions}
                 value={config.dockTheme}
                 disabled={controlsLocked}
                 onChange={(next) => onUpdate({ dockTheme: next })}
               />
             </div>
 
-            <div className="mt-3 flex items-center justify-between gap-4 px-0.5 pt-1">
+            <div className="mt-3 flex items-center justify-between gap-4 pt-0.5">
               <p className="text-[12px] leading-relaxed text-[var(--text-secondary)]">
                 {activeThemeMeta.summary}
               </p>
@@ -208,7 +204,7 @@ export function ShellPage({
               <div
                 aria-hidden="true"
                 className={[
-                  "flex h-9 shrink-0 items-center gap-2 rounded-lg px-3 transition-colors duration-150",
+                  "flex h-8 shrink-0 items-center gap-2 rounded-lg px-2.5 transition-colors duration-150",
                   config.dockTheme === "dark" &&
                     "border border-white/[0.12] bg-[#141416]/95",
                   config.dockTheme === "light" &&
@@ -225,7 +221,7 @@ export function ShellPage({
                   <span key={dot} className="flex flex-col items-center gap-0.5">
                     <span
                       className={[
-                        "h-3.5 w-3.5 rounded-[4px]",
+                        "h-3 w-3 rounded-[3px]",
                         config.dockTheme === "light"
                           ? "bg-zinc-800"
                           : config.dockTheme === "translucent"
@@ -251,19 +247,19 @@ export function ShellPage({
             </div>
           </div>
 
-          <div className="p-4">
+          <div className="py-3.5">
             <div>
               <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
-                Magnification
+                {s.magnification}
               </div>
               <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
-                Hover zoom intensity for dock icons. Set to 0% to disable
-                magnification.
+                {s.magnificationDesc}
               </p>
             </div>
-            <div className="mt-3.5">
+            <div className="mt-3">
               <SegmentedControl
-                ariaLabel="Dock Magnification"
+                fullWidth
+                ariaLabel={s.magnificationAria}
                 options={DOCK_MAGNIFICATIONS}
                 value={String(dockMagnification) as DockMagnificationKey}
                 disabled={controlsLocked}
@@ -276,19 +272,20 @@ export function ShellPage({
             </div>
           </div>
 
-          <div className="p-4">
+          <div className="py-3.5">
             <div>
               <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
-                Dock Size
+                {s.dockSize}
               </div>
               <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">
-                Adjusts icon size, pill height, and reserved bottom work area.
+                {s.dockSizeDesc}
               </p>
             </div>
-            <div className="mt-3.5">
+            <div className="mt-3">
               <SegmentedControl
-                ariaLabel="Dock Size"
-                options={DOCK_SIZES}
+                fullWidth
+                ariaLabel={s.dockSizeAria}
+                options={sizeOptions}
                 value={dockSize}
                 disabled={controlsLocked}
                 onChange={(next) => onUpdate({ dockSize: next })}
@@ -307,20 +304,18 @@ export function ShellPage({
           controlsLocked ? "opacity-60" : "",
         ].join(" ")}
       >
-        <SectionTitle title="App Switcher" />
+        <SectionTitle title={sec["shell-switcher"]} />
         <SettingCard>
-          <div className="flex items-start justify-between gap-4 px-4 py-3.5">
+          <div className="flex items-start justify-between gap-6 py-3.5">
             <div>
               <div
                 id={switcherScrimLabelId}
                 className="text-[13.5px] font-medium text-[var(--text-primary)]"
               >
-                Switcher Dark Fade / Backdrop
+                {s.switcherFade}
               </div>
-              <p className="mt-1 text-[12px] leading-relaxed text-[var(--text-secondary)]">
-                Draws a subtle horizontal dark gradient backdrop behind the left
-                Alt+Tab app switcher strip for extra contrast. Turn off for a
-                fully transparent background behind the cards.
+              <p className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
+                {s.switcherFadeDesc}
               </p>
             </div>
             <div className="pt-0.5">
@@ -345,26 +340,32 @@ export function ShellPage({
           controlsLocked ? "opacity-60" : "",
         ].join(" ")}
       >
-        <SectionTitle title="Stage Manager" />
+        <SectionTitle title={sec["shell-stage-manager"]} />
         <SettingCard>
-          <div className="flex items-start gap-3 px-4 py-3.5">
-            <Layers
-              size={16}
-              className="mt-0.5 shrink-0 text-[var(--text-secondary)]"
-              aria-hidden="true"
-            />
+          <div className="flex items-start justify-between gap-6 py-3.5">
             <div>
-              <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
-                Dual-Swap Window Staging
+              <div
+                id={stageManagerLabelId}
+                className="text-[13.5px] font-medium text-[var(--text-primary)]"
+              >
+                {s.stagingTitle}
               </div>
               <p className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
-                Toggle Stage Manager anytime via{" "}
-                <kbd className="rounded border border-[var(--border-card)] bg-[var(--bg-kbd)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-primary)]">
+                {s.stagingDescPrefix}{" "}
+                <kbd className="rounded bg-[var(--bg-kbd)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
                   Ctrl+Shift+Alt+S
                 </kbd>{" "}
-                or the Dock right-click menu. Staged windows persist safely to
-                disk and restore automatically on exit or crash recovery.
+                {s.stagingDescSuffix}
               </p>
+            </div>
+            <div className="pt-0.5">
+              <ToggleSwitch
+                id="shell-stage-manager-switch"
+                labelledBy={stageManagerLabelId}
+                checked={config.stageManagerEnabled ?? false}
+                disabled={controlsLocked}
+                onChange={(next) => onUpdate({ stageManagerEnabled: next })}
+              />
             </div>
           </div>
         </SettingCard>

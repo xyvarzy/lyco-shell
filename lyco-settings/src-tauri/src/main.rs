@@ -67,6 +67,27 @@ const fn default_dock_magnification() -> u8 {
     50
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockVisibilityMode {
+    #[default]
+    #[serde(alias = "always_visible")]
+    AlwaysShow,
+    #[serde(alias = "auto_hide_on_maximize")]
+    SmartHide,
+    AutoHide,
+}
+
+impl DockVisibilityMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AlwaysShow => "always_show",
+            Self::SmartHide => "smart_hide",
+            Self::AutoHide => "auto_hide",
+        }
+    }
+}
+
 pub const fn normalize_dock_magnification(raw: u8) -> u8 {
     if raw < 13 {
         0
@@ -93,6 +114,17 @@ fn default_surface_style() -> String {
     "light".to_string()
 }
 
+fn default_language() -> String {
+    "en".to_string()
+}
+
+fn normalize_language(value: &str) -> String {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "id" => "id".to_string(),
+        _ => "en".to_string(),
+    }
+}
+
 /// Restricts surface_style to the values understood by lyco-shell (pitch, dark, crylic).
 fn normalize_surface_style(value: &str) -> String {
     match value {
@@ -109,6 +141,7 @@ pub enum BatteryDisplayMode {
     #[default]
     IconAndPercent,
     Percent,
+    None,
 }
 
 impl BatteryDisplayMode {
@@ -117,6 +150,7 @@ impl BatteryDisplayMode {
             Self::Icon => "icon",
             Self::IconAndPercent => "icon_and_percent",
             Self::Percent => "percent",
+            Self::None => "none",
         }
     }
 }
@@ -127,6 +161,7 @@ pub enum CompactDateFormat {
     #[default]
     DayMonthShort,
     DayMonthNumeric,
+    None,
 }
 
 impl CompactDateFormat {
@@ -134,6 +169,7 @@ impl CompactDateFormat {
         match self {
             Self::DayMonthShort => "day_month_short",
             Self::DayMonthNumeric => "day_month_numeric",
+            Self::None => "none",
         }
     }
 }
@@ -206,6 +242,7 @@ impl WhatsAppNotifPrivacy {
 pub enum LycoPalette {
     #[default]
     Default,
+    Disable,
     Merah,
     Kuning,
     Hijau,
@@ -219,6 +256,7 @@ impl LycoPalette {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Default => "default",
+            Self::Disable => "disable",
             Self::Merah => "merah",
             Self::Kuning => "kuning",
             Self::Hijau => "hijau",
@@ -226,6 +264,44 @@ impl LycoPalette {
             Self::Ungu => "ungu",
             Self::Pink => "pink",
             Self::Orange => "orange",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotchLanguage {
+    #[default]
+    En,
+    Id,
+}
+
+impl NotchLanguage {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::Id => "id",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LycoduckModeSetting {
+    #[default]
+    Auto,
+    WakeUp,
+    Productive,
+    Sleep,
+}
+
+impl LycoduckModeSetting {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::WakeUp => "wake_up",
+            Self::Productive => "productive",
+            Self::Sleep => "sleep",
         }
     }
 }
@@ -268,6 +344,12 @@ struct StoredNotchConfig {
     #[serde(default, rename = "lyco-palet", alias = "lyco_palet")]
     lyco_palet: LycoPalette,
     #[serde(default)]
+    lycoduck_mode: LycoduckModeSetting,
+    #[serde(default)]
+    home_nickname: String,
+    #[serde(default)]
+    notch_language: NotchLanguage,
+    #[serde(default)]
     gemini_api_key: String,
     #[serde(default, alias = "google_calendar_ics_url")]
     calendar_ics_url: String,
@@ -295,6 +377,9 @@ impl Default for StoredNotchConfig {
             whatsapp_notif_privacy: WhatsAppNotifPrivacy::default(),
             battery_alerts_enabled: true,
             lyco_palet: LycoPalette::default(),
+            lycoduck_mode: LycoduckModeSetting::default(),
+            home_nickname: String::new(),
+            notch_language: NotchLanguage::default(),
             gemini_api_key: String::new(),
             calendar_ics_url: String::new(),
             extra: toml::Table::new(),
@@ -309,6 +394,8 @@ struct StoredConfig {
     shell_enabled: bool,
     #[serde(default = "default_surface_style")]
     settings_theme: String,
+    #[serde(default = "default_language")]
+    language: String,
     #[serde(default = "default_true")]
     dock_enabled: bool,
     #[serde(default)]
@@ -317,8 +404,12 @@ struct StoredConfig {
     dock_magnification: u8,
     #[serde(default)]
     dock_size: DockSize,
+    #[serde(default)]
+    dock_visibility: DockVisibilityMode,
     #[serde(default = "default_true")]
     switcher_scrim_enabled: bool,
+    #[serde(default)]
+    stage_manager_enabled: bool,
     #[serde(default = "default_pinned_apps")]
     pinned_apps: Vec<PinnedAppView>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -334,11 +425,14 @@ impl Default for StoredConfig {
         Self {
             shell_enabled: true,
             settings_theme: default_surface_style(),
+            language: default_language(),
             dock_enabled: true,
             dock_theme: DockTheme::Dark,
             dock_magnification: default_dock_magnification(),
             dock_size: DockSize::Small,
+            dock_visibility: DockVisibilityMode::AlwaysShow,
             switcher_scrim_enabled: true,
+            stage_manager_enabled: false,
             pinned_apps: default_pinned_apps(),
             hidden_taskbar_pins: Vec::new(),
             notch: StoredNotchConfig::default(),
@@ -366,6 +460,9 @@ pub struct NotchConfigPayload {
     pub whatsapp_notif_privacy: WhatsAppNotifPrivacy,
     pub battery_alerts_enabled: bool,
     pub lyco_palet: LycoPalette,
+    pub lycoduck_mode: LycoduckModeSetting,
+    pub home_nickname: String,
+    pub notch_language: NotchLanguage,
     pub gemini_api_key: String,
     pub calendar_ics_url: String,
     pub monitor_index: usize,
@@ -379,11 +476,14 @@ pub struct ConfigPayload {
     pub file_exists: bool,
     pub shell_enabled: bool,
     pub settings_theme: String,
+    pub language: String,
     pub dock_enabled: bool,
     pub dock_theme: DockTheme,
     pub dock_magnification: u8,
     pub dock_size: DockSize,
+    pub dock_visibility: DockVisibilityMode,
     pub switcher_scrim_enabled: bool,
+    pub stage_manager_enabled: bool,
     pub pinned_apps_count: usize,
     pub hidden_taskbar_pins_count: usize,
     pub notch: NotchConfigPayload,
@@ -408,6 +508,9 @@ pub struct NotchSaveInput {
     pub whatsapp_notif_privacy: Option<WhatsAppNotifPrivacy>,
     pub battery_alerts_enabled: Option<bool>,
     pub lyco_palet: Option<LycoPalette>,
+    pub lycoduck_mode: Option<LycoduckModeSetting>,
+    pub home_nickname: Option<String>,
+    pub notch_language: Option<NotchLanguage>,
     pub gemini_api_key: Option<String>,
     pub calendar_ics_url: Option<String>,
 }
@@ -418,11 +521,14 @@ pub struct NotchSaveInput {
 pub struct SaveConfigInput {
     pub shell_enabled: Option<bool>,
     pub settings_theme: Option<String>,
+    pub language: Option<String>,
     pub dock_enabled: Option<bool>,
     pub dock_theme: Option<DockTheme>,
     pub dock_magnification: Option<u8>,
     pub dock_size: Option<DockSize>,
+    pub dock_visibility: Option<DockVisibilityMode>,
     pub switcher_scrim_enabled: Option<bool>,
+    pub stage_manager_enabled: Option<bool>,
     pub clear_hidden_taskbar_pins: Option<bool>,
     pub notch: Option<NotchSaveInput>,
 }
@@ -665,18 +771,25 @@ mod win_proc {
         fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
     }
 
-    /// Notifies the running `LycoNotchWindow` inside `lyco-shell` to immediately reload `config.toml`.
-    pub fn notify_notch_reload() {
+    /// Notifies a specific running `lyco-shell` window class to immediately reload `config.toml`.
+    pub fn notify_window_reload(target_class: &str) {
         let msg_name: Vec<u16> = "LycoShell_ReloadConfig\0".encode_utf16().collect();
-        let class_name: Vec<u16> = "LycoNotchWindow\0".encode_utf16().collect();
         let msg_id = unsafe { RegisterWindowMessageW(msg_name.as_ptr()) };
         if msg_id == 0 {
             return;
         }
+        let class_name: Vec<u16> = target_class.encode_utf16().collect();
         let hwnd = unsafe { FindWindowW(class_name.as_ptr(), std::ptr::null()) };
         if hwnd != 0 {
             let _ = unsafe { PostMessageW(hwnd, msg_id, 0, 0) };
         }
+    }
+
+    /// Notifies the running `LycoNotchWindow` and `LycoShellBottomDockWindow` inside `lyco-shell`
+    /// to immediately reload `config.toml`.
+    pub fn notify_notch_reload() {
+        notify_window_reload("LycoNotchWindow\0");
+        notify_window_reload("LycoShellBottomDockWindow\0");
     }
 
     /// Checks in a single `CreateToolhelp32Snapshot` pass whether `lyco-shell.exe`
@@ -738,6 +851,7 @@ mod win_proc {
         (false, false)
     }
 
+    pub fn notify_window_reload(_target_class: &str) {}
     pub fn notify_notch_reload() {}
 }
 
@@ -804,11 +918,14 @@ fn build_payload(cfg: &StoredConfig, path: &Path, file_exists: bool) -> ConfigPa
         file_exists,
         shell_enabled: cfg.shell_enabled,
         settings_theme: normalize_surface_style(&cfg.settings_theme),
+        language: normalize_language(&cfg.language),
         dock_enabled: cfg.dock_enabled,
         dock_theme: cfg.dock_theme,
         dock_magnification: normalize_dock_magnification(cfg.dock_magnification),
         dock_size: cfg.dock_size,
+        dock_visibility: cfg.dock_visibility,
         switcher_scrim_enabled: cfg.switcher_scrim_enabled,
+        stage_manager_enabled: cfg.stage_manager_enabled,
         pinned_apps_count: cfg.pinned_apps.len(),
         hidden_taskbar_pins_count: cfg.hidden_taskbar_pins.len(),
         notch: NotchConfigPayload {
@@ -829,6 +946,9 @@ fn build_payload(cfg: &StoredConfig, path: &Path, file_exists: bool) -> ConfigPa
             whatsapp_notif_privacy: cfg.notch.whatsapp_notif_privacy,
             battery_alerts_enabled: cfg.notch.battery_alerts_enabled,
             lyco_palet: cfg.notch.lyco_palet,
+            lycoduck_mode: cfg.notch.lycoduck_mode,
+            home_nickname: cfg.notch.home_nickname.trim().chars().take(10).collect(),
+            notch_language: cfg.notch.notch_language,
             gemini_api_key: cfg.notch.gemini_api_key.clone(),
             calendar_ics_url: cfg.notch.calendar_ics_url.clone(),
             monitor_index: cfg.notch.monitor_index,
@@ -958,6 +1078,9 @@ fn save_config(
     if let Some(theme) = input.settings_theme.as_deref() {
         doc["settings_theme"] = Item::Value(Value::from(normalize_surface_style(theme)));
     }
+    if let Some(lang) = input.language.as_deref() {
+        doc["language"] = Item::Value(Value::from(normalize_language(lang)));
+    }
     if let Some(enabled) = input.dock_enabled {
         doc["dock_enabled"] = Item::Value(Value::from(enabled));
     }
@@ -971,8 +1094,14 @@ fn save_config(
     if let Some(size) = input.dock_size {
         doc["dock_size"] = Item::Value(Value::from(size.as_str()));
     }
+    if let Some(visibility) = input.dock_visibility {
+        doc["dock_visibility"] = Item::Value(Value::from(visibility.as_str()));
+    }
     if let Some(scrim_enabled) = input.switcher_scrim_enabled {
         doc["switcher_scrim_enabled"] = Item::Value(Value::from(scrim_enabled));
+    }
+    if let Some(stage_enabled) = input.stage_manager_enabled {
+        doc["stage_manager_enabled"] = Item::Value(Value::from(stage_enabled));
     }
     if let Some(notch_patch) = input.notch {
         if !doc.contains_key("notch") {
@@ -1066,6 +1195,26 @@ fn save_config(
             if let Some(lyco_palet) = notch_patch.lyco_palet {
                 tbl.insert("lyco-palet", Item::Value(Value::from(lyco_palet.as_str())));
             }
+            if let Some(lycoduck_mode) = notch_patch.lycoduck_mode {
+                tbl.insert(
+                    "lycoduck_mode",
+                    Item::Value(Value::from(lycoduck_mode.as_str())),
+                );
+            }
+            if let Some(notch_language) = notch_patch.notch_language {
+                tbl.insert(
+                    "notch_language",
+                    Item::Value(Value::from(notch_language.as_str())),
+                );
+            }
+            if let Some(nickname) = notch_patch.home_nickname.as_deref() {
+                let sanitized: String = nickname.trim().chars().take(10).collect();
+                if sanitized.is_empty() {
+                    tbl.remove("home_nickname");
+                } else {
+                    tbl.insert("home_nickname", Item::Value(Value::from(sanitized)));
+                }
+            }
             if let Some(api_key) = notch_patch.gemini_api_key.as_deref() {
                 let trimmed = api_key.trim();
                 if trimmed.is_empty() {
@@ -1075,7 +1224,15 @@ fn save_config(
                 }
             }
             if let Some(ics_url) = notch_patch.calendar_ics_url.as_deref() {
-                let trimmed = ics_url.trim();
+                let raw = ics_url.trim();
+                let trimmed = if raw.len() >= 2
+                    && ((raw.starts_with('"') && raw.ends_with('"'))
+                        || (raw.starts_with('\'') && raw.ends_with('\'')))
+                {
+                    raw[1..raw.len() - 1].trim()
+                } else {
+                    raw
+                };
                 tbl.remove("google_calendar_ics_url");
                 if trimmed.is_empty() {
                     tbl.remove("calendar_ics_url");
@@ -1103,6 +1260,18 @@ fn save_config(
     let final_path = save_document_with_fallback(&path, &serialized)?;
     win_proc::notify_notch_reload();
     Ok(build_payload(&validated, &final_path, true))
+}
+
+#[tauri::command]
+fn reload_shell() -> Result<(), String> {
+    win_proc::notify_notch_reload();
+    Ok(())
+}
+
+#[tauri::command]
+fn reload_notch() -> Result<(), String> {
+    win_proc::notify_window_reload("LycoNotchWindow\0");
+    Ok(())
 }
 
 #[tauri::command]
@@ -1233,6 +1402,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_config,
             save_config,
+            reload_shell,
+            reload_notch,
             get_module_status,
             launch_module,
             get_autostart_enabled,

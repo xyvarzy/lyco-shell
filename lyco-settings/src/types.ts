@@ -2,9 +2,13 @@ export type DockTheme = "dark" | "light" | "acrylic" | "translucent";
 
 export type DockSize = "small" | "medium" | "large";
 
+export type DockVisibilityMode = "always_show" | "smart_hide" | "auto_hide";
+
 export type DockMagnification = 0 | 25 | 50 | 75 | 100;
 
 export type SettingsTheme = "pitch" | "dark" | "light";
+
+export type AppLanguage = "en" | "id";
 
 export type SegmentId = "general" | "shell" | "notch";
 
@@ -20,14 +24,18 @@ export interface SegmentDef {
   sections: readonly SectionDef[];
 }
 
-export type BatteryDisplayMode = "icon" | "percent" | "icon_and_percent";
+export type BatteryDisplayMode = "icon" | "percent" | "icon_and_percent" | "none";
 
 export type NotchSurfaceStyle = "pitch" | "dark" | "light";
-export type CompactDateFormat = "day_month_short" | "day_month_numeric";
+export type CompactDateFormat = "day_month_short" | "day_month_numeric" | "none";
 export type ShortcutAutoCloseMode = "auto_close_5s" | "esc_only";
 export type WhatsAppNotifPrivacy = "count_only" | "sender_only" | "full";
+export type NotchLanguage = "en" | "id";
+export type LycoduckMode = "auto" | "wake_up" | "productive" | "sleep";
+
 export type LycoPalette =
   | "default"
+  | "disable"
   | "merah"
   | "kuning"
   | "hijau"
@@ -53,6 +61,9 @@ export interface NotchConfigPayload {
   whatsappNotifPrivacy?: WhatsAppNotifPrivacy;
   batteryAlertsEnabled?: boolean;
   lycoPalet?: LycoPalette;
+  lycoduckMode?: LycoduckMode;
+  homeNickname?: string;
+  notchLanguage?: NotchLanguage;
   geminiApiKey?: string;
   calendarIcsUrl?: string;
   monitorIndex: number;
@@ -63,11 +74,14 @@ export interface ConfigPayload {
   fileExists: boolean;
   shellEnabled: boolean;
   settingsTheme?: SettingsTheme;
+  language?: AppLanguage;
   dockEnabled: boolean;
   dockTheme: DockTheme;
   dockMagnification: DockMagnification;
   dockSize: DockSize;
+  dockVisibility?: DockVisibilityMode;
   switcherScrimEnabled: boolean;
+  stageManagerEnabled?: boolean;
   pinnedAppsCount: number;
   hiddenTaskbarPinsCount: number;
   notch: NotchConfigPayload;
@@ -90,6 +104,9 @@ export interface NotchSaveInput {
   whatsappNotifPrivacy?: WhatsAppNotifPrivacy;
   batteryAlertsEnabled?: boolean;
   lycoPalet?: LycoPalette;
+  lycoduckMode?: LycoduckMode;
+  homeNickname?: string;
+  notchLanguage?: NotchLanguage;
   geminiApiKey?: string;
   calendarIcsUrl?: string;
 }
@@ -97,11 +114,14 @@ export interface NotchSaveInput {
 export interface SaveConfigInput {
   shellEnabled?: boolean;
   settingsTheme?: SettingsTheme;
+  language?: AppLanguage;
   dockEnabled?: boolean;
   dockTheme?: DockTheme;
   dockMagnification?: DockMagnification;
   dockSize?: DockSize;
+  dockVisibility?: DockVisibilityMode;
   switcherScrimEnabled?: boolean;
+  stageManagerEnabled?: boolean;
   clearHiddenTaskbarPins?: boolean;
   notch?: NotchSaveInput;
 }

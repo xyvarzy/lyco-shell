@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useCallback, useLayoutEffect, useRef, useState } from "react";
 
 export interface ToggleSwitchProps {
   id: string;
@@ -32,13 +32,10 @@ export function ToggleSwitch({
         backgroundColor: checked
           ? "var(--switch-on-bg)"
           : "var(--switch-off-bg)",
-        borderColor: checked
-          ? "var(--switch-on-border)"
-          : "var(--border-strong)",
       }}
       className={[
-        "relative inline-flex h-[22px] w-[40px] shrink-0 items-center rounded-full border transition-colors duration-150",
-        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/70 focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--bg-card)]",
+        "relative inline-flex h-[20px] w-[36px] shrink-0 items-center rounded-full transition-colors duration-150",
+        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/70 focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--bg-canvas)]",
         disabled ? "cursor-not-allowed opacity-45" : "cursor-pointer",
       ].join(" ")}
     >
@@ -50,8 +47,8 @@ export function ToggleSwitch({
             : "var(--switch-off-thumb)",
         }}
         className={[
-          "pointer-events-none inline-block h-[16px] w-[16px] rounded-full transition-transform duration-150",
-          checked ? "translate-x-[20px]" : "translate-x-[2px]",
+          "pointer-events-none inline-block h-[14px] w-[14px] rounded-full transition-transform duration-150",
+          checked ? "translate-x-[19px]" : "translate-x-[3px]",
         ].join(" ")}
       />
     </button>
@@ -68,6 +65,7 @@ export interface SegmentedControlProps<T extends string> {
   options: readonly SegmentedOption<T>[];
   value: T;
   disabled?: boolean;
+  fullWidth?: boolean;
   onChange?: (next: T) => void;
 }
 
@@ -76,25 +74,99 @@ export function SegmentedControl<T extends string>({
   options,
   value,
   disabled = false,
+  fullWidth = false,
   onChange,
 }: SegmentedControlProps<T>) {
+  const trackRef = useRef<HTMLDivElement | null>(null);
+  const btnRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const hasMeasuredRef = useRef(false);
+  const [thumb, setThumb] = useState<{
+    left: number;
+    width: number;
+    ready: boolean;
+    animate: boolean;
+  }>({ left: 0, width: 0, ready: false, animate: false });
+
+  const labelsKey = options.map((o) => o.label).join("\0");
+
+  const measure = useCallback(
+    (animate: boolean) => {
+      const idx = options.findIndex((o) => o.value === value);
+      const btn = idx >= 0 ? btnRefs.current[idx] : null;
+      if (!btn) return;
+      const nextLeft = btn.offsetLeft;
+      const nextWidth = btn.offsetWidth;
+      setThumb((prev) => {
+        if (
+          prev.ready &&
+          prev.left === nextLeft &&
+          prev.width === nextWidth
+        ) {
+          return prev;
+        }
+        return {
+          left: nextLeft,
+          width: nextWidth,
+          ready: true,
+          animate: prev.ready && animate,
+        };
+      });
+    },
+    [options, value],
+  );
+
+  useLayoutEffect(() => {
+    measure(hasMeasuredRef.current);
+    hasMeasuredRef.current = true;
+  }, [measure, labelsKey, fullWidth]);
+
+  useLayoutEffect(() => {
+    const el = trackRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      measure(false);
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [measure]);
+
   return (
     <div
+      ref={trackRef}
       role="radiogroup"
       aria-label={ariaLabel}
-      style={{
-        gridTemplateColumns: `repeat(${options.length}, minmax(0, 1fr))`,
-      }}
+      style={
+        fullWidth
+          ? { gridTemplateColumns: `repeat(${options.length}, minmax(0, 1fr))` }
+          : undefined
+      }
       className={[
-        "grid gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-segment-track)] p-1",
-        disabled ? "opacity-55" : "",
+        "relative gap-0.5 rounded-full bg-[var(--bg-segment-track)] p-[3px]",
+        fullWidth ? "grid w-full" : "inline-flex w-fit max-w-full items-center",
+        disabled ? "opacity-50" : "",
       ].join(" ")}
     >
-      {options.map((item) => {
+      {thumb.ready && (
+        <span
+          aria-hidden="true"
+          style={{
+            transform: `translateX(${thumb.left}px)`,
+            width: `${thumb.width}px`,
+            transitionProperty: thumb.animate ? "transform, width" : "none",
+            transitionDuration: thumb.animate ? "180ms" : "0ms",
+            transitionTimingFunction: "cubic-bezier(0.22, 1, 0.36, 1)",
+          }}
+          className="pointer-events-none absolute top-[3px] bottom-[3px] left-0 rounded-full bg-[var(--bg-segment-active)]"
+        />
+      )}
+      {options.map((item, idx) => {
         const selected = value === item.value;
         return (
           <button
             key={item.value}
+            ref={(el) => {
+              btnRefs.current[idx] = el;
+            }}
             type="button"
             role="radio"
             aria-checked={selected}
@@ -105,14 +177,14 @@ export function SegmentedControl<T extends string>({
               }
             }}
             className={[
-              "h-8 rounded-md text-[12px] font-medium transition-colors duration-100",
+              "relative z-10 inline-flex h-7 shrink-0 items-center justify-center whitespace-nowrap rounded-full px-3 text-[12px] font-medium transition-colors duration-150",
               "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/70",
               disabled ? "cursor-not-allowed" : "cursor-pointer",
               selected
-                ? "border border-[var(--border-strong)] bg-[var(--bg-segment-active)] text-[var(--text-primary)] shadow-sm"
+                ? "text-[var(--segment-active-text)]"
                 : disabled
-                  ? "border border-transparent text-[var(--text-muted)]"
-                  : "border border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]",
+                  ? "text-[var(--text-muted)]"
+                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]",
             ].join(" ")}
           >
             {item.label}
@@ -133,7 +205,7 @@ export function SettingCard({
   return (
     <div
       className={[
-        "divide-y divide-[var(--border-subtle)] rounded-[10px] border border-[var(--border-card)] bg-[var(--bg-card)]",
+        "divide-y divide-[var(--border-subtle)] border-t border-[var(--border-subtle)]",
         className,
       ].join(" ")}
     >
@@ -142,23 +214,10 @@ export function SettingCard({
   );
 }
 
-export function SectionTitle({
-  title,
-  badge,
-}: {
-  title: string;
-  badge?: string;
-}) {
+export function SectionTitle({ title }: { title: string }) {
   return (
-    <div className="flex items-center gap-2">
-      <h2 className="text-[12px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
-        {title}
-      </h2>
-      {badge && (
-        <span className="rounded border border-[var(--border-card)] bg-[var(--bg-badge)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
-          {badge}
-        </span>
-      )}
-    </div>
+    <h2 className="text-[12.5px] font-medium text-[var(--text-secondary)]">
+      {title}
+    </h2>
   );
 }

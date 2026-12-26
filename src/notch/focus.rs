@@ -1,8 +1,9 @@
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, IsIconic, IsWindow, SetForegroundWindow,
-    SetWindowLongPtrW, WS_EX_NOACTIVATE,
+    GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, HWND_TOPMOST, IsIconic, IsWindow,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    WS_EX_NOACTIVATE, WS_EX_TOPMOST,
 };
 
 /// Coordinates Win32 activation styles and foreground focus handoff for `lyco-notch`.
@@ -45,8 +46,19 @@ impl FocusManager {
 
         if !self.notch_hwnd.is_invalid() {
             let ex_style = unsafe { GetWindowLongPtrW(self.notch_hwnd, GWL_EXSTYLE) };
-            let cleared = ex_style & !(WS_EX_NOACTIVATE.0 as isize);
+            let cleared = (ex_style & !(WS_EX_NOACTIVATE.0 as isize)) | (WS_EX_TOPMOST.0 as isize);
             unsafe { SetWindowLongPtrW(self.notch_hwnd, GWL_EXSTYLE, cleared) };
+            let _ = unsafe {
+                SetWindowPos(
+                    self.notch_hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+            };
             let _ = unsafe { SetForegroundWindow(self.notch_hwnd) };
             let _ = unsafe { SetFocus(Some(self.notch_hwnd)) };
         }
@@ -64,8 +76,19 @@ impl FocusManager {
 
         if !self.notch_hwnd.is_invalid() {
             let ex_style = unsafe { GetWindowLongPtrW(self.notch_hwnd, GWL_EXSTYLE) };
-            let passive = ex_style | (WS_EX_NOACTIVATE.0 as isize);
+            let passive = ex_style | (WS_EX_NOACTIVATE.0 as isize) | (WS_EX_TOPMOST.0 as isize);
             unsafe { SetWindowLongPtrW(self.notch_hwnd, GWL_EXSTYLE, passive) };
+            let _ = unsafe {
+                SetWindowPos(
+                    self.notch_hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+            };
         }
 
         if was_active && restore_previous {

@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
 use super::config::{
-    BatteryDisplayMode, CompactDateFormat, LYRICS_OFFSET_MAX_MS, LYRICS_OFFSET_MIN_MS, NotchConfig,
-    WhatsAppNotifPrivacy,
+    BatteryDisplayMode, CompactDateFormat, LYRICS_OFFSET_MAX_MS, LYRICS_OFFSET_MIN_MS,
+    LycoduckModeSetting, NotchConfig, WhatsAppNotifPrivacy,
 };
 use super::fullscreen::WindowOcclusion;
 use super::ics::IcsUpdate;
@@ -23,6 +23,7 @@ use super::tasks::{
     highest_urgency_phase, shift_month, today_wib_ymd, today_ymd,
 };
 use super::activity::{ActivityRange, ActivitySnapshot};
+use super::sysmon::SysMonSnapshot;
 use super::chat::{ChatHit, ChatState, ChatStatus};
 use super::translate::{TranslateHit, TranslateState, TranslateStatus};
 use crate::spotlight::indexer::IndexEntry;
@@ -99,9 +100,9 @@ pub const TOP_STATUS_STRIP_TOP_PAD_DIP: f32 = 8.0;
 /// Top status strip row height (in DIPs) rendered inside `MediaExpanded` and `LyricsSplit`.
 pub const TOP_STATUS_STRIP_HEIGHT_DIP: f32 = 30.0;
 
-/// Minimum logical width (DIPs) for any expanded notch tab so the top bar
-/// (`date   < [8-icon segmented pill] >   clock + battery`) stays tight yet readable.
-pub const MIN_EXPANDED_HEADER_WIDTH_DIP: f32 = 508.0;
+/// Minimum logical width (DIPs) for any expanded notch tab so the symmetric 5-slot top bar
+/// (`date/day   Home   < [7-tab + sparkle pill] >   Spotlight   battery/clock`) never overlaps or truncates.
+pub const MIN_EXPANDED_HEADER_WIDTH_DIP: f32 = 524.0;
 
 /// Total header height (in DIPs) reserved at the top of `MediaExpanded` and `LyricsSplit`.
 pub const TOP_STATUS_STRIP_TOTAL_DIP: f32 =
@@ -208,6 +209,10 @@ pub const TASKS_DEFAULT_HEIGHT_DIP: f32 = 208.0;
 pub const TASKS_CALENDAR_WIDTH_DIP: f32 = 740.0;
 pub const TASKS_CALENDAR_HEIGHT_DIP: f32 = 208.0;
 
+/// Logical dimensions for the 2-column Home overview slide (Lycoduck + 3-row Greeting/Clock/Quick Ask).
+pub const HOME_SLIDE_WIDTH_DIP: f32 = 396.0;
+pub const HOME_SLIDE_HEIGHT_DIP: f32 = 176.0;
+
 /// Logical dimensions for the utility carousel slides (`Timer`, `Notepad`, `Clipboard`, `Translate`).
 pub const TIMER_SLIDE_WIDTH_DIP: f32 = 440.0;
 pub const TIMER_SLIDE_HEIGHT_DIP: f32 = 212.0;
@@ -219,6 +224,7 @@ pub const TRANSLATE_SLIDE_WIDTH_DIP: f32 = 560.0;
 pub const TRANSLATE_SLIDE_HEIGHT_DIP: f32 = 276.0;
 /// Logical dimensions for the Screen Time (Activity Monitor) slide.
 pub const SCREEN_TIME_SLIDE_WIDTH_DIP: f32 = 560.0;
+pub const SCREEN_TIME_SYSMON_WIDTH_DIP: f32 = 740.0;
 pub const SCREEN_TIME_SLIDE_HEIGHT_DIP: f32 = 276.0;
 /// Descending icon sizes (DIP) for the Top 5 apps in Screen Time (`32 -> 26 -> 22 -> 18 -> 15`).
 pub const SCREEN_TIME_ICON_SIZES_DIP: [f32; 5] = [32.0, 26.0, 22.0, 18.0, 15.0];
@@ -293,6 +299,7 @@ pub fn canvas_logical_size(cfg: &NotchConfig) -> (f32, f32) {
         .max(LYRICS_SPLIT_WIDTH_DIP)
         .max(TASKS_DEFAULT_WIDTH_DIP)
         .max(TASKS_CALENDAR_WIDTH_DIP)
+        .max(HOME_SLIDE_WIDTH_DIP)
         .max(TIMER_SLIDE_WIDTH_DIP)
         .max(NOTEPAD_SLIDE_WIDTH_DIP)
         .max(CLIPBOARD_SLIDE_WIDTH_DIP)
@@ -309,6 +316,7 @@ pub fn canvas_logical_size(cfg: &NotchConfig) -> (f32, f32) {
         .max(max_spotlight_h)
         .max(LYRICS_SPLIT_HEIGHT_DIP)
         .max(TASKS_CALENDAR_HEIGHT_DIP)
+        .max(HOME_SLIDE_HEIGHT_DIP)
         .max(TIMER_SLIDE_HEIGHT_DIP)
         .max(NOTEPAD_SLIDE_HEIGHT_DIP)
         .max(CLIPBOARD_SLIDE_HEIGHT_DIP)
@@ -647,13 +655,13 @@ impl LyricsSplitLayout {
         };
 
         // Keep 3-line lyrics block vertically centered below the top-right minimize button
-        // with airy inter-line spacing for the larger bold active line.
+        // with safe inter-line spacing so a 2-line wrapped active lyric never overlaps prev/next.
         let lyrics_top = minimize_rect.bottom + 4.0 * s;
-        let lyrics_bottom = (pill.bottom - 16.0 * s).max(lyrics_top + 60.0 * s);
-        let line_gap = 4.0 * s;
+        let lyrics_bottom = (pill.bottom - 14.0 * s).max(lyrics_top + 60.0 * s);
+        let line_gap = 6.0 * s;
         let usable_h = (lyrics_bottom - lyrics_top - line_gap * 2.0).max(48.0 * s);
-        let dim_h = usable_h * 0.27;
-        let active_h = usable_h * 0.46;
+        let dim_h = usable_h * 0.25;
+        let active_h = usable_h * 0.50;
 
         let prev_line_rect = PillRect {
             left: right_left,
@@ -703,10 +711,11 @@ impl LyricsSplitLayout {
 }
 
 /// Carousel slide pages available inside the expanded notch.
-/// Note: Ask Gemini (`NotchMode::AskGemini`) acts as the 8th tab (index 7)
-/// immediately to the right of `Translate` in the navigation cycle and bottom icon bar.
+/// Note: Ask Gemini (`NotchMode::AskGemini`) acts as the rightmost tab (index 8)
+/// immediately to the right of `Translate` in the navigation cycle and top icon bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NotchSlide {
+    Home,
     #[default]
     Media,
     Tasks,
@@ -718,10 +727,23 @@ pub enum NotchSlide {
 }
 
 impl NotchSlide {
-    /// Total number of carousel pages inside `MediaExpanded` (Ask Gemini follows at index 7).
-    pub const COUNT: usize = 7;
-    /// Canonical left-to-right page order (matches the bottom icon navigation row).
+    /// Total number of carousel pages inside `MediaExpanded` (Ask Gemini follows at index 8).
+    pub const COUNT: usize = 8;
+    /// Canonical left-to-right page order (includes `Home` at index 0 for carousel offsets).
     pub const ALL: [NotchSlide; Self::COUNT] = [
+        Self::Home,
+        Self::Media,
+        Self::Tasks,
+        Self::Timer,
+        Self::Notepad,
+        Self::Clipboard,
+        Self::ScreenTime,
+        Self::Translate,
+    ];
+    /// Number of tab slides shown inside the centered segmented-pill navigation bar (excludes `Home`).
+    pub const PILL_COUNT: usize = 7;
+    /// Left-to-right order of slides inside the centered segmented-pill (`<` / `>` cycle order).
+    pub const PILL_SLIDES: [NotchSlide; Self::PILL_COUNT] = [
         Self::Media,
         Self::Tasks,
         Self::Timer,
@@ -731,26 +753,43 @@ impl NotchSlide {
         Self::Translate,
     ];
 
+    /// Index inside `Self::PILL_SLIDES` (`None` for `Home`, which lives in the top-left header).
+    pub const fn pill_index(self) -> Option<usize> {
+        match self {
+            Self::Home => None,
+            Self::Media => Some(0),
+            Self::Tasks => Some(1),
+            Self::Timer => Some(2),
+            Self::Notepad => Some(3),
+            Self::Clipboard => Some(4),
+            Self::ScreenTime => Some(5),
+            Self::Translate => Some(6),
+        }
+    }
+
     pub const fn index(self) -> usize {
         match self {
-            Self::Media => 0,
-            Self::Tasks => 1,
-            Self::Timer => 2,
-            Self::Notepad => 3,
-            Self::Clipboard => 4,
-            Self::ScreenTime => 5,
-            Self::Translate => 6,
+            Self::Home => 0,
+            Self::Media => 1,
+            Self::Tasks => 2,
+            Self::Timer => 3,
+            Self::Notepad => 4,
+            Self::Clipboard => 5,
+            Self::ScreenTime => 6,
+            Self::Translate => 7,
         }
     }
 
     pub const fn from_index(index: usize) -> Self {
         match index {
-            1 => Self::Tasks,
-            2 => Self::Timer,
-            3 => Self::Notepad,
-            4 => Self::Clipboard,
-            5 => Self::ScreenTime,
-            6 => Self::Translate,
+            0 => Self::Home,
+            1 => Self::Media,
+            2 => Self::Tasks,
+            3 => Self::Timer,
+            4 => Self::Notepad,
+            5 => Self::Clipboard,
+            6 => Self::ScreenTime,
+            7 => Self::Translate,
             _ => Self::Media,
         }
     }
@@ -760,16 +799,210 @@ impl NotchSlide {
     }
 }
 
+/// Lycoduck Home animation mood/time mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LycoduckMode {
+    /// Morning (`06:00–11:59`) -> `morning_sheet.webp` / `Good Morning`.
+    WakeUp,
+    /// Afternoon (`12:00–17:59`) -> `afternoon_sheet.webp` / `Good Afternoon`.
+    Productive,
+    /// Evening/Night (`18:00–05:59`) -> `evening_sheet.webp` / `Good Evening`.
+    Sleep,
+}
+
+impl LycoduckMode {
+    pub const ALL: [Self; 3] = [Self::WakeUp, Self::Productive, Self::Sleep];
+
+    pub const fn from_hour(hour: u16) -> Self {
+        match hour {
+            6..=11 => Self::WakeUp,
+            12..=17 => Self::Productive,
+            _ => Self::Sleep,
+        }
+    }
+
+    pub const fn from_setting(setting: LycoduckModeSetting) -> Option<Self> {
+        match setting {
+            LycoduckModeSetting::Auto => None,
+            LycoduckModeSetting::WakeUp => Some(Self::WakeUp),
+            LycoduckModeSetting::Productive => Some(Self::Productive),
+            LycoduckModeSetting::Sleep => Some(Self::Sleep),
+        }
+    }
+
+    pub const fn greeting(self) -> &'static str {
+        self.greeting_for_lang(false)
+    }
+
+    pub const fn greeting_for_lang(self, is_id: bool) -> &'static str {
+        if is_id {
+            match self {
+                Self::WakeUp => "Selamat Pagi",
+                Self::Productive => "Selamat Siang",
+                Self::Sleep => "Selamat Malam",
+            }
+        } else {
+            match self {
+                Self::WakeUp => "Good Morning",
+                Self::Productive => "Good Afternoon",
+                Self::Sleep => "Good Evening",
+            }
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::WakeUp => 0,
+            Self::Productive => 1,
+            Self::Sleep => 2,
+        }
+    }
+}
+
+/// Interactive items on the `NotchSlide::Home` page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HomeCardHit {
+    AskQuestion,
+}
+
+/// Physical-pixel layout for the 2-column `NotchSlide::Home` page:
+/// - Left: 1:1 Lycoduck spanning from the top of the greeting to the bottom of `Ctrl + Alt + Space`.
+/// - Right: 3 compact horizontal rows:
+///   1. Single-line Greeting + optional bold white Nickname (`Selamat Sore, varzy!`)
+///   2. Side-by-side Clock + 2-line Day/Date (`17:12  Sabtu / 26 Desember`)
+///   3. Single-line borderless Quick Ask (`Ada Pertanyaan?   Ctrl + Alt + Space`)
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HomePaneLayout {
+    pub mascot_rect: PillRect,
+    pub greeting_rect: PillRect,
+    pub clock_rect: PillRect,
+    pub weekday_rect: PillRect,
+    pub day_month_rect: PillRect,
+    pub question_card: PillRect,
+}
+
+impl HomePaneLayout {
+    pub fn compute(pill: PillRect, _has_nickname: bool, dpi_scale: f32) -> Self {
+        let s = if dpi_scale.is_finite() && dpi_scale > 0.0 {
+            dpi_scale
+        } else {
+            1.0
+        };
+        let pad_bottom = 14.0 * s;
+        let content_top = pill.top + TOP_STATUS_STRIP_TOTAL_DIP * s + 6.0 * s;
+        let content_bottom = (pill.bottom - pad_bottom).max(content_top + 96.0 * s);
+        let content_cy = (content_top + content_bottom) * 0.5;
+
+        // 3 compact horizontal rows for the right info column:
+        // Row 1: Greeting (+ Nickname) | Row 2: Clock + Date | Row 3: Quick Ask + Shortcut
+        let greeting_h = 21.0 * s;
+        let gap_after_greet = 8.0 * s;
+        let clock_row_h = 44.0 * s;
+        let gap_before_question = 12.0 * s;
+        let question_h = 18.0 * s;
+        let stack_h = greeting_h + gap_after_greet + clock_row_h + gap_before_question + question_h;
+        let stack_top = (content_cy - stack_h * 0.5).max(content_top + 2.0 * s);
+
+        // Treat `[Lycoduck] + gap (22 DIP) + [Info Block]` as one horizontally centered group.
+        let col_gap = 22.0 * s;
+        let clock_w = 114.0 * s;
+        let clock_date_gap = 14.0 * s;
+        let date_col_w = 98.0 * s;
+        let info_w = clock_w + clock_date_gap + date_col_w;
+
+        let mascot_top = stack_top;
+        let mascot_bottom = (stack_top + stack_h).min(content_bottom);
+        let mascot_h = (mascot_bottom - mascot_top).max(60.0 * s);
+        let max_mascot_w = (pill.width() - 24.0 * s - col_gap - info_w).max(60.0 * s);
+        let mascot_slot_w = (mascot_h * 1.08).min(max_mascot_w);
+
+        let group_w = mascot_slot_w + col_gap + info_w;
+        let group_left = pill.left + ((pill.width() - group_w) * 0.5).max(12.0 * s);
+
+        let mascot_rect = PillRect {
+            left: group_left,
+            top: mascot_top,
+            right: group_left + mascot_slot_w,
+            bottom: mascot_bottom,
+        };
+
+        let info_left = mascot_rect.right + col_gap;
+        let info_right = (info_left + info_w).min(pill.right - 12.0 * s);
+
+        let greeting_rect = PillRect {
+            left: info_left,
+            top: stack_top,
+            right: info_right,
+            bottom: stack_top + greeting_h,
+        };
+
+        let clock_top = greeting_rect.bottom + gap_after_greet;
+        let clock_bottom = clock_top + clock_row_h;
+        let clock_rect = PillRect {
+            left: info_left,
+            top: clock_top,
+            right: (info_left + clock_w).min(info_right),
+            bottom: clock_bottom,
+        };
+
+        // Align top of weekday with cap-height of the bold clock, and bottom of date with its baseline.
+        let date_left = (clock_rect.right + clock_date_gap).min(info_right);
+        let date_top = clock_top + 4.5 * s;
+        let date_bottom = (clock_bottom - 4.5 * s).max(date_top + 16.0 * s);
+        let date_mid = (date_top + date_bottom) * 0.5;
+        let weekday_rect = PillRect {
+            left: date_left,
+            top: date_top,
+            right: info_right,
+            bottom: date_mid,
+        };
+        let day_month_rect = PillRect {
+            left: date_left,
+            top: date_mid,
+            right: info_right,
+            bottom: date_bottom,
+        };
+
+        let question_top = clock_bottom + gap_before_question;
+        let question_card = PillRect {
+            left: info_left,
+            top: question_top,
+            right: info_right,
+            bottom: (question_top + question_h).min(content_bottom),
+        };
+
+        Self {
+            mascot_rect,
+            greeting_rect,
+            clock_rect,
+            weekday_rect,
+            day_month_rect,
+            question_card,
+        }
+    }
+
+    pub fn hit_test(self, x: i32, y: i32) -> Option<HomeCardHit> {
+        if self.question_card.contains_px(x, y) {
+            return Some(HomeCardHit::AskQuestion);
+        }
+        None
+    }
+}
+
 /// Interactive hit-test targets inside the Screen Time slide header (`Today · Week`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreenTimeHit {
     RangeToday,
     RangeWeek,
+    ToggleSysMon,
 }
 
-/// Physical-pixel 2-column borderless layout for the Screen Time (Activity Monitor) slide.
+/// Physical-pixel layout for the Activity Monitor (Screen Time + expandable left System Monitor) slide.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScreenTimePaneLayout {
+    pub sysmon_panel_rect: PillRect,
+    pub sysmon_divider_x: f32,
+    pub sysmon_btn_rect: PillRect,
     pub clock_icon_center: (f32, f32),
     pub title_rect: PillRect,
     pub today_rect: PillRect,
@@ -782,57 +1015,71 @@ pub struct ScreenTimePaneLayout {
 }
 
 impl ScreenTimePaneLayout {
-    pub fn compute(pill: PillRect, dpi_scale: f32) -> Self {
+    pub fn compute(pill: PillRect, state: &NotchState, dpi_scale: f32) -> Self {
         let s = if dpi_scale.is_finite() && dpi_scale > 0.0 {
             dpi_scale
         } else {
             1.0
         };
+        let sm_t = safe_clamp_f32(state.sysmon_progress, 0.0, 1.0);
         let pad_x = 34.0 * s;
         let left = pill.left + pad_x;
-        let right = (pill.right - pad_x).max(left + 160.0 * s);
+        let outer_right = (pill.right - pad_x).max(left + 160.0 * s);
         let content_top = pill.top + TOP_STATUS_STRIP_TOTAL_DIP * s;
 
-        // Clean header: "Screen Time" flush left, total today duration right-aligned.
         let header_top = content_top + 2.0 * s;
         let header_h = 22.0 * s;
         let header_bottom = header_top + header_h;
         let header_cy = (header_top + header_bottom) * 0.5;
+        let body_top = header_bottom + 6.0 * s;
+        let body_bottom = (pill.bottom - 12.0 * s).max(body_top + 60.0 * s);
+
+        // Expandable right System Monitor column (`0 -> 200 DIP` + `18 DIP` divider gap),
+        // matching the extended left Activity column (`200 DIP`) so the center TOTAL donut sits
+        // at the exact horizontal center of the Notch (`pill.center_x`).
+        let sysmon_w = 200.0 * s * sm_t;
+        let sysmon_gap = 18.0 * s * sm_t;
+        let right = (outer_right - sysmon_w - sysmon_gap).max(left + 120.0 * s);
+        let sysmon_divider_x = right + 9.0 * s * sm_t;
+        let sysmon_panel_rect = PillRect {
+            left: (right + sysmon_gap).min(outer_right),
+            top: header_top,
+            right: outer_right,
+            bottom: body_bottom,
+        };
 
         let clock_icon_center = (left, header_cy);
-        let summary_w = 88.0 * s;
+
+        let btn_size = 22.0 * s;
+        let sysmon_btn_rect = PillRect {
+            left: (right - btn_size).max(left),
+            top: header_cy - btn_size * 0.5,
+            right,
+            bottom: header_cy + btn_size * 0.5,
+        };
 
         let week_rect = PillRect {
-            left: (right - summary_w).max(left),
-            top: header_top,
-            right,
-            bottom: header_bottom,
-        };
-        let dot_rect = PillRect {
             left: right,
             top: header_top,
             right,
             bottom: header_bottom,
         };
-        let today_rect = PillRect {
-            left: right,
-            top: header_top,
-            right,
-            bottom: header_bottom,
-        };
+        let dot_rect = week_rect;
+        let today_rect = week_rect;
         let title_rect = PillRect {
             left,
             top: header_top,
-            right: (week_rect.left - 8.0 * s).max(left + 60.0 * s),
+            right: (sysmon_btn_rect.left - 8.0 * s).max(left + 60.0 * s),
             bottom: header_bottom,
         };
 
-        // 2-column split (~55% left Top 5 list, ~45% right Donut Chart + Others legend).
-        let body_top = header_bottom + 6.0 * s;
-        let body_bottom = (pill.bottom - 12.0 * s).max(body_top + 60.0 * s);
+        // Shortened left Activity list (`46%` in normal mode, `200 DIP` in extended mode) so the
+        // app bars stay compact and the TOTAL donut chart centers symmetrically at `notch_center_x`.
         let body_w = (right - left).max(120.0 * s);
-        let col_gap = 16.0 * s;
-        let left_w = ((body_w - col_gap) * 0.56).max(80.0 * s);
+        let col_gap = (16.0 + 2.0 * sm_t) * s;
+        let normal_left_w = ((body_w - col_gap) * 0.46).max(80.0 * s);
+        let ext_left_w = (200.0 * s).min((body_w - col_gap) * 0.46);
+        let left_w = (normal_left_w + (ext_left_w - normal_left_w) * sm_t).max(80.0 * s);
         let left_col_rect = PillRect {
             left,
             top: body_top,
@@ -871,6 +1118,9 @@ impl ScreenTimePaneLayout {
         }
 
         Self {
+            sysmon_panel_rect,
+            sysmon_divider_x,
+            sysmon_btn_rect,
             clock_icon_center,
             title_rect,
             today_rect,
@@ -883,8 +1133,10 @@ impl ScreenTimePaneLayout {
         }
     }
 
-    pub fn hit_test(self, _x: i32, _y: i32) -> Option<ScreenTimeHit> {
-        // Today / Week range toggle removed; Screen Time displays Today summary.
+    pub fn hit_test(self, x: i32, y: i32) -> Option<ScreenTimeHit> {
+        if self.sysmon_btn_rect.contains_px(x, y) {
+            return Some(ScreenTimeHit::ToggleSysMon);
+        }
         None
     }
 }
@@ -904,10 +1156,10 @@ pub enum SlideNavHit {
 pub struct SlideNavLayout {
     pub prev_rect: PillRect,
     pub next_rect: PillRect,
-    /// Outer translucent capsule enclosing all 8 tab buttons.
+    /// Outer translucent capsule enclosing the 7 slide tabs + Ask Gemini sparkle icon (8 items).
     pub capsule_rect: PillRect,
-    /// Hit rects for the 7 carousel slide icons, ordered by `NotchSlide::ALL`.
-    pub icon_rects: [PillRect; NotchSlide::COUNT],
+    /// Hit rects for the 7 carousel slide icons, ordered by `NotchSlide::PILL_SLIDES`.
+    pub icon_rects: [PillRect; NotchSlide::PILL_COUNT],
     /// Ask Gemini Sparkle tab button at index 7 (right after `Translate`).
     pub ask_gemini_rect: PillRect,
 }
@@ -924,16 +1176,16 @@ impl SlideNavLayout {
         let strip_cy = (strip_top + strip_bottom) * 0.5;
         let cx = pill.left + pill.width() * 0.5;
 
-        // Compact segmented-pill capsule: 27 DIP tall, 2.5 DIP inner padding, 8 items × (29 × 22 DIP), 1.5 DIP gap.
-        // Total capsule width = 247.5 DIP; with flanking `<` / `>` arrows (22 DIP + 3.5 DIP gap each) = 298.5 DIP.
+        // Compact segmented-pill capsule: 27 DIP tall, 2.5 DIP inner padding, 8 items × (26.5 × 22 DIP), 1.5 DIP gap.
+        // Total capsule width = 227.5 DIP; with flanking `<` / `>` arrows (22 DIP + 3.5 DIP gap each) = 278.5 DIP.
         let capsule_h = 27.0 * s;
         let capsule_pad = 2.5 * s;
-        let icon_hit_w = 29.0 * s;
+        let icon_hit_w = 26.5 * s;
         let icon_hit_h = 22.0 * s;
         let icon_gap = 1.5 * s;
 
-        let slides_w =
-            icon_hit_w * NotchSlide::COUNT as f32 + icon_gap * (NotchSlide::COUNT as f32 - 1.0);
+        let slides_w = icon_hit_w * NotchSlide::PILL_COUNT as f32
+            + icon_gap * (NotchSlide::PILL_COUNT as f32 - 1.0);
         let total_icons_w = slides_w + icon_gap + icon_hit_w;
         let capsule_w = total_icons_w + capsule_pad * 2.0;
 
@@ -956,7 +1208,7 @@ impl SlideNavLayout {
             right: 0.0,
             bottom: 0.0,
         };
-        let mut icon_rects = [empty; NotchSlide::COUNT];
+        let mut icon_rects = [empty; NotchSlide::PILL_COUNT];
         for (i, rect) in icon_rects.iter_mut().enumerate() {
             let x0 = icons_start_x + i as f32 * (icon_hit_w + icon_gap);
             *rect = PillRect {
@@ -1008,13 +1260,106 @@ impl SlideNavLayout {
         }
         for (i, rect) in self.icon_rects.iter().enumerate() {
             if rect.contains_px(x, y) {
-                return Some(SlideNavHit::Dot(NotchSlide::from_index(i)));
+                return Some(SlideNavHit::Dot(NotchSlide::PILL_SLIDES[i]));
             }
         }
         if self.ask_gemini_rect.contains_px(x, y) {
             return Some(SlideNavHit::AskGemini);
         }
         None
+    }
+}
+
+/// Hit rectangle for the compact back chevron (`‹`) shown on the left of the Spotlight search bar
+/// when Spotlight was opened from inside an expanded Notch tab.
+pub fn spotlight_back_btn_rect(pill: PillRect, dpi_scale: f32) -> PillRect {
+    let s = if dpi_scale.is_finite() && dpi_scale > 0.0 {
+        dpi_scale
+    } else {
+        1.0
+    };
+    let input_h = SPOTLIGHT_INPUT_HEIGHT_DIP * s;
+    let cy = pill.top + input_h * 0.5;
+    let size = 24.0 * s;
+    let left = pill.left + 10.0 * s;
+    PillRect {
+        left,
+        top: cy - size * 0.5,
+        right: left + size,
+        bottom: cy + size * 0.5,
+    }
+}
+
+/// Hit rectangle for the close (`×`) button on the right of the Spotlight search bar,
+/// matching the visual geometry and placement of Ask Gemini's close button.
+pub fn spotlight_close_btn_rect(pill: PillRect, dpi_scale: f32) -> PillRect {
+    let s = if dpi_scale.is_finite() && dpi_scale > 0.0 {
+        dpi_scale
+    } else {
+        1.0
+    };
+    let input_h = SPOTLIGHT_INPUT_HEIGHT_DIP * s;
+    let cy = pill.top + input_h * 0.5;
+    let size = 24.0 * s;
+    let right = (pill.right - 14.0 * s).max(pill.left + size);
+    PillRect {
+        left: right - size,
+        top: cy - size * 0.5,
+        right,
+        bottom: cy + size * 0.5,
+    }
+}
+
+/// Hit rectangle for the compact Home icon button placed in the top-left
+/// expanded notch header, immediately to the right of the date & weekday stack
+/// (exact horizontal mirror of `spotlight_corner_btn_rect`).
+pub fn home_corner_btn_rect(pill: PillRect, dpi_scale: f32) -> PillRect {
+    let s = if dpi_scale.is_finite() && dpi_scale > 0.0 {
+        dpi_scale
+    } else {
+        1.0
+    };
+    let strip_top = pill.top + TOP_STATUS_STRIP_TOP_PAD_DIP * s;
+    let strip_bottom = strip_top + TOP_STATUS_STRIP_HEIGHT_DIP * s;
+    let strip_cy = (strip_top + strip_bottom) * 0.5;
+    let size = 20.0 * s;
+    let left = (pill.left + 88.0 * s).min(pill.right - size);
+    let top = strip_cy - size * 0.5;
+    PillRect {
+        left,
+        top,
+        right: left + size,
+        bottom: top + size,
+    }
+}
+
+/// Slide-aware Home icon button rect: on `NotchSlide::Home` (where date & weekday are hidden
+/// and the panel is narrower), hugs the left edge cleanly as an exact mirror of
+/// `spotlight_corner_btn_rect_for_slide`.
+pub fn home_corner_btn_rect_for_slide(
+    pill: PillRect,
+    slide: NotchSlide,
+    dpi_scale: f32,
+) -> PillRect {
+    if slide != NotchSlide::Home {
+        return home_corner_btn_rect(pill, dpi_scale);
+    }
+    let s = if dpi_scale.is_finite() && dpi_scale > 0.0 {
+        dpi_scale
+    } else {
+        1.0
+    };
+    let strip_top = pill.top + TOP_STATUS_STRIP_TOP_PAD_DIP * s;
+    let strip_bottom = strip_top + TOP_STATUS_STRIP_HEIGHT_DIP * s;
+    let strip_cy = (strip_top + strip_bottom) * 0.5;
+    let size = 20.0 * s;
+    let left = (pill.left + 16.0 * s).min(pill.right - size);
+    let top = strip_cy - size * 0.5;
+    PillRect {
+        left,
+        top,
+        right: left + size,
+        bottom: top + size,
     }
 }
 
@@ -1030,7 +1375,36 @@ pub fn spotlight_corner_btn_rect(pill: PillRect, dpi_scale: f32) -> PillRect {
     let strip_bottom = strip_top + TOP_STATUS_STRIP_HEIGHT_DIP * s;
     let strip_cy = (strip_top + strip_bottom) * 0.5;
     let size = 20.0 * s;
-    let right = (pill.right - 64.0 * s).max(pill.left + size);
+    let right = (pill.right - 88.0 * s).max(pill.left + size);
+    let top = strip_cy - size * 0.5;
+    PillRect {
+        left: right - size,
+        top,
+        right,
+        bottom: top + size,
+    }
+}
+
+/// Slide-aware Search (Spotlight) icon button rect: on `NotchSlide::Home` (where battery & clock
+/// are hidden and the panel is narrower), hugs the right edge cleanly so it never collides with `>`.
+pub fn spotlight_corner_btn_rect_for_slide(
+    pill: PillRect,
+    slide: NotchSlide,
+    dpi_scale: f32,
+) -> PillRect {
+    if slide != NotchSlide::Home {
+        return spotlight_corner_btn_rect(pill, dpi_scale);
+    }
+    let s = if dpi_scale.is_finite() && dpi_scale > 0.0 {
+        dpi_scale
+    } else {
+        1.0
+    };
+    let strip_top = pill.top + TOP_STATUS_STRIP_TOP_PAD_DIP * s;
+    let strip_bottom = strip_top + TOP_STATUS_STRIP_HEIGHT_DIP * s;
+    let strip_cy = (strip_top + strip_bottom) * 0.5;
+    let size = 20.0 * s;
+    let right = (pill.right - 16.0 * s).max(pill.left + size);
     let top = strip_cy - size * 0.5;
     PillRect {
         left: right - size,
@@ -2616,8 +2990,9 @@ pub fn format_local_date_str() -> String {
 }
 
 /// Formats short compact date components according to [`CompactDateFormat`]:
-/// - `DayMonthShort` -> `"23 Dec"` (`{day} {Mon}`)
-/// - `DayMonthNumeric` -> `"23/12"` (`{day:02}/{month:02}`)
+/// - `DayMonthShort` -> `"01 Jan"` (`{day} {Mon}`)
+/// - `DayMonthNumeric` -> `"01/01"` (`{day:02}/{month:02}`)
+/// - `None` -> `""` (hidden)
 pub fn format_compact_date_from_parts(day: u16, month: u16, fmt: CompactDateFormat) -> String {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -2633,6 +3008,7 @@ pub fn format_compact_date_from_parts(day: u16, month: u16, fmt: CompactDateForm
             format!("{day} {month_name}")
         }
         CompactDateFormat::DayMonthNumeric => format!("{day:02}/{month:02}"),
+        CompactDateFormat::None => String::new(),
     }
 }
 
@@ -2666,6 +3042,145 @@ pub fn format_local_header_dates() -> (String, String) {
     (weekday, dmy)
 }
 
+/// Returns a dynamic local greeting string based on the 24-hour clock hour (`0..=23`):
+/// - `06:00–11:59` -> `"Good Morning"` (`WakeUp`)
+/// - `12:00–17:59` -> `"Good Afternoon"` (`Productive`)
+/// - `18:00–05:59` -> `"Good Evening"` (`Sleep`)
+pub fn format_home_greeting_from_hour(hour: u16) -> &'static str {
+    LycoduckMode::from_hour(hour).greeting()
+}
+
+/// Returns the default `LycoduckMode` for the current local system hour.
+pub fn current_local_lycoduck_mode() -> LycoduckMode {
+    let st = unsafe { GetLocalTime() };
+    LycoduckMode::from_hour(st.wHour)
+}
+
+/// Formats Home page date components as `"{Weekday}, {day} {Month}"` (e.g. `"Saturday, 26 December"`).
+pub fn format_home_date_from_parts(day_of_week: u16, day: u16, month: u16) -> String {
+    const WEEKDAYS: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let weekday = WEEKDAYS.get(day_of_week as usize).copied().unwrap_or("Monday");
+    let month_name = month
+        .checked_sub(1)
+        .and_then(|idx| MONTHS.get(idx as usize))
+        .copied()
+        .unwrap_or("January");
+    format!("{weekday}, {day} {month_name}")
+}
+
+/// Returns a localized dynamic greeting string based on the 24-hour clock hour (`0..=23`):
+/// - English: `06–11` Good Morning, `12–17` Good Afternoon, `18–05` Good Evening
+/// - Indonesian: `06–11` Selamat Pagi, `12–14` Selamat Siang, `15–17` Selamat Sore, `18–05` Selamat Malam
+pub fn format_home_greeting_from_hour_lang(hour: u16, is_id: bool) -> &'static str {
+    if is_id {
+        match hour {
+            6..=11 => "Selamat Pagi",
+            12..=14 => "Selamat Siang",
+            15..=17 => "Selamat Sore",
+            _ => "Selamat Malam",
+        }
+    } else {
+        LycoduckMode::from_hour(hour).greeting()
+    }
+}
+
+/// Formats localized weekday name (`0` = Sunday/Minggu .. `6` = Saturday/Sabtu).
+pub fn format_home_weekday_from_part(day_of_week: u16, is_id: bool) -> &'static str {
+    const EN_DAYS: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    const ID_DAYS: [&str; 7] = [
+        "Minggu", "Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu",
+    ];
+    let table = if is_id { &ID_DAYS } else { &EN_DAYS };
+    table.get(day_of_week as usize).copied().unwrap_or(table[1])
+}
+
+/// Formats localized day and full month as `"{day} {Month}"` (e.g. `"26 December"` or `"26 Desember"`).
+pub fn format_home_day_month_from_parts_lang(day: u16, month: u16, is_id: bool) -> String {
+    const EN_MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    const ID_MONTHS: [&str; 12] = [
+        "Januari",
+        "Februari",
+        "Maret",
+        "April",
+        "Mei",
+        "Juni",
+        "Juli",
+        "Agustus",
+        "September",
+        "Oktober",
+        "November",
+        "Desember",
+    ];
+    let table = if is_id { &ID_MONTHS } else { &EN_MONTHS };
+    let month_name = month
+        .checked_sub(1)
+        .and_then(|idx| table.get(idx as usize))
+        .copied()
+        .unwrap_or(table[0]);
+    format!("{day} {month_name}")
+}
+
+/// Formats day and full month as `"{day} {Month}"` (e.g. `"26 December"`).
+pub fn format_home_day_month_from_parts(day: u16, month: u16) -> String {
+    format_home_day_month_from_parts_lang(day, month, false)
+}
+
+/// Formats the current local Home greeting, long date, and day-month (EN + ID) via Win32 `GetLocalTime`.
+pub fn format_local_home_header() -> (String, String, String, String, String, String) {
+    let st = unsafe { GetLocalTime() };
+    (
+        format_home_greeting_from_hour(st.wHour).to_owned(),
+        format_home_date_from_parts(st.wDayOfWeek, st.wDay, st.wMonth),
+        format_home_day_month_from_parts_lang(st.wDay, st.wMonth, false),
+        format_home_greeting_from_hour_lang(st.wHour, true).to_owned(),
+        format_home_weekday_from_part(st.wDayOfWeek, true).to_owned(),
+        format_home_day_month_from_parts_lang(st.wDay, st.wMonth, true),
+    )
+}
+
 /// Animated runtime state of `lyco-notch`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NotchState {
@@ -2673,6 +3188,9 @@ pub struct NotchState {
     pub hidden_behavior: HiddenBehavior,
     pub overview_active: bool,
     pub floating_pill: bool,
+    /// Smoothly animated hanging-mode factor (`1.0` = docked flush at top with concave ears,
+    /// `0.0` = detached floating pill with rounded top corners).
+    pub hanging_progress: f32,
     /// `true` when the active monitor is occluded in TopBar / PeekBar mode (e.g. maximized window),
     /// suppressing the floating top gap so hovering from the top bar never flickers.
     pub is_maximized_topbar: bool,
@@ -2700,12 +3218,27 @@ pub struct NotchState {
     pub expanded_hover_alpha: f32,
     /// True while the pointer hovers the compact bottom-right Search (Spotlight) icon button.
     pub spotlight_corner_hovered: bool,
+    pub home_corner_hovered: bool,
     pub clock_text: String,
     pub date_text: String,
     pub compact_date_short: String,
     pub compact_date_numeric: String,
     pub header_weekday: String,
     pub header_date_dmy: String,
+    pub home_greeting: String,
+    pub home_date_long: String,
+    pub home_day_month: String,
+    pub home_greeting_id: String,
+    pub home_weekday_id: String,
+    pub home_day_month_id: String,
+    pub home_default_lycoduck_mode: LycoduckMode,
+    /// Temporary manual preview override (`Wake Up` / `Productive` / `Sleep`); `None` follows system clock.
+    pub home_lycoduck_override: Option<LycoduckMode>,
+    pub hovered_home_card: Option<HomeCardHit>,
+    /// Wall-clock start instant for the 24 fps Home Lycoduck sprite sheet (drift-free).
+    pub home_anim_started_at: Instant,
+    /// Timestamp when the Home slide was most recently entered or expanded (for staggered entrance).
+    pub home_enter_started_at: Instant,
     pub battery: BatterySnapshot,
     pub lyrics_enabled: bool,
     pub lyrics_pinned_single: bool,
@@ -2719,15 +3252,23 @@ pub struct NotchState {
     pub prev_lyric_text: String,
     pub lyric_anim_progress: f32,
     pub lyric_anim_direction: i8,
+    /// Wall-clock timestamp of the latest lyric line change (drives one-line pill marquee scroll).
+    pub lyric_line_changed_at: Instant,
     pub monitor_logical_width: f32,
     pub monitor_logical_height: f32,
     pub spotlight_query: String,
+    pub spotlight_cursor: usize,
     pub spotlight_results: Vec<SearchResult>,
     pub spotlight_selected_index: usize,
     pub spotlight_hovered_index: Option<usize>,
     pub spotlight_caret_visible: bool,
     pub spotlight_context_menu_open: bool,
     pub spotlight_max_results: usize,
+    pub spotlight_opened_from_notch: bool,
+    pub spotlight_back_hovered: bool,
+    pub spotlight_close_hovered: bool,
+    /// Smooth linear transition timeline (`0.0` = closed, `1.0` = Spotlight open) rendered with `ease_out_cubic`.
+    pub spotlight_progress: f32,
     pub active_slide: NotchSlide,
     pub slide_offset: f32,
     /// Outgoing slide rendered during a horizontal tab transition (`None` when settled).
@@ -2738,10 +3279,15 @@ pub struct NotchState {
     pub slide_direction: f32,
     pub hovered_slide_nav: Option<SlideNavHit>,
     pub calendar_toggle_hovered: bool,
+    pub add_task_hovered: bool,
+    pub edit_task_hovered: bool,
     pub tasks: TaskStore,
     pub show_calendar: bool,
     pub calendar_view_mode: CalendarViewMode,
     pub calendar_progress: f32,
+    pub show_sysmon: bool,
+    pub sysmon_progress: f32,
+    pub sysmon: SysMonSnapshot,
     /// Smooth `0.0` (`Month`) -> `1.0` (`Week`) transition timeline for the Todo calendar.
     pub calendar_week_progress: f32,
     pub is_adding_task: bool,
@@ -2781,10 +3327,24 @@ pub struct NotchState {
     /// Subtle 1 Hz blink toggle used when the countdown timer is paused in Idle/Compact mode.
     pub idle_timer_blink_phase: bool,
     pub hovered_timer_btn: Option<TimerHit>,
-    /// Notepad slide: multiline text buffer, autosaved to `%APPDATA%\lyco-shell\notepad.txt`.
+    /// Notepad slide: multiline text buffer, autosaved (debounced) to `%APPDATA%\lyco-shell\notepad.txt`.
     pub notepad_text: String,
+    /// Valid UTF-8 byte index of the active typing caret inside `notepad_text` (`0..=notepad_text.len()`).
+    pub notes_cursor: usize,
+    /// Optional UTF-8 byte anchor for active text selection (`anchor != notes_cursor`).
+    pub notes_selection_anchor: Option<usize>,
+    /// Monotonic revision bumped on every `notepad_text` edit for DirectWrite layout caching.
+    pub notepad_revision: u64,
+    /// `true` when `notepad_text` has unsaved changes awaiting debounced disk flush.
+    pub notes_dirty: bool,
+    /// Timestamp of the most recent edit to `notepad_text` (for debounce tracking).
+    pub notes_last_edit: Option<Instant>,
     pub notepad_editing: bool,
     pub notepad_body_hovered: bool,
+    /// Vertical scroll offset (in physical pixels) for the Notepad text viewport.
+    pub notepad_scroll_y: f32,
+    /// When `true`, `draw_notepad_slide` auto-scrolls the viewport to keep the caret visible.
+    pub notepad_follow_caret: bool,
     /// Clipboard slide: most-recent-first text history (max `CLIPBOARD_HISTORY_MAX`).
     pub clipboard_history: Vec<String>,
     pub clipboard_scroll: usize,
@@ -2836,6 +3396,8 @@ pub struct NotchState {
     pub active_timer_toast: Option<u32>,
     /// Elapsed seconds since the Timer Done toast appeared (drives damped horizontal shake).
     pub timer_toast_elapsed_secs: f32,
+    /// Wall-clock start instant for the active Timer Done toast (keeps shake phase drift-free).
+    pub timer_toast_started_at: Option<Instant>,
     /// Continuous breathing phase clock (seconds, modulo `2.2s`) for WhatsApp green aura.
     pub whatsapp_toast_breath_secs: f32,
     /// Local Windows Screen Time (Activity Monitor) usage snapshot (Today + rolling 7-day Week).
@@ -2879,6 +3441,15 @@ impl NotchState {
 
         let (compact_date_short, compact_date_numeric) = format_local_compact_dates();
         let (header_weekday, header_date_dmy) = format_local_header_dates();
+        let (
+            home_greeting,
+            home_date_long,
+            home_day_month,
+            home_greeting_id,
+            home_weekday_id,
+            home_day_month_id,
+        ) = format_local_home_header();
+        let home_default_lycoduck_mode = current_local_lycoduck_mode();
         let (today_y, today_m, today_d) = today_ymd();
         let today_iso = format_ymd(today_y, today_m, today_d);
         let tasks = TaskStore::load();
@@ -2891,11 +3462,15 @@ impl NotchState {
             0.0
         };
 
+        let initial_notepad_text = load_notepad_text();
+        let initial_notes_cursor = initial_notepad_text.len();
+
         Self {
             mode,
             hidden_behavior,
             overview_active: false,
             floating_pill: cfg.floating_pill,
+            hanging_progress: if cfg.floating_pill { 0.0 } else { 1.0 },
             is_maximized_topbar: false,
             width: Spring1D::new(initial_w, DEFAULT_STIFFNESS, DEFAULT_DAMPING),
             height: Spring1D::new(initial_h, DEFAULT_STIFFNESS, DEFAULT_DAMPING),
@@ -2916,12 +3491,24 @@ impl NotchState {
             expanded_hovered: false,
             expanded_hover_alpha: 0.0,
             spotlight_corner_hovered: false,
+            home_corner_hovered: false,
             clock_text: format_local_clock_hhmm(),
             date_text: format_local_date_str(),
             compact_date_short,
             compact_date_numeric,
             header_weekday,
             header_date_dmy,
+            home_greeting,
+            home_date_long,
+            home_day_month,
+            home_greeting_id,
+            home_weekday_id,
+            home_day_month_id,
+            home_default_lycoduck_mode,
+            home_lycoduck_override: LycoduckMode::from_setting(cfg.lycoduck_mode),
+            hovered_home_card: None,
+            home_anim_started_at: Instant::now(),
+            home_enter_started_at: Instant::now(),
             battery: BatterySnapshot::default(),
             lyrics_enabled: false,
             lyrics_pinned_single: false,
@@ -2935,26 +3522,37 @@ impl NotchState {
             prev_lyric_text: String::new(),
             lyric_anim_progress: 1.0,
             lyric_anim_direction: 1,
+            lyric_line_changed_at: Instant::now(),
             monitor_logical_width: DEFAULT_MONITOR_LOGICAL_WIDTH_DIP,
             monitor_logical_height: DEFAULT_MONITOR_LOGICAL_HEIGHT_DIP,
             spotlight_query: String::new(),
+            spotlight_cursor: 0,
             spotlight_results: Vec::new(),
             spotlight_selected_index: 0,
             spotlight_hovered_index: None,
             spotlight_caret_visible: true,
             spotlight_context_menu_open: false,
             spotlight_max_results: SPOTLIGHT_MAX_VISIBLE_ROWS,
+            spotlight_opened_from_notch: false,
+            spotlight_back_hovered: false,
+            spotlight_close_hovered: false,
+            spotlight_progress: 0.0,
             active_slide: NotchSlide::Media,
-            slide_offset: 0.0,
+            slide_offset: NotchSlide::Media.target_offset(),
             prev_slide: None,
             slide_anim_progress: 1.0,
             slide_direction: 1.0,
             hovered_slide_nav: None,
             calendar_toggle_hovered: false,
+            add_task_hovered: false,
+            edit_task_hovered: false,
             tasks,
             show_calendar: false,
             calendar_view_mode: CalendarViewMode::Month,
             calendar_progress: 0.0,
+            show_sysmon: false,
+            sysmon_progress: 0.0,
+            sysmon: SysMonSnapshot::default(),
             calendar_week_progress: 0.0,
             is_adding_task: false,
             is_editing_tasks: false,
@@ -2985,9 +3583,16 @@ impl NotchState {
             timer_alarm_pending: false,
             idle_timer_blink_phase: false,
             hovered_timer_btn: None,
-            notepad_text: load_notepad_text(),
+            notepad_text: initial_notepad_text,
+            notes_cursor: initial_notes_cursor,
+            notes_selection_anchor: None,
+            notepad_revision: 0,
+            notes_dirty: false,
+            notes_last_edit: None,
             notepad_editing: false,
             notepad_body_hovered: false,
+            notepad_scroll_y: 0.0,
+            notepad_follow_caret: true,
             clipboard_history: Vec::new(),
             clipboard_scroll: 0,
             clipboard_hovered: None,
@@ -3017,6 +3622,7 @@ impl NotchState {
             low_battery_warned: false,
             active_timer_toast: None,
             timer_toast_elapsed_secs: 0.0,
+            timer_toast_started_at: None,
             whatsapp_toast_breath_secs: 0.0,
             activity: ActivitySnapshot::default(),
             activity_range: ActivityRange::Today,
@@ -3030,16 +3636,36 @@ impl NotchState {
     /// - `IconAndPercent`: `196.0`
     /// - `Icon`: `172.0`
     /// - `Percent`: `176.0`
+    /// - `None`: compact width tailored to whether the left zone (media/date) is visible.
     pub fn compact_target_width_dip(&self, cfg: &NotchConfig) -> f32 {
-        let base = if !self.battery.present {
-            cfg.compact_width
+        let bat_visible = self.battery.present && cfg.battery_display != BatteryDisplayMode::None;
+        let left_visible = self.media.has_session
+            || (self.battery.present && cfg.compact_date_format != CompactDateFormat::None);
+        let base = if !bat_visible {
+            if !left_visible {
+                92.0
+            } else if self.media.has_session {
+                122.0
+            } else {
+                132.0
+            }
         } else {
             let desired = match cfg.battery_display {
                 BatteryDisplayMode::IconAndPercent => COMPACT_WIDTH_ICON_AND_PERCENT_DIP,
                 BatteryDisplayMode::Icon => COMPACT_WIDTH_ICON_ONLY_DIP,
                 BatteryDisplayMode::Percent => COMPACT_WIDTH_PERCENT_ONLY_DIP,
+                BatteryDisplayMode::None => 132.0,
             };
-            cfg.compact_width.max(desired)
+            if cfg.compact_date_format == CompactDateFormat::None && !self.media.has_session {
+                match cfg.battery_display {
+                    BatteryDisplayMode::IconAndPercent => 140.0,
+                    BatteryDisplayMode::Icon => 112.0,
+                    BatteryDisplayMode::Percent => 120.0,
+                    BatteryDisplayMode::None => 92.0,
+                }
+            } else {
+                cfg.compact_width.max(desired)
+            }
         };
         let with_urgency = if self.urgent_items_cache.is_empty() {
             base
@@ -3113,12 +3739,31 @@ impl NotchState {
             .max(cfg.compact_width)
     }
 
+    /// Returns `true` when one-line lyrics (`NotchMode::LyricsSingle`) should be displayed.
+    ///
+    /// - `Ready(lines)` (non-empty): `true` (widens smoothly to show the active lyric line).
+    /// - `Loading`: preserves current mode (`true` only if already in `LyricsSingle`) so
+    ///   skipping tracks never flickers collapse → re-expand while the fetch is in flight.
+    /// - `NotFound` / `OfflineUnavailable` / `Idle` / empty `Ready`: `false`, falling back
+    ///   smoothly to normal idle `Compact` width without clearing `lyrics_pinned_single`.
+    pub fn should_show_lyrics_single(&self) -> bool {
+        if !self.lyrics_enabled || !self.lyrics_pinned_single || !self.media.has_session {
+            return false;
+        }
+        match &self.lyrics_status {
+            LyricsStatus::Ready(lines) => !lines.is_empty(),
+            LyricsStatus::Loading => self.mode == NotchMode::LyricsSingle,
+            LyricsStatus::Idle | LyricsStatus::NotFound | LyricsStatus::OfflineUnavailable => false,
+        }
+    }
+
     /// Returns the un-hovered resting mode under the 2-flag lyrics state machine.
     ///
-    /// If `lyrics_pinned_single` is active but no media session is currently playing/open,
-    /// temporarily displays `Compact` (clock) without clearing the pinned flag.
+    /// If `lyrics_pinned_single` is active but no media session is playing or the current track
+    /// has no available lyrics (`NotFound` / `OfflineUnavailable` / empty), temporarily displays
+    /// normal idle `Compact` without clearing the pinned flag.
     pub fn resting_mode(&self) -> NotchMode {
-        if self.lyrics_enabled && self.lyrics_pinned_single && self.media.has_session {
+        if self.should_show_lyrics_single() {
             NotchMode::LyricsSingle
         } else {
             NotchMode::Compact
@@ -3162,6 +3807,23 @@ impl NotchState {
         self.suppress_hover_expand_until_leave = true;
         let next = self.resting_mode();
         self.set_mode(next, cfg);
+    }
+
+    /// Two-way toggle for one-line lyrics (`^` <-> `v`) from inside `LyricsSplit`:
+    /// - OFF (`^`) -> ON (`v`): enables `lyrics_pinned_single` via `pin_lyrics_single`.
+    /// - ON (`v`) -> OFF (`^`): disables `lyrics_pinned_single` only, keeping `LyricsSplit`
+    ///   (extended lyrics panel) open; Notch will return to normal idle `Compact` on collapse.
+    pub fn toggle_lyrics_single(&mut self, cfg: &NotchConfig) {
+        if !self.lyrics_enabled {
+            self.lyrics_pinned_single = false;
+            return;
+        }
+        if self.lyrics_pinned_single {
+            self.lyrics_pinned_single = false;
+            self.suppress_hover_expand_until_leave = false;
+        } else {
+            self.pin_lyrics_single(cfg);
+        }
     }
 
     /// Toggles synced lyrics from the media pane's `LyricsToggle` button:
@@ -3213,12 +3875,15 @@ impl NotchState {
         }
     }
 
-    /// True when the compact/idle notch must stay visible (flush non-floating) even when a
-    /// normal maximized window is behind it:
-    /// 1. Minimized/compact lyrics mode is active (`lyrics_pinned_single` with an active session), OR
-    /// 2. A countdown timer is actively running (`timer_running`).
+    /// True when the compact/idle notch or persistent Timer Done alert must stay visible
+    /// (flush hanging mode) even when a normal maximized window is behind it:
+    /// 1. Minimized/compact lyrics mode is actively showing lyrics, OR
+    /// 2. A countdown timer is actively running (`timer_running`), OR
+    /// 3. The persistent Timer Done toast (`active_timer_toast`) is awaiting user dismissal.
     pub fn should_stay_visible_on_maximized(&self) -> bool {
-        (self.lyrics_pinned_single && self.media.has_session) || self.timer_running
+        self.should_show_lyrics_single()
+            || self.timer_running
+            || self.active_timer_toast.is_some()
     }
 
     /// Resolves occlusion hidden behavior for the current state and config.
@@ -3236,15 +3901,16 @@ impl NotchState {
         resolve_occlusion_hidden_behavior(occlusion, cfg)
     }
 
-    /// Returns `true` when the maximized-topbar flush non-floating override should apply.
+    /// Returns `true` when a maximized window is detected on the target monitor so the Notch
+    /// smoothly switches to `hanging` mode (flush at the top edge with concave ears), regardless
+    /// of whether `auto_hide_maximized` folds it into a peek bar or keeps it visible.
+    /// True fullscreen (`WindowOcclusion::Fullscreen`) is handled separately by `auto_hide_fullscreen`.
     pub fn should_force_non_floating_on_maximized(
         &self,
         occlusion: WindowOcclusion,
-        hidden_behavior: Option<HiddenBehavior>,
+        _hidden_behavior: Option<HiddenBehavior>,
     ) -> bool {
         occlusion == WindowOcclusion::Maximized
-            && (hidden_behavior == Some(HiddenBehavior::PeekBar)
-                || self.should_stay_visible_on_maximized())
     }
 
     /// Handles cursor exit from the notch, resetting `suppress_hover_expand_until_leave` and
@@ -3300,6 +3966,7 @@ impl NotchState {
                 _ => 1,
             };
             self.lyric_anim_progress = 0.0;
+            self.lyric_line_changed_at = now;
             self.lyrics_active_line = next;
             true
         } else {
@@ -3346,6 +4013,7 @@ impl NotchState {
         match fmt {
             CompactDateFormat::DayMonthShort => &self.compact_date_short,
             CompactDateFormat::DayMonthNumeric => &self.compact_date_numeric,
+            CompactDateFormat::None => "",
         }
     }
 
@@ -3361,6 +4029,21 @@ impl NotchState {
             let (weekday, dmy) = format_local_header_dates();
             self.header_weekday = weekday;
             self.header_date_dmy = dmy;
+            let (
+                home_greeting,
+                home_date_long,
+                home_day_month,
+                home_greeting_id,
+                home_weekday_id,
+                home_day_month_id,
+            ) = format_local_home_header();
+            self.home_greeting = home_greeting;
+            self.home_date_long = home_date_long;
+            self.home_day_month = home_day_month;
+            self.home_greeting_id = home_greeting_id;
+            self.home_weekday_id = home_weekday_id;
+            self.home_day_month_id = home_day_month_id;
+            self.home_default_lycoduck_mode = current_local_lycoduck_mode();
             true
         } else {
             false
@@ -3393,6 +4076,12 @@ impl NotchState {
             self.ask_gemini_from_expanded =
                 matches!(mode, NotchMode::MediaExpanded | NotchMode::LyricsSplit);
         }
+        if mode == NotchMode::MediaExpanded
+            && !matches!(prev_mode, NotchMode::MediaExpanded | NotchMode::LyricsSplit)
+            && self.active_slide == NotchSlide::Home
+        {
+            self.home_enter_started_at = Instant::now();
+        }
         self.mode = mode;
         self.floating_pill = cfg.floating_pill;
         if !matches!(mode, NotchMode::MediaExpanded | NotchMode::LyricsSplit) {
@@ -3407,6 +4096,8 @@ impl NotchState {
             self.is_editing_tasks = false;
             self.new_task_title.clear();
             self.notepad_editing = false;
+            self.notes_selection_anchor = None;
+            self.flush_notepad_if_dirty();
             self.translate.editing = false;
             self.translate.anchor_char_idx = None;
             self.translate.hovered_hit = None;
@@ -3478,6 +4169,12 @@ impl NotchState {
                 1.0,
             ),
             NotchMode::MediaExpanded | NotchMode::Utility(_) => match self.active_slide {
+                NotchSlide::Home => (
+                    HOME_SLIDE_WIDTH_DIP,
+                    HOME_SLIDE_HEIGHT_DIP,
+                    EXPANDED_CORNER_RADIUS_DIP,
+                    1.0,
+                ),
                 NotchSlide::Tasks => {
                     if self.show_calendar {
                         (
@@ -3519,12 +4216,23 @@ impl NotchState {
                     EXPANDED_CORNER_RADIUS_DIP,
                     1.0,
                 ),
-                NotchSlide::ScreenTime => (
-                    SCREEN_TIME_SLIDE_WIDTH_DIP.max(MIN_EXPANDED_HEADER_WIDTH_DIP),
-                    SCREEN_TIME_SLIDE_HEIGHT_DIP,
-                    EXPANDED_CORNER_RADIUS_DIP,
-                    1.0,
-                ),
+                NotchSlide::ScreenTime => {
+                    if self.show_sysmon {
+                        (
+                            SCREEN_TIME_SYSMON_WIDTH_DIP,
+                            SCREEN_TIME_SLIDE_HEIGHT_DIP,
+                            EXPANDED_CORNER_RADIUS_DIP,
+                            1.0,
+                        )
+                    } else {
+                        (
+                            SCREEN_TIME_SLIDE_WIDTH_DIP.max(MIN_EXPANDED_HEADER_WIDTH_DIP),
+                            SCREEN_TIME_SLIDE_HEIGHT_DIP,
+                            EXPANDED_CORNER_RADIUS_DIP,
+                            1.0,
+                        )
+                    }
+                }
                 NotchSlide::Media => (
                     cfg.expanded_width
                         .max(EXPANDED_MEDIA_WIDTH_DIP)
@@ -3599,6 +4307,9 @@ impl NotchState {
         self.slide_direction = if direction < 0.0 { -1.0 } else { 1.0 };
         self.slide_anim_progress = 0.0;
         self.active_slide = slide;
+        if slide == NotchSlide::Home {
+            self.home_enter_started_at = Instant::now();
+        }
         self.hovered_button = None;
         self.is_seeking = false;
         self.seek_hover = false;
@@ -3610,6 +4321,8 @@ impl NotchState {
         }
         if slide != NotchSlide::Notepad {
             self.notepad_editing = false;
+            self.notes_selection_anchor = None;
+            self.flush_notepad_if_dirty();
         }
         if slide != NotchSlide::Translate {
             self.translate.editing = false;
@@ -3620,23 +4333,30 @@ impl NotchState {
         if slide != NotchSlide::ScreenTime {
             self.hovered_screen_time_hit = None;
         }
+        if slide != NotchSlide::Home {
+            self.hovered_home_card = None;
+        }
         if matches!(self.mode, NotchMode::MediaExpanded | NotchMode::LyricsSplit) {
-            if slide != NotchSlide::Media && self.mode == NotchMode::LyricsSplit {
-                self.mode = NotchMode::MediaExpanded;
-            }
-            self.set_mode(self.mode, cfg);
+            let next_mode = self.hover_expand_mode();
+            self.set_mode(next_mode, cfg);
         }
     }
 
     pub fn next_slide(&mut self, cfg: &NotchConfig) {
-        let next = NotchSlide::from_index((self.active_slide.index() + 1) % NotchSlide::COUNT);
+        let next = match self.active_slide.pill_index() {
+            Some(pi) => NotchSlide::PILL_SLIDES[(pi + 1) % NotchSlide::PILL_COUNT],
+            None => NotchSlide::PILL_SLIDES[0],
+        };
         self.set_slide_with_direction(next, 1.0, cfg);
     }
 
     pub fn prev_slide(&mut self, cfg: &NotchConfig) {
-        let prev = NotchSlide::from_index(
-            (self.active_slide.index() + NotchSlide::COUNT - 1) % NotchSlide::COUNT,
-        );
+        let prev = match self.active_slide.pill_index() {
+            Some(pi) => {
+                NotchSlide::PILL_SLIDES[(pi + NotchSlide::PILL_COUNT - 1) % NotchSlide::PILL_COUNT]
+            }
+            None => NotchSlide::PILL_SLIDES[NotchSlide::PILL_COUNT - 1],
+        };
         self.set_slide_with_direction(prev, -1.0, cfg);
     }
 
@@ -3859,32 +4579,403 @@ impl NotchState {
             && self.translate.status == TranslateStatus::Loading
     }
 
-    /// Appends a printable character to the notepad buffer (autosaved).
-    pub fn notepad_push_char(&mut self, ch: char) {
-        if self.notepad_text.chars().count() < NOTEPAD_MAX_CHARS {
-            self.notepad_text.push(ch);
-            self.save_notepad();
+    fn snap_notepad_byte(&self, pos: usize) -> usize {
+        let mut c = pos.min(self.notepad_text.len());
+        while c > 0 && !self.notepad_text.is_char_boundary(c) {
+            c -= 1;
+        }
+        c
+    }
+
+    fn clamp_notepad_cursor(&mut self) {
+        self.notes_cursor = self.snap_notepad_byte(self.notes_cursor);
+        if let Some(a) = self.notes_selection_anchor {
+            self.notes_selection_anchor = Some(self.snap_notepad_byte(a));
         }
     }
 
-    pub fn notepad_newline(&mut self) {
-        self.notepad_push_char('\n');
+    /// Returns the active selected UTF-8 byte range `(start, end)` when `anchor != cursor`.
+    pub fn notepad_selection_range(&self) -> Option<(usize, usize)> {
+        let anchor = self.snap_notepad_byte(self.notes_selection_anchor?);
+        let cur = self.snap_notepad_byte(self.notes_cursor);
+        if anchor == cur {
+            None
+        } else {
+            Some((anchor.min(cur), anchor.max(cur)))
+        }
     }
 
-    /// Backspace; with `ctrl` deletes the trailing word instead of a single character.
-    pub fn notepad_backspace(&mut self, ctrl: bool) {
-        if ctrl {
-            let trimmed = self.notepad_text.trim_end();
-            let cut = trimmed
+    /// Returns the currently selected text slice, if any.
+    pub fn notepad_selected_text(&self) -> Option<&str> {
+        let (start, end) = self.notepad_selection_range()?;
+        self.notepad_text.get(start..end)
+    }
+
+    /// UTF-16 code-unit offset of `notes_cursor` for DirectWrite `HitTestTextPosition`.
+    pub fn notepad_cursor_utf16_offset(&self) -> u32 {
+        let c = self.snap_notepad_byte(self.notes_cursor);
+        self.notepad_text[..c]
+            .chars()
+            .map(|ch| ch.len_utf16() as u32)
+            .sum()
+    }
+
+    /// UTF-16 `(start, length)` selection range for DirectWrite `HitTestTextRange`.
+    pub fn notepad_selection_utf16_range(&self) -> Option<(u32, u32)> {
+        let (start, end) = self.notepad_selection_range()?;
+        let start_u16: u32 = self.notepad_text[..start]
+            .chars()
+            .map(|ch| ch.len_utf16() as u32)
+            .sum();
+        let len_u16: u32 = self.notepad_text[start..end]
+            .chars()
+            .map(|ch| ch.len_utf16() as u32)
+            .sum();
+        if len_u16 > 0 {
+            Some((start_u16, len_u16))
+        } else {
+            None
+        }
+    }
+
+    /// Selects the entire notepad buffer (`Ctrl+A`).
+    pub fn notepad_select_all(&mut self) -> bool {
+        let len = self.notepad_text.len();
+        if len == 0 {
+            let changed = self.notes_selection_anchor.is_some();
+            self.notes_selection_anchor = None;
+            self.notes_cursor = 0;
+            return changed;
+        }
+        let changed = self.notes_selection_anchor != Some(0) || self.notes_cursor != len;
+        self.notes_selection_anchor = Some(0);
+        self.notes_cursor = len;
+        changed
+    }
+
+    /// Deletes the active selection if non-empty and moves caret to selection start.
+    pub fn notepad_delete_selection(&mut self) -> bool {
+        self.clamp_notepad_cursor();
+        let Some((start, end)) = self.notepad_selection_range() else {
+            self.notes_selection_anchor = None;
+            return false;
+        };
+        self.notepad_text.drain(start..end);
+        self.notes_cursor = start;
+        self.notes_selection_anchor = None;
+        self.notepad_revision = self.notepad_revision.wrapping_add(1);
+        self.notes_dirty = true;
+        self.notes_last_edit = Some(Instant::now());
+        true
+    }
+
+    /// Pastes clipboard text at `notes_cursor` (replacing any active selection).
+    pub fn notepad_paste_text(&mut self, clip: &str) -> bool {
+        self.clamp_notepad_cursor();
+        let normalized = clip.replace("\r\n", "\n").replace('\r', "\n");
+        let had_sel = self.notepad_delete_selection();
+        if normalized.is_empty() {
+            return had_sel;
+        }
+        let existing_chars = self.notepad_text.chars().count();
+        let remaining = NOTEPAD_MAX_CHARS.saturating_sub(existing_chars);
+        if remaining == 0 {
+            return had_sel;
+        }
+        let to_insert: String = normalized.chars().take(remaining).collect();
+        if to_insert.is_empty() {
+            return had_sel;
+        }
+        let cur = self.notes_cursor;
+        self.notepad_text.insert_str(cur, &to_insert);
+        self.notes_cursor = cur + to_insert.len();
+        self.notes_selection_anchor = None;
+        self.notepad_follow_caret = true;
+        self.notepad_revision = self.notepad_revision.wrapping_add(1);
+        self.notes_dirty = true;
+        self.notes_last_edit = Some(Instant::now());
+        true
+    }
+
+    /// Moves the notepad caret backward by 1 character (or 1 word when `ctrl` is held).
+    /// When `shift` is held, extends/adjusts `notes_selection_anchor`.
+    pub fn notepad_move_left(&mut self, ctrl: bool, shift: bool) -> bool {
+        self.clamp_notepad_cursor();
+        let cur = self.notes_cursor;
+        if !shift {
+            if let Some((start, _)) = self.notepad_selection_range() {
+                self.notes_cursor = start;
+                self.notes_selection_anchor = None;
+                return true;
+            }
+            self.notes_selection_anchor = None;
+        } else if self.notes_selection_anchor.is_none() {
+            self.notes_selection_anchor = Some(cur);
+        }
+        if cur == 0 {
+            if shift && self.notes_selection_anchor == Some(0) {
+                self.notes_selection_anchor = None;
+            }
+            return false;
+        }
+        let next = if ctrl {
+            let before = &self.notepad_text[..cur];
+            let trimmed = before.trim_end();
+            trimmed
                 .char_indices()
                 .rev()
                 .find(|(_, c)| c.is_whitespace())
-                .map(|(i, _)| i + 1)
-                .unwrap_or(0);
-            self.notepad_text.truncate(cut);
+                .map(|(i, c)| i + c.len_utf8())
+                .unwrap_or(0)
         } else {
-            self.notepad_text.pop();
+            self.notepad_text[..cur]
+                .char_indices()
+                .next_back()
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+        if next != cur {
+            self.notes_cursor = next;
+            self.notepad_follow_caret = true;
+            if shift && self.notes_selection_anchor == Some(next) {
+                self.notes_selection_anchor = None;
+            }
+            true
+        } else {
+            false
         }
+    }
+
+    /// Moves the notepad caret forward by 1 character (or 1 word when `ctrl` is held).
+    /// When `shift` is held, extends/adjusts `notes_selection_anchor`.
+    pub fn notepad_move_right(&mut self, ctrl: bool, shift: bool) -> bool {
+        self.clamp_notepad_cursor();
+        let cur = self.notes_cursor;
+        let len = self.notepad_text.len();
+        if !shift {
+            if let Some((_, end)) = self.notepad_selection_range() {
+                self.notes_cursor = end;
+                self.notes_selection_anchor = None;
+                return true;
+            }
+            self.notes_selection_anchor = None;
+        } else if self.notes_selection_anchor.is_none() {
+            self.notes_selection_anchor = Some(cur);
+        }
+        if cur >= len {
+            if shift && self.notes_selection_anchor == Some(len) {
+                self.notes_selection_anchor = None;
+            }
+            return false;
+        }
+        let next = if ctrl {
+            let after = &self.notepad_text[cur..];
+            let mut offset = 0usize;
+            for (i, ch) in after.char_indices() {
+                if !ch.is_whitespace() {
+                    offset = i;
+                    break;
+                }
+                offset = i + ch.len_utf8();
+            }
+            let rest = &after[offset..];
+            let word_end = rest
+                .char_indices()
+                .find(|(_, c)| c.is_whitespace())
+                .map(|(i, _)| i)
+                .unwrap_or(rest.len());
+            (cur + offset + word_end).min(len)
+        } else {
+            self.notepad_text[cur..]
+                .chars()
+                .next()
+                .map(|ch| cur + ch.len_utf8())
+                .unwrap_or(len)
+        };
+        if next != cur {
+            self.notes_cursor = next;
+            self.notepad_follow_caret = true;
+            if shift && self.notes_selection_anchor == Some(next) {
+                self.notes_selection_anchor = None;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Moves the notepad caret to the start of the current line (or start of text with `ctrl`).
+    pub fn notepad_move_home(&mut self, ctrl: bool, shift: bool) -> bool {
+        self.clamp_notepad_cursor();
+        let cur = self.notes_cursor;
+        let had_sel = self.notes_selection_anchor.is_some();
+        if !shift {
+            self.notes_selection_anchor = None;
+        } else if self.notes_selection_anchor.is_none() {
+            self.notes_selection_anchor = Some(cur);
+        }
+        let next = if ctrl {
+            0
+        } else {
+            self.notepad_text[..cur]
+                .rfind('\n')
+                .map(|i| i + 1)
+                .unwrap_or(0)
+        };
+        if next != cur {
+            self.notes_cursor = next;
+            self.notepad_follow_caret = true;
+            if shift && self.notes_selection_anchor == Some(next) {
+                self.notes_selection_anchor = None;
+            }
+            true
+        } else {
+            !shift && had_sel
+        }
+    }
+
+    /// Moves the notepad caret to the end of the current line (or end of text with `ctrl`).
+    pub fn notepad_move_end(&mut self, ctrl: bool, shift: bool) -> bool {
+        self.clamp_notepad_cursor();
+        let cur = self.notes_cursor;
+        let len = self.notepad_text.len();
+        let had_sel = self.notes_selection_anchor.is_some();
+        if !shift {
+            self.notes_selection_anchor = None;
+        } else if self.notes_selection_anchor.is_none() {
+            self.notes_selection_anchor = Some(cur);
+        }
+        let next = if ctrl {
+            len
+        } else {
+            self.notepad_text[cur..]
+                .find('\n')
+                .map(|i| cur + i)
+                .unwrap_or(len)
+        };
+        if next != cur {
+            self.notes_cursor = next;
+            self.notepad_follow_caret = true;
+            if shift && self.notes_selection_anchor == Some(next) {
+                self.notes_selection_anchor = None;
+            }
+            true
+        } else {
+            !shift && had_sel
+        }
+    }
+
+    /// Inserts a printable character at `notes_cursor` (replacing any active selection; debounced autosave).
+    pub fn notepad_push_char(&mut self, ch: char) -> bool {
+        self.clamp_notepad_cursor();
+        let had_sel = self.notepad_delete_selection();
+        if self.notepad_text.chars().count() < NOTEPAD_MAX_CHARS {
+            let cur = self.notes_cursor;
+            self.notepad_text.insert(cur, ch);
+            self.notes_cursor = cur + ch.len_utf8();
+            self.notes_selection_anchor = None;
+            self.notepad_follow_caret = true;
+            self.notepad_revision = self.notepad_revision.wrapping_add(1);
+            self.notes_dirty = true;
+            self.notes_last_edit = Some(Instant::now());
+            return true;
+        }
+        had_sel
+    }
+
+    pub fn notepad_newline(&mut self) -> bool {
+        self.notepad_push_char('\n')
+    }
+
+    /// Backspace before `notes_cursor` (or deletes active selection; with `ctrl` deletes preceding word).
+    pub fn notepad_backspace(&mut self, ctrl: bool) -> bool {
+        self.clamp_notepad_cursor();
+        if self.notepad_delete_selection() {
+            return true;
+        }
+        let cur = self.notes_cursor;
+        if cur == 0 {
+            return false;
+        }
+        let start = if ctrl {
+            let trimmed = self.notepad_text[..cur].trim_end();
+            trimmed
+                .char_indices()
+                .rev()
+                .find(|(_, c)| c.is_whitespace())
+                .map(|(i, c)| i + c.len_utf8())
+                .unwrap_or(0)
+        } else {
+            self.notepad_text[..cur]
+                .char_indices()
+                .next_back()
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+        if start < cur {
+            self.notepad_text.drain(start..cur);
+            self.notes_cursor = start;
+            self.notepad_follow_caret = true;
+            self.notepad_revision = self.notepad_revision.wrapping_add(1);
+            self.notes_dirty = true;
+            self.notes_last_edit = Some(Instant::now());
+            return true;
+        }
+        false
+    }
+
+    /// Delete after `notes_cursor` (or deletes active selection; with `ctrl` deletes following word).
+    pub fn notepad_delete(&mut self, ctrl: bool) -> bool {
+        self.clamp_notepad_cursor();
+        if self.notepad_delete_selection() {
+            return true;
+        }
+        let cur = self.notes_cursor;
+        let len = self.notepad_text.len();
+        if cur >= len {
+            return false;
+        }
+        let end = if ctrl {
+            let after = &self.notepad_text[cur..];
+            let mut offset = 0usize;
+            for (i, ch) in after.char_indices() {
+                if !ch.is_whitespace() {
+                    offset = i;
+                    break;
+                }
+                offset = i + ch.len_utf8();
+            }
+            let rest = &after[offset..];
+            let word_end = rest
+                .char_indices()
+                .find(|(_, c)| c.is_whitespace())
+                .map(|(i, _)| i)
+                .unwrap_or(rest.len());
+            (cur + offset + word_end).min(len)
+        } else {
+            self.notepad_text[cur..]
+                .chars()
+                .next()
+                .map(|ch| cur + ch.len_utf8())
+                .unwrap_or(len)
+        };
+        if end > cur {
+            self.notepad_text.drain(cur..end);
+            self.notepad_revision = self.notepad_revision.wrapping_add(1);
+            self.notes_dirty = true;
+            self.notes_last_edit = Some(Instant::now());
+            return true;
+        }
+        false
+    }
+
+    /// Flushes `notepad_text` to disk only if it has unsaved changes.
+    pub fn flush_notepad_if_dirty(&mut self) {
+        if !self.notes_dirty {
+            return;
+        }
+        self.notes_dirty = false;
+        self.notes_last_edit = None;
         self.save_notepad();
     }
 
@@ -3976,6 +5067,13 @@ impl NotchState {
             self.selected_date = None;
         }
         if self.mode == NotchMode::MediaExpanded && self.active_slide == NotchSlide::Tasks {
+            self.set_mode(NotchMode::MediaExpanded, cfg);
+        }
+    }
+
+    pub fn toggle_sysmon(&mut self, cfg: &NotchConfig) {
+        self.show_sysmon = !self.show_sysmon;
+        if self.mode == NotchMode::MediaExpanded && self.active_slide == NotchSlide::ScreenTime {
             self.set_mode(NotchMode::MediaExpanded, cfg);
         }
     }
@@ -4401,6 +5499,7 @@ impl NotchState {
         self.active_battery_toast = None;
         self.active_timer_toast = Some(total_secs);
         self.timer_toast_elapsed_secs = 0.0;
+        self.timer_toast_started_at = Some(Instant::now());
         // Persistent until clicked or stopped from Timer tab (`remaining_ms = 0`, auto-hide disabled).
         self.whatsapp_toast_remaining_ms = 0;
         self.set_mode(NotchMode::WhatsAppToast, cfg);
@@ -4410,16 +5509,29 @@ impl NotchState {
     /// Horizontal pulse/burst damped-sine shake offset (DIP) for the ringing Timer Done popup:
     /// `±7.0 DIP` initial amplitude over a `0.50s` burst, followed by a `0.45s` pause (`0.95s` cycle),
     /// returning to exact `0.0` between bursts and when stopped.
+    /// Driven by real wall-clock `Instant::elapsed()` so cadence stays rock-steady across cycles.
     pub fn timer_toast_shake_offset_dip(&self) -> f32 {
         if self.mode != NotchMode::WhatsAppToast || self.active_timer_toast.is_none() {
             return 0.0;
         }
-        let cycle = self.timer_toast_elapsed_secs.max(0.0) % TIMER_TOAST_SHAKE_CYCLE_SECS;
+        let elapsed = self
+            .timer_toast_started_at
+            .map_or(self.timer_toast_elapsed_secs, |t| t.elapsed().as_secs_f32());
+        let cycle = elapsed.max(0.0) % TIMER_TOAST_SHAKE_CYCLE_SECS;
         if cycle < TIMER_TOAST_SHAKE_SECS {
             (cycle * 52.0).sin() * (-cycle * 2.2).exp() * TIMER_TOAST_SHAKE_AMP_DIP
         } else {
             0.0
         }
+    }
+
+    /// `true` while the persistent Timer Done shake animation needs smooth high-FPS cadence
+    /// (`ANIM_SPRING_INTERVAL_MS`) so later shake bursts never drop to 30 fps after springs settle.
+    pub fn should_animate_timer_toast_shake(&self) -> bool {
+        !self.faulted
+            && !self.overview_active
+            && self.mode == NotchMode::WhatsAppToast
+            && self.active_timer_toast.is_some()
     }
 
     /// `true` while the active toast needs continuous frame ticks (WhatsApp breathing green aura
@@ -4570,6 +5682,8 @@ impl NotchState {
             .max(1)
             .min(SPOTLIGHT_MAX_VISIBLE_ROWS);
         self.spotlight_query = query;
+        let char_len = self.spotlight_query.chars().count();
+        self.spotlight_cursor = self.spotlight_cursor.min(char_len);
         self.spotlight_results = query_entries(&self.spotlight_query, entries, limit);
         self.spotlight_selected_index = 0;
         self.spotlight_hovered_index = None;
@@ -4577,6 +5691,164 @@ impl NotchState {
         if self.mode == NotchMode::Spotlight {
             self.height.set_target(self.spotlight_target_height_dip());
         }
+    }
+
+    /// Returns the UTF-8 byte offset corresponding to `spotlight_cursor` (always on a valid char boundary).
+    pub fn spotlight_cursor_byte_idx(&self) -> usize {
+        let clamped = self
+            .spotlight_cursor
+            .min(self.spotlight_query.chars().count());
+        self.spotlight_query
+            .char_indices()
+            .nth(clamped)
+            .map(|(byte_idx, _)| byte_idx)
+            .unwrap_or(self.spotlight_query.len())
+    }
+
+    /// Returns the UTF-16 code-unit offset of `spotlight_cursor` for DirectWrite hit-testing.
+    pub fn spotlight_cursor_utf16_offset(&self) -> u32 {
+        let byte_idx = self.spotlight_cursor_byte_idx();
+        self.spotlight_query[..byte_idx].encode_utf16().count() as u32
+    }
+
+    /// Moves Spotlight caret left by 1 character (if `> 0`). Returns `true` if moved.
+    pub fn spotlight_move_cursor_left(&mut self) -> bool {
+        self.spotlight_caret_visible = true;
+        if self.spotlight_cursor > 0 {
+            self.spotlight_cursor -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Moves Spotlight caret right by 1 character (if `< len`). Returns `true` if moved.
+    pub fn spotlight_move_cursor_right(&mut self) -> bool {
+        self.spotlight_caret_visible = true;
+        let char_len = self.spotlight_query.chars().count();
+        if self.spotlight_cursor < char_len {
+            self.spotlight_cursor += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Jumps Spotlight caret to the start (`0`).
+    pub fn spotlight_move_cursor_home(&mut self) -> bool {
+        self.spotlight_caret_visible = true;
+        if self.spotlight_cursor != 0 {
+            self.spotlight_cursor = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Jumps Spotlight caret to the end (`len`).
+    pub fn spotlight_move_cursor_end(&mut self) -> bool {
+        self.spotlight_caret_visible = true;
+        let char_len = self.spotlight_query.chars().count();
+        if self.spotlight_cursor != char_len {
+            self.spotlight_cursor = char_len;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Inserts `ch` at `spotlight_cursor`, advances the caret, and re-runs Spotlight search.
+    pub fn spotlight_insert_char(
+        &mut self,
+        ch: char,
+        max_chars: usize,
+        entries: &[IndexEntry],
+        cfg: &NotchConfig,
+    ) -> bool {
+        let char_len = self.spotlight_query.chars().count();
+        if char_len >= max_chars {
+            return false;
+        }
+        let cursor = self.spotlight_cursor.min(char_len);
+        let byte_idx = self
+            .spotlight_query
+            .char_indices()
+            .nth(cursor)
+            .map(|(b, _)| b)
+            .unwrap_or(self.spotlight_query.len());
+        let mut next_query = self.spotlight_query.clone();
+        next_query.insert(byte_idx, ch);
+        self.spotlight_cursor = cursor + 1;
+        self.set_spotlight_query(next_query, entries, cfg);
+        true
+    }
+
+    /// Deletes 1 character before `spotlight_cursor` (or clears all when `clear_all` is true).
+    pub fn spotlight_backspace(
+        &mut self,
+        clear_all: bool,
+        entries: &[IndexEntry],
+        cfg: &NotchConfig,
+    ) -> bool {
+        self.spotlight_caret_visible = true;
+        if clear_all {
+            if self.spotlight_query.is_empty() {
+                return false;
+            }
+            self.spotlight_cursor = 0;
+            self.set_spotlight_query(String::new(), entries, cfg);
+            return true;
+        }
+        let char_len = self.spotlight_query.chars().count();
+        let cursor = self.spotlight_cursor.min(char_len);
+        if cursor == 0 {
+            return false;
+        }
+        let prev_char_idx = cursor - 1;
+        let start_byte = self
+            .spotlight_query
+            .char_indices()
+            .nth(prev_char_idx)
+            .map(|(b, _)| b)
+            .unwrap_or(0);
+        let end_byte = self
+            .spotlight_query
+            .char_indices()
+            .nth(cursor)
+            .map(|(b, _)| b)
+            .unwrap_or(self.spotlight_query.len());
+        let mut next_query = self.spotlight_query.clone();
+        next_query.replace_range(start_byte..end_byte, "");
+        self.spotlight_cursor = prev_char_idx;
+        self.set_spotlight_query(next_query, entries, cfg);
+        true
+    }
+
+    /// Deletes 1 character at/after `spotlight_cursor` (`VK_DELETE`).
+    pub fn spotlight_delete(&mut self, entries: &[IndexEntry], cfg: &NotchConfig) -> bool {
+        self.spotlight_caret_visible = true;
+        let char_len = self.spotlight_query.chars().count();
+        let cursor = self.spotlight_cursor.min(char_len);
+        if cursor >= char_len {
+            return false;
+        }
+        let start_byte = self
+            .spotlight_query
+            .char_indices()
+            .nth(cursor)
+            .map(|(b, _)| b)
+            .unwrap_or(self.spotlight_query.len());
+        let end_byte = self
+            .spotlight_query
+            .char_indices()
+            .nth(cursor + 1)
+            .map(|(b, _)| b)
+            .unwrap_or(self.spotlight_query.len());
+        let mut next_query = self.spotlight_query.clone();
+        next_query.replace_range(start_byte..end_byte, "");
+        self.spotlight_cursor = cursor;
+        self.set_spotlight_query(next_query, entries, cfg);
+        true
     }
 
     /// Moves `spotlight_selected_index` by `delta` (`-1` up, `+1` down) with wrap-around.
@@ -4603,6 +5875,7 @@ impl NotchState {
     /// Resets transient Spotlight query and selection state.
     pub fn clear_spotlight(&mut self) {
         self.spotlight_query.clear();
+        self.spotlight_cursor = 0;
         self.spotlight_results.clear();
         self.spotlight_selected_index = 0;
         self.spotlight_hovered_index = None;
@@ -4692,7 +5965,33 @@ impl NotchState {
             self.spectrum_accent_rgb = DEFAULT_SPECTRUM_ACCENT_RGB;
         }
 
+        // Keep smooth monotonic interpolation anchor while playing the same track unless
+        // SMTC reports a real seek/jump (> 1.5s drift) or play/pause state changes.
+        const SEEK_RESYNC_THRESHOLD_MS: u64 = 1_500;
+        if same_track && self.media.is_playing && incoming.is_playing {
+            if let Some(incoming_at) = incoming.timeline_updated_at {
+                let est_ms = self.media.interpolated_position_ms(incoming_at);
+                if est_ms.abs_diff(incoming.position_ms) <= SEEK_RESYNC_THRESHOLD_MS {
+                    incoming.position_ms = self.media.position_ms;
+                    incoming.timeline_updated_at = self.media.timeline_updated_at;
+                }
+            }
+        }
+
         self.media = incoming;
+    }
+
+    /// Returns the target hanging-mode factor (`1.0` = docked flush at top with concave ears,
+    /// `0.0` = detached floating pill with rounded top corners).
+    pub fn target_hanging_progress(&self) -> f32 {
+        let force_flush_wa = self.whatsapp_toast_from_hidden
+            && matches!(self.mode, NotchMode::WhatsAppToast | NotchMode::Hidden);
+        if force_flush_wa {
+            return 1.0;
+        }
+        let detached = (self.floating_pill && !self.is_maximized_topbar)
+            || matches!(self.mode, NotchMode::Spotlight | NotchMode::AskGemini);
+        if detached { 0.0 } else { 1.0 }
     }
 
     /// Returns the effective vertical detachment offset (in DIPs) below the top bezel.
@@ -4720,8 +6019,7 @@ impl NotchState {
             1.0
         };
         let cw = canvas_width_px.max(0.0);
-        let top_dip = if (self.is_maximized_topbar
-            && !matches!(self.mode, NotchMode::Spotlight | NotchMode::AskGemini))
+        let top_dip = if (self.is_maximized_topbar && self.mode == NotchMode::Hidden)
             || (self.whatsapp_toast_from_hidden
                 && matches!(self.mode, NotchMode::WhatsAppToast | NotchMode::Hidden))
         {
@@ -4851,6 +6149,7 @@ impl NotchState {
         !self.faulted
             && !self.overview_active
             && matches!(self.mode, NotchMode::MediaExpanded | NotchMode::LyricsSplit)
+            && self.active_slide == NotchSlide::Media
             && self.media.has_session
             && self.media.is_playing
             && self.media.duration_ms > 0
@@ -4865,6 +6164,32 @@ impl NotchState {
             && (matches!(self.mode, NotchMode::Compact | NotchMode::LyricsSingle)
                 || (matches!(self.mode, NotchMode::MediaExpanded | NotchMode::LyricsSplit)
                     && self.active_slide == NotchSlide::Media))
+    }
+
+    /// Returns the active Lycoduck mode (config override if set, else system clock default).
+    pub fn active_lycoduck_mode(&self) -> LycoduckMode {
+        self.home_lycoduck_override
+            .unwrap_or(self.home_default_lycoduck_mode)
+    }
+
+    /// Applies the persisted `lycoduck_mode` setting from `NotchConfig` (`Auto`, `WakeUp`,
+    /// `Productive`, or `Sleep`) and resets the playback clock to frame 0 if the effective mode changed.
+    pub fn apply_lycoduck_mode_setting(&mut self, setting: LycoduckModeSetting) {
+        let prev = self.active_lycoduck_mode();
+        self.home_lycoduck_override = LycoduckMode::from_setting(setting);
+        if self.active_lycoduck_mode() != prev {
+            self.home_anim_started_at = Instant::now();
+        }
+    }
+
+    /// Returns `true` when the Home page is currently visible in the expanded notch
+    /// (including during a slide transition away from or into Home).
+    pub fn is_home_visible(&self) -> bool {
+        !self.faulted
+            && !self.overview_active
+            && self.mode == NotchMode::MediaExpanded
+            && (self.active_slide == NotchSlide::Home
+                || (self.prev_slide == Some(NotchSlide::Home) && self.slide_anim_progress < 0.999))
     }
 
     /// Returns `true` when the lightweight lyrics timeline sync timer should run.
@@ -4980,6 +6305,28 @@ impl NotchState {
             self.calendar_progress = target_cal;
         }
 
+        let target_sysmon = if self.show_sysmon
+            && self.active_slide == NotchSlide::ScreenTime
+            && self.mode == NotchMode::MediaExpanded
+        {
+            1.0
+        } else {
+            0.0
+        };
+        if (self.sysmon_progress - target_sysmon).abs() > 0.002 && clamped_dt > 0.0 {
+            let alpha = safe_clamp_f32(1.0 - (-10.0 * clamped_dt).exp(), 0.0, 1.0);
+            self.sysmon_progress = safe_clamp_f32(
+                self.sysmon_progress + (target_sysmon - self.sysmon_progress) * alpha,
+                0.0,
+                1.0,
+            );
+            if (self.sysmon_progress - target_sysmon).abs() <= 0.002 {
+                self.sysmon_progress = target_sysmon;
+            }
+        } else if (self.sysmon_progress - target_sysmon).abs() <= 0.002 {
+            self.sysmon_progress = target_sysmon;
+        }
+
         let target_week = if self.calendar_view_mode == CalendarViewMode::Week {
             1.0
         } else {
@@ -5026,7 +6373,7 @@ impl NotchState {
         if (self.ask_gemini_progress - target_ask).abs() > 0.002 && clamped_dt > 0.0 {
             // Smooth linear timeline so the renderer applies a single unified `ease_out_cubic`
             // curve without double-accelerating frame 1.
-            let duration = if target_ask > 0.5 { 0.24 } else { 0.18 };
+            let duration = if target_ask > 0.5 { 0.24 } else { 0.22 };
             let step = (clamped_dt / duration).min(1.0);
             if target_ask > self.ask_gemini_progress {
                 self.ask_gemini_progress = (self.ask_gemini_progress + step).min(1.0);
@@ -5038,6 +6385,42 @@ impl NotchState {
             }
         } else if (self.ask_gemini_progress - target_ask).abs() <= 0.002 {
             self.ask_gemini_progress = target_ask;
+        }
+
+        let target_spot = if self.mode == NotchMode::Spotlight {
+            1.0
+        } else {
+            0.0
+        };
+        if (self.spotlight_progress - target_spot).abs() > 0.002 && clamped_dt > 0.0 {
+            let duration = 0.22;
+            let step = (clamped_dt / duration).min(1.0);
+            if target_spot > self.spotlight_progress {
+                self.spotlight_progress = (self.spotlight_progress + step).min(1.0);
+            } else {
+                self.spotlight_progress = (self.spotlight_progress - step).max(0.0);
+            }
+            if (self.spotlight_progress - target_spot).abs() <= 0.002 {
+                self.spotlight_progress = target_spot;
+            }
+        } else if (self.spotlight_progress - target_spot).abs() <= 0.002 {
+            self.spotlight_progress = target_spot;
+        }
+
+        let target_hanging = self.target_hanging_progress();
+        if (self.hanging_progress - target_hanging).abs() > 0.002 && clamped_dt > 0.0 {
+            let duration = 0.22;
+            let step = (clamped_dt / duration).min(1.0);
+            if target_hanging > self.hanging_progress {
+                self.hanging_progress = (self.hanging_progress + step).min(1.0);
+            } else {
+                self.hanging_progress = (self.hanging_progress - step).max(0.0);
+            }
+            if (self.hanging_progress - target_hanging).abs() <= 0.002 {
+                self.hanging_progress = target_hanging;
+            }
+        } else if (self.hanging_progress - target_hanging).abs() <= 0.002 {
+            self.hanging_progress = target_hanging;
         }
 
         let target_wa = if self.mode == NotchMode::WhatsAppToast {
@@ -5182,8 +6565,28 @@ impl NotchState {
             || self.slide_anim_progress < 1.0
             || (self.slide_offset - self.active_slide.target_offset()).abs() > 0.002
             || (self.calendar_progress - target_cal).abs() > 0.002
+            || (self.sysmon_progress
+                - if self.show_sysmon
+                    && self.active_slide == NotchSlide::ScreenTime
+                    && self.mode == NotchMode::MediaExpanded
+                {
+                    1.0
+                } else {
+                    0.0
+                })
+            .abs()
+                > 0.002
             || (self.lyrics_progress - target_lyrics).abs() > 0.002
             || (self.ask_gemini_progress - target_ask).abs() > 0.002
+            || (self.spotlight_progress
+                - if self.mode == NotchMode::Spotlight {
+                    1.0
+                } else {
+                    0.0
+                })
+            .abs()
+                > 0.002
+            || (self.hanging_progress - self.target_hanging_progress()).abs() > 0.002
             || (self.whatsapp_toast_progress - target_wa).abs() > 0.002
             || self.lyric_anim_progress < 1.0
             || self.translate.is_dropdown_animating()
@@ -5642,12 +7045,33 @@ mod tests {
         assert_eq!(state.mode, NotchMode::LyricsSplit);
 
         // 3. Pinning single-line sets `lyrics_pinned_single = true`, suppresses immediate hover
-        // bounce, and shrinks to LyricsSingle; hover only re-opens LyricsSplit after leave.
+        // bounce, and shrinks to LyricsSingle when valid lyrics are available (falling back to
+        // Compact when lyrics are NotFound/unavailable without clearing `lyrics_pinned_single`).
+        state.lyrics_status = super::LyricsStatus::Ready(vec![crate::notch::lyrics::LyricsLine {
+            time_ms: 0,
+            text: "Test lyric line".to_owned(),
+        }]);
         state.pin_lyrics_single(&cfg);
         assert!(state.lyrics_enabled);
         assert!(state.lyrics_pinned_single);
         assert!(state.suppress_hover_expand_until_leave);
         assert_eq!(state.mode, NotchMode::LyricsSingle);
+
+        // Track skip (`Loading`) while already in `LyricsSingle` preserves `LyricsSingle` (no flicker).
+        state.lyrics_status = super::LyricsStatus::Loading;
+        assert_eq!(state.resting_mode(), NotchMode::LyricsSingle);
+
+        // When lyrics resolve as `NotFound`, resting mode falls back to normal idle `Compact`
+        // while keeping `lyrics_pinned_single == true` for the next track.
+        state.lyrics_status = super::LyricsStatus::NotFound;
+        assert!(state.lyrics_pinned_single);
+        assert_eq!(state.resting_mode(), NotchMode::Compact);
+
+        // Restore ready lyrics for the hover/leave checks below.
+        state.lyrics_status = super::LyricsStatus::Ready(vec![crate::notch::lyrics::LyricsLine {
+            time_ms: 0,
+            text: "Test lyric line".to_owned(),
+        }]);
 
         // Immediate hover before cursor leaves must NOT bounce back to LyricsSplit.
         state.on_hover_enter(&cfg);
@@ -5879,9 +7303,17 @@ mod tests {
         assert_eq!(hit.top, 0.0);
         assert!(hit.contains_px(352, 3));
 
-        // When maximized (TopBar mode), effective floating Y offset drops to `0.0` (no gap).
+        // When maximized (TopBar mode), effective floating Y offset smoothly transitions to `0.0`
+        // (and `target_hanging_progress()` becomes `1.0` for concave hanging mode).
         state.is_maximized_topbar = true;
         assert_eq!(state.effective_floating_offset_y_dip(), 0.0);
+        assert_eq!(state.target_hanging_progress(), 1.0);
+        state.offset_y.set_target(state.effective_floating_offset_y_dip());
+        for _ in 0..120 {
+            if !state.tick(1.0 / 60.0) {
+                break;
+            }
+        }
         assert_eq!(state.current_pill_rect(704.0, 1.0).top, 0.0);
     }
 
@@ -5983,17 +7415,19 @@ mod tests {
         let mut state = NotchState::new(&cfg);
         state.set_mode(NotchMode::MediaExpanded, &cfg);
         assert_eq!(state.active_slide, super::NotchSlide::Media);
-        assert_eq!(state.slide_offset, 0.0);
+        assert_eq!(state.slide_offset, super::NotchSlide::Media.target_offset());
 
         // Next slide -> Tasks
         state.next_slide(&cfg);
         assert_eq!(state.active_slide, super::NotchSlide::Tasks);
+        let media_off = super::NotchSlide::Media.target_offset();
+        let tasks_off = super::NotchSlide::Tasks.target_offset();
         for _ in 0..120 {
             state.tick(1.0 / 60.0);
             assert!(state.slide_offset.is_finite());
-            assert!(state.slide_offset >= 0.0 && state.slide_offset <= 1.0);
+            assert!(state.slide_offset >= media_off && state.slide_offset <= tasks_off);
         }
-        assert_eq!(state.slide_offset, 1.0);
+        assert_eq!(state.slide_offset, tasks_off);
 
         // Prev slide -> back to Media
         state.prev_slide(&cfg);
@@ -6001,9 +7435,72 @@ mod tests {
         for _ in 0..120 {
             state.tick(1.0 / 60.0);
             assert!(state.slide_offset.is_finite());
-            assert!(state.slide_offset >= 0.0 && state.slide_offset <= 1.0);
+            assert!(state.slide_offset >= media_off && state.slide_offset <= tasks_off);
+        }
+        assert_eq!(state.slide_offset, media_off);
+
+        // Prev slide from Media -> Home (leftmost at index 0)
+        state.prev_slide(&cfg);
+        assert_eq!(state.active_slide, super::NotchSlide::Home);
+        assert_eq!(super::NotchSlide::Home.index(), 0);
+        for _ in 0..120 {
+            state.tick(1.0 / 60.0);
+            assert!(state.slide_offset.is_finite());
+            assert!(state.slide_offset >= 0.0 && state.slide_offset <= media_off);
         }
         assert_eq!(state.slide_offset, 0.0);
+    }
+
+    #[test]
+    fn home_slide_greeting_date_layout_and_visibility() {
+        assert_eq!(super::format_home_greeting_from_hour(6), "Good Morning");
+        assert_eq!(super::format_home_greeting_from_hour(11), "Good Morning");
+        assert_eq!(super::format_home_greeting_from_hour(12), "Good Afternoon");
+        assert_eq!(super::format_home_greeting_from_hour(17), "Good Afternoon");
+        assert_eq!(super::format_home_greeting_from_hour(18), "Good Evening");
+        assert_eq!(super::format_home_greeting_from_hour(5), "Good Evening");
+        assert_eq!(
+            super::LycoduckMode::from_hour(8),
+            super::LycoduckMode::WakeUp
+        );
+        assert_eq!(
+            super::LycoduckMode::from_hour(15),
+            super::LycoduckMode::Productive
+        );
+        assert_eq!(
+            super::LycoduckMode::from_hour(22),
+            super::LycoduckMode::Sleep
+        );
+        assert_eq!(
+            super::format_home_date_from_parts(6, 26, 12),
+            "Saturday, 26 December"
+        );
+
+        let cfg = NotchConfig::default();
+        let mut state = NotchState::new(&cfg);
+        assert!(!state.is_home_visible());
+        state.set_mode(NotchMode::MediaExpanded, &cfg);
+        assert!(!state.is_home_visible());
+        state.set_slide(super::NotchSlide::Home, &cfg);
+        assert!(state.is_home_visible());
+
+        let pill = super::PillRect {
+            left: 0.0,
+            top: 0.0,
+            right: super::HOME_SLIDE_WIDTH_DIP,
+            bottom: super::HOME_SLIDE_HEIGHT_DIP,
+        };
+        let layout = super::HomePaneLayout::compute(pill, true, 1.0);
+        let (qx, qy) = layout.question_card.center();
+        assert_eq!(
+            layout.hit_test(qx as i32, qy as i32),
+            Some(super::HomeCardHit::AskQuestion)
+        );
+        assert!((layout.mascot_rect.bottom - layout.question_card.bottom).abs() < 0.01);
+        assert!((layout.mascot_rect.top - layout.greeting_rect.top).abs() < 0.01);
+
+        state.set_mode(NotchMode::Compact, &cfg);
+        assert!(!state.is_home_visible());
     }
 
     #[test]
