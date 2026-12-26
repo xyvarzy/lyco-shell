@@ -644,7 +644,10 @@ struct SpotlightWindowState {
 
 impl SpotlightWindowState {
     fn open(&mut self) {
-        self.cached_entries = self.indexer.snapshot();
+        self.indexer.request_refresh_if_stale();
+        if let Some(snap) = self.indexer.try_snapshot() {
+            self.cached_entries = snap;
+        }
         self.query.clear();
         self.results.clear();
         self.selected_index = 0;
@@ -732,7 +735,9 @@ impl SpotlightWindowState {
 
     fn refresh_query(&mut self) {
         if self.cached_entries.is_empty() {
-            self.cached_entries = self.indexer.snapshot();
+            if let Some(snap) = self.indexer.try_snapshot() {
+            self.cached_entries = snap;
+        }
         }
         self.results = query_entries(&self.query, &self.cached_entries, self.config.max_results);
         self.selected_index = 0;

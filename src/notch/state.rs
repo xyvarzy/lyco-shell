@@ -3910,7 +3910,7 @@ impl NotchState {
         occlusion: WindowOcclusion,
         _hidden_behavior: Option<HiddenBehavior>,
     ) -> bool {
-        occlusion == WindowOcclusion::Maximized
+        occlusion == WindowOcclusion::Maximized || occlusion == WindowOcclusion::Fullscreen
     }
 
     /// Handles cursor exit from the notch, resetting `suppress_hover_expand_until_leave` and

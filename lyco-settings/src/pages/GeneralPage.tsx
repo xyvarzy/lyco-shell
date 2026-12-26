@@ -69,6 +69,10 @@ interface GeneralPageProps {
 }
 
 const GEMINI_API_KEY_URL = "https://aistudio.google.com/apikey";
+const README_GEMINI_GUIDE_URL =
+  "https://github.com/xyvarzy/lyco-shell/blob/main/README.md#gemini-api-key";
+const README_CALENDAR_GUIDE_URL =
+  "https://github.com/xyvarzy/lyco-shell/blob/main/README.md#google-calendar-ics";
 
 function stripQuotes(raw: string): string {
   const trimmed = raw.trim();
@@ -465,7 +469,15 @@ export function GeneralPage({
             </div>
 
             <p className="text-[12px] leading-relaxed text-[var(--text-secondary)]">
-              {g.geminiHelp}
+              {g.geminiHelp}{" "}
+              <span>{g.readmeGuidePrefix}</span>{" "}
+              <button
+                type="button"
+                onClick={() => onOpenExternalUrl(README_GEMINI_GUIDE_URL)}
+                className="inline cursor-pointer font-medium text-[var(--text-primary)] underline decoration-[var(--border-strong)] underline-offset-2 transition-opacity hover:opacity-80"
+              >
+                {g.readmeGuideLink}
+              </button>
             </p>
           </div>
 
@@ -558,7 +570,15 @@ export function GeneralPage({
             )}
 
             <p className="text-[12px] leading-relaxed text-[var(--text-secondary)]">
-              {g.calendarHelp}
+              {g.calendarHelp}{" "}
+              <span>{g.readmeGuidePrefix}</span>{" "}
+              <button
+                type="button"
+                onClick={() => onOpenExternalUrl(README_CALENDAR_GUIDE_URL)}
+                className="inline cursor-pointer font-medium text-[var(--text-primary)] underline decoration-[var(--border-strong)] underline-offset-2 transition-opacity hover:opacity-80"
+              >
+                {g.readmeGuideLink}
+              </button>
             </p>
           </div>
         </SettingCard>

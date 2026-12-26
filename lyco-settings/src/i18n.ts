@@ -73,6 +73,8 @@ export interface LocalizedStrings {
     geminiTitle: string;
     geminiGetKey: string;
     geminiHelp: string;
+    readmeGuidePrefix: string;
+    readmeGuideLink: string;
     calendarTitle: string;
     calendarInvalid: string;
     calendarHelp: string;
@@ -324,6 +326,8 @@ const EN: LocalizedStrings = {
     geminiTitle: "Google Gemini (Ask Gemini)",
     geminiGetKey: "Get API Key",
     geminiHelp: "Create a free key in Google AI Studio (aistudio.google.com/apikey) and paste it here.",
+    readmeGuidePrefix: "Not sure where to get this?",
+    readmeGuideLink: "See the README guide.",
     calendarTitle: "Google Calendar (.ics Feed)",
     calendarInvalid: "URL must start with http:// or https:// and contain .ics.",
     calendarHelp: "In Google Calendar on web: Settings → choose calendar → Integrate calendar → copy 'Secret address in iCal format'.",
@@ -484,7 +488,7 @@ const EN: LocalizedStrings = {
     lycoduckModeDesc: "Choose automatic time-based animation or preview a specific Home mood.",
     lycoduckModeAria: "Lycoduck Mode",
     homeAnimationEnabled: "Home Lycoduck Animation",
-    homeAnimationEnabledDesc: "Turn off to use the lightweight static icon and save ~60 MB of RAM.",
+    homeAnimationEnabledDesc: "Turn off to use the lightweight static icon and reduce memory usage.",
     lycoduckAuto: "Auto (By Time)",
     lycoduckWakeUp: "Wake Up",
     lycoduckProductive: "Productive",
@@ -612,6 +616,8 @@ const ID: LocalizedStrings = {
     geminiTitle: "Google Gemini (Ask Gemini)",
     geminiGetKey: "Ambil Kunci API",
     geminiHelp: "Buat kunci gratis di Google AI Studio (aistudio.google.com/apikey), lalu tempel di sini.",
+    readmeGuidePrefix: "Bingung cara mendapatkannya?",
+    readmeGuideLink: "Lihat panduan di README.",
     calendarTitle: "Google Calendar (Feed .ics)",
     calendarInvalid: "Alamat harus diawali http:// atau https:// dan mengandung .ics.",
     calendarHelp: "Buka Google Calendar di web → Setelan → pilih kalender → Integrasikan kalender → salin 'Secret address in iCal format'.",
@@ -770,7 +776,7 @@ const ID: LocalizedStrings = {
     lycoduckModeDesc: "Pilih animasi otomatis sesuai waktu atau pratinjau suasana Home tertentu.",
     lycoduckModeAria: "Mode Lycoduck",
     homeAnimationEnabled: "Animasi Lycoduck Home",
-    homeAnimationEnabledDesc: "Nonaktifkan untuk mode hemat RAM dengan ikon statis ringan (hemat ~60 MB).",
+    homeAnimationEnabledDesc: "Nonaktifkan untuk menggunakan ikon statis dan mengurangi penggunaan memori.",
     lycoduckAuto: "Otomatis (Sesuai Waktu)",
     lycoduckWakeUp: "Bangun",
     lycoduckProductive: "Produktif",

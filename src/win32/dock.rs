@@ -67,11 +67,6 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, Lo
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows::Win32::System::Variant::VARIANT;
-use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationRangeValuePattern, TreeScope_Descendants,
-    UIA_ControlTypePropertyId, UIA_ProgressBarControlTypeId, UIA_RangeValuePatternId,
-};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, ReleaseCapture, SendInput, SetCapture, TME_LEAVE,
@@ -818,35 +813,9 @@ fn is_hwnd_owned_by_explorer(hwnd: HWND) -> bool {
     extract_exe_filename_lower(&full) == "explorer.exe"
 }
 
-/// Cross-language UI Automation fallback (`RangeValuePattern`) for Explorer's `OperationStatusWindow`
-/// when the window title does not contain a `%` value.
-fn query_uia_progress_fraction(hwnd: HWND) -> Option<f32> {
-    let uia: IUIAutomation =
-        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()?;
-    let root = unsafe { uia.ElementFromHandle(hwnd) }.ok()?;
-    let cond = unsafe {
-        uia.CreatePropertyCondition(
-            UIA_ControlTypePropertyId,
-            &VARIANT::from(UIA_ProgressBarControlTypeId.0),
-        )
-    }
-    .ok()?;
-    let bar = unsafe { root.FindFirst(TreeScope_Descendants, &cond) }.ok()?;
-    let pattern: IUIAutomationRangeValuePattern =
-        unsafe { bar.GetCurrentPatternAs(UIA_RangeValuePatternId) }.ok()?;
-    let min = unsafe { pattern.CurrentMinimum() }.ok()?;
-    let max = unsafe { pattern.CurrentMaximum() }.ok()?;
-    let val = unsafe { pattern.CurrentValue() }.ok()?;
-    let span = max - min;
-    if !span.is_finite() || span <= 0.0 || !val.is_finite() {
-        return None;
-    }
-    Some(((val - min) / span).clamp(0.0, 1.0) as f32)
-}
-
 /// Polls active File Explorer copy/move/delete progress dialogs (`OperationStatusWindow`)
-/// without DLL injection or hooks. Aggregates multiple concurrent dialogs by averaging
-/// progress and prioritizing `Error > Paused > Normal`.
+/// without DLL injection, hooks, or blocking cross-process UI Automation calls.
+/// Aggregates multiple concurrent dialogs by averaging progress and prioritizing `Error > Paused > Normal`.
 fn poll_explorer_transfer_progress() -> Option<ExplorerProgressSnapshot> {
     let mut prev = HWND::default();
     let mut sum_fraction = 0.0_f32;
@@ -890,9 +859,7 @@ fn poll_explorer_transfer_progress() -> Option<ExplorerProgressSnapshot> {
             _ => ExplorerProgressStatus::Normal,
         };
 
-        let fraction = parse_percent_from_title(&title)
-            .or_else(|| query_uia_progress_fraction(next))
-            .unwrap_or(0.0);
+        let fraction = parse_percent_from_title(&title).unwrap_or(0.0);
         sum_fraction += fraction;
         count += 1;
     }

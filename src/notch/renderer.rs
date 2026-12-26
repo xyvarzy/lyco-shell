@@ -1326,14 +1326,18 @@ impl NotchRenderer {
     /// Releases the GPU-resident Lycoduck WebP sprite sheet (~60 MiB) and any pending
     /// decode state after Home has been idle/hidden so memory is returned to the OS/GPU.
     pub fn evict_lycoduck_asset(&mut self) -> bool {
-        let had_any = self.has_loaded_lycoduck_sheet();
+        let had_any = self.has_loaded_lycoduck_sheet()
+            || !self.spotlight_icons.is_empty()
+            || !self.activity_icons.is_empty();
         self.lycoduck_asset = None;
         self.lycoduck_pending_mode = None;
         self.lycoduck_failed_mode = None;
         self.lycoduck_decode_rx = None;
+        self.spotlight_icons.clear();
+        self.activity_icons.clear();
         if had_any {
             self.gpu.trim();
-            tracing::info!("Evicted idle Lycoduck WebP sprite sheet from GPU (~60 MiB freed)");
+            tracing::info!("Evicted idle Lycoduck WebP sprite sheet and icon caches from GPU");
         }
         had_any
     }
@@ -10533,7 +10537,8 @@ impl NotchRenderer {
         }
     }
 
-    /// Enhanced blue-indigo bottom ambient aura for Ask Gemini (~20-25% thicker & richer than Translate).
+    /// Smooth 5-stop blue-indigo bottom ambient aura for Ask Gemini, matching the
+    /// soft banding-free falloff curve and gentle alpha profile of the Timer focal glow.
     fn draw_ask_gemini_ambient_glow(
         &self,
         cfg: &NotchConfig,
@@ -10542,15 +10547,15 @@ impl NotchRenderer {
         alpha: f32,
     ) {
         let is_light = cfg.effective_theme() == NotchTheme::Light;
-        let peak_alpha = (if is_light { 0.24 } else { 0.40 }) * alpha;
-        if peak_alpha <= 0.002 {
+        let peak_alpha = (if is_light { 0.14 } else { 0.22 }) * alpha;
+        if peak_alpha <= 0.003 {
             return;
         }
 
         let cx = (pill.left + pill.right) * 0.5;
-        let cy = pill.bottom + 6.0 * scale;
-        let rx = (pill.width() * 0.66).max(62.0 * scale);
-        let ry = (76.0 * scale).min((pill.height() * 0.88).max(32.0 * scale));
+        let cy = pill.bottom + 8.0 * scale;
+        let rx = (pill.width() * 0.68).max(160.0 * scale);
+        let ry = (pill.height() * 0.95).max(88.0 * scale);
 
         let stops = [
             D2D1_GRADIENT_STOP {
@@ -10563,12 +10568,30 @@ impl NotchRenderer {
                 },
             },
             D2D1_GRADIENT_STOP {
-                position: 0.54,
+                position: 0.25,
+                color: D2D1_COLOR_F {
+                    r: 0.30,
+                    g: 0.46,
+                    b: 0.98,
+                    a: peak_alpha * 0.62,
+                },
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.50,
+                color: D2D1_COLOR_F {
+                    r: 0.34,
+                    g: 0.40,
+                    b: 0.96,
+                    a: peak_alpha * 0.30,
+                },
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.78,
                 color: D2D1_COLOR_F {
                     r: 0.38,
                     g: 0.35,
                     b: 0.95,
-                    a: peak_alpha * 0.52,
+                    a: peak_alpha * 0.09,
                 },
             },
             D2D1_GRADIENT_STOP {

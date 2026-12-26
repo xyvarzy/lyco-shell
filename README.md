@@ -1,4 +1,4 @@
-﻿# Lyco Shell
+# Lyco Shell
 
 Lightweight native Windows desktop shell written in Rust (`Win32`, `Direct3D 11`, `Direct2D`, `DirectComposition`) with a companion settings app built in Tauri v2.
 
@@ -62,3 +62,30 @@ The installer imports only the **public** certificate (`lyco-shell.cer`) for thi
 # 3. Build standalone installer (requires Inno Setup 6)
 .\scripts\build-installer.ps1 -Version 1.0.0
 ~~~
+
+## Integrations Setup Guide
+
+<a id="google-calendar-ics"></a>
+### Google Calendar ICS URL
+
+Follow these steps to connect your Google Calendar (read-only) to the Notch Todo & Calendar tab:
+
+1. Open [Google Calendar](https://calendar.google.com/) in your browser.
+2. Click the **Settings** gear icon (top-right) and select **Settings**.
+3. In the left sidebar under **Settings for my calendars**, click the calendar you want to sync.
+4. Scroll down to **Integrate calendar** and locate **Secret address in iCal format** (ends with `basic.ics`).
+5. Copy that URL, paste it into **Lyco Settings → General → Integrations → Google Calendar (.ics Feed)**, and click **Apply**.
+
+> **Warning:** Treat your Secret iCal URL like a password — anyone with this link can view your calendar events. Never share it publicly or commit it to Git.
+
+<a id="gemini-api-key"></a>
+### Gemini API Key
+
+Follow these steps to enable **Ask Gemini** and **Translate** inside the Notch:
+
+1. Open [Google AI Studio — API Keys](https://aistudio.google.com/apikey) and sign in with your Google account.
+2. Click **Create API key**.
+3. Select an existing Google Cloud project (or create a new one) when prompted.
+4. Copy the generated key (`AIzaSy...`), paste it into **Lyco Settings → General → Integrations → Gemini API Key**, and click **Apply**.
+
+> **Warning:** Keep your API key private. `lyco-shell` stores it locally in `%APPDATA%\lyco-shell\config.toml` and only sends it directly to `generativelanguage.googleapis.com`. Never share your key publicly.

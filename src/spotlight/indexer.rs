@@ -7,12 +7,19 @@ use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+use windows::core::PCWSTR;
+
 use crate::config::SpotlightConfig;
 
 const MAX_INDEX_DEPTH: usize = 5;
+const SECONDARY_DRIVE_MAX_DEPTH: usize = 2;
 const MAX_INDEX_ENTRIES: usize = 25_000;
+const MAX_ENTRIES_PER_ROOT: usize = 4_000;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(120);
+const MIN_ON_DEMAND_REFRESH_GAP: Duration = Duration::from_secs(10);
 const STOP_POLL_SLICE: Duration = Duration::from_millis(250);
+const DRIVE_FIXED: u32 = 3;
 
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
 const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
@@ -27,12 +34,23 @@ const SKIP_DIRS: &[&str] = &[
     ".hg",
     "__pycache__",
     "system volume information",
+    "windows",
+    "program files",
+    "program files (x86)",
+    "programdata",
+    "windowsapps",
+    "wpSystem",
+    "steamlibrary",
+    "xboxgames",
+    "recovery",
+    "perflogs",
+    "msocache",
 ];
 
 const DEFAULT_USER_SUBDIRS: &[&str] = &[
+    "Downloads",
     "Desktop",
     "Documents",
-    "Downloads",
     "Pictures",
     "Music",
     "Videos",
@@ -63,6 +81,7 @@ pub struct IndexEntry {
 pub struct SpotlightIndexer {
     entries: Arc<RwLock<Vec<IndexEntry>>>,
     stop_flag: Arc<AtomicBool>,
+    refresh_requested: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -70,16 +89,24 @@ impl SpotlightIndexer {
     pub fn start(cfg: &SpotlightConfig) -> Self {
         let entries = Arc::new(RwLock::new(Vec::new()));
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let refresh_requested = Arc::new(AtomicBool::new(false));
 
         let entries_bg = Arc::clone(&entries);
         let stop_bg = Arc::clone(&stop_flag);
+        let refresh_bg = Arc::clone(&refresh_requested);
         let search_paths = cfg.search_paths.clone();
         let include_hidden = cfg.include_hidden;
 
         let worker = thread::Builder::new()
             .name("lyco-spotlight-indexer".to_owned())
             .spawn(move || {
-                run_indexer_loop(&entries_bg, &stop_bg, &search_paths, include_hidden);
+                run_indexer_loop(
+                    &entries_bg,
+                    &stop_bg,
+                    &refresh_bg,
+                    &search_paths,
+                    include_hidden,
+                );
             })
             .ok();
 
@@ -90,15 +117,25 @@ impl SpotlightIndexer {
         Self {
             entries,
             stop_flag,
+            refresh_requested,
             worker,
         }
     }
 
-    /// Returns a cloned snapshot of currently indexed entries without panicking.
-    pub fn snapshot(&self) -> Vec<IndexEntry> {
-        match self.entries.read() {
-            Ok(guard) => guard.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
+    /// Requests a lightweight background re-index when Spotlight is opened so newly
+    /// downloaded files appear promptly without restarting `lyco-shell`.
+    pub fn request_refresh_if_stale(&self) {
+        self.refresh_requested.store(true, Ordering::Release);
+    }
+
+    /// Non-blocking snapshot of currently indexed entries (`try_read`).
+    /// Returns `None` if the background indexer is currently swapping the `Vec`, allowing
+    /// the UI thread to keep displaying its previous cached results without blocking.
+    pub fn try_snapshot(&self) -> Option<Vec<IndexEntry>> {
+        match self.entries.try_read() {
+            Ok(guard) => Some(guard.clone()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner().clone()),
         }
     }
 
@@ -119,6 +156,7 @@ impl Drop for SpotlightIndexer {
 fn run_indexer_loop(
     entries: &Arc<RwLock<Vec<IndexEntry>>>,
     stop_flag: &Arc<AtomicBool>,
+    refresh_requested: &Arc<AtomicBool>,
     configured_paths: &[String],
     include_hidden: bool,
 ) {
@@ -126,6 +164,7 @@ fn run_indexer_loop(
         if stop_flag.load(Ordering::Relaxed) {
             break;
         }
+        refresh_requested.store(false, Ordering::Release);
 
         let start = Instant::now();
         let fresh = build_index(stop_flag, configured_paths, include_hidden);
@@ -150,9 +189,34 @@ fn run_indexer_loop(
             if stop_flag.load(Ordering::Relaxed) {
                 return;
             }
+            if sleep_start.elapsed() >= MIN_ON_DEMAND_REFRESH_GAP
+                && refresh_requested.swap(false, Ordering::AcqRel)
+            {
+                break;
+            }
             thread::sleep(STOP_POLL_SLICE);
         }
     }
+}
+
+/// Discovers mounted secondary fixed local drives (`D:\`..`Z:\`) via `GetDriveTypeW`
+/// so project folders on non-`C:` drives (e.g. `E:\All About Project\lyco-shell`)
+/// are indexed at shallow depth without touching removable or network drives.
+fn resolve_secondary_fixed_drive_roots() -> Vec<PathBuf> {
+    let mut drives = Vec::new();
+    for letter in b'D'..=b'Z' {
+        let root_str = format!("{}:\\", letter as char);
+        let mut wide: Vec<u16> = root_str.encode_utf16().collect();
+        wide.push(0);
+        let drive_type = unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) };
+        if drive_type == DRIVE_FIXED {
+            let p = PathBuf::from(&root_str);
+            if p.is_dir() {
+                drives.push(p);
+            }
+        }
+    }
+    drives
 }
 
 /// Resolves the list of user/configured file search roots.
@@ -234,19 +298,45 @@ fn build_index(
         walk_apps(&root, 0, stop_flag, &mut seen_apps, &mut results);
     }
 
-    // 2. Index user files and folders
+    // 2. Index user/configured files and folders (with per-root quota so no single folder
+    //    like `Documents` can starve `Downloads` or later roots).
     for root in resolve_file_search_roots(configured_paths) {
         if stop_flag.load(Ordering::Relaxed) || results.len() >= MAX_INDEX_ENTRIES {
             return results;
         }
+        let root_limit = (results.len() + MAX_ENTRIES_PER_ROOT).min(MAX_INDEX_ENTRIES);
         walk_files(
             &root,
             0,
+            MAX_INDEX_DEPTH,
+            root_limit,
             include_hidden,
             stop_flag,
             &mut seen_paths,
             &mut results,
         );
+    }
+
+    // 3. When using default roots (`configured_paths` empty), also shallow-index secondary
+    //    fixed drives (`D:\..=Z:\`, depth <= 2) so project folders like `E:\All About Project\lyco-shell`
+    //    are found cleanly without bloating memory.
+    if configured_paths.is_empty() {
+        for drive_root in resolve_secondary_fixed_drive_roots() {
+            if stop_flag.load(Ordering::Relaxed) || results.len() >= MAX_INDEX_ENTRIES {
+                return results;
+            }
+            let root_limit = (results.len() + MAX_ENTRIES_PER_ROOT).min(MAX_INDEX_ENTRIES);
+            walk_files(
+                &drive_root,
+                0,
+                SECONDARY_DRIVE_MAX_DEPTH,
+                root_limit,
+                include_hidden,
+                stop_flag,
+                &mut seen_paths,
+                &mut results,
+            );
+        }
     }
 
     results
@@ -333,17 +423,20 @@ fn walk_apps(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_files(
     dir: &Path,
     depth: usize,
+    max_depth: usize,
+    max_entries: usize,
     include_hidden: bool,
     stop_flag: &AtomicBool,
     seen_paths: &mut HashSet<String>,
     out: &mut Vec<IndexEntry>,
 ) {
-    if depth > MAX_INDEX_DEPTH
+    if depth > max_depth
         || stop_flag.load(Ordering::Relaxed)
-        || out.len() >= MAX_INDEX_ENTRIES
+        || out.len() >= max_entries
     {
         return;
     }
@@ -353,7 +446,7 @@ fn walk_files(
     };
 
     for entry_res in read_dir {
-        if stop_flag.load(Ordering::Relaxed) || out.len() >= MAX_INDEX_ENTRIES {
+        if stop_flag.load(Ordering::Relaxed) || out.len() >= max_entries {
             return;
         }
         let Ok(entry) = entry_res else {
@@ -413,6 +506,8 @@ fn walk_files(
             walk_files(
                 &path,
                 depth + 1,
+                max_depth,
+                max_entries,
                 include_hidden,
                 stop_flag,
                 seen_paths,

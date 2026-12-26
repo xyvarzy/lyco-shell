@@ -800,6 +800,7 @@ impl GpuRenderer {
     /// `dcomp_visual` bound for sub-millisecond reactivation.
     pub fn shrink_for_idle(&mut self) {
         self.release_wallpaper_cache();
+        self.icon_cache.clear();
         if self.swap_chain_shrunk.get() {
             self.gpu.trim();
             return;

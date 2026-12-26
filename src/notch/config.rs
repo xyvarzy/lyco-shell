@@ -79,8 +79,8 @@ fn default_battery_alerts_enabled() -> bool {
 /// Default Windows WAV file played in a loop when the countdown timer completes.
 pub const DEFAULT_TIMER_ALARM_WAV: &str = r"C:\Windows\Media\Alarm04.wav";
 
-/// Default Gemini model identifier used when `gemini_model` is omitted or empty in `config.toml`.
-pub const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-flash";
+/// Default Gemini model identifier (`""` = auto-detect latest Flash model via Gemini API).
+pub const DEFAULT_GEMINI_MODEL: &str = "";
 
 /// Default polling interval (minutes) for read-only Google Calendar `.ics` feeds (10–15 min window).
 pub const DEFAULT_ICS_POLL_INTERVAL_MINS: u64 = 12;

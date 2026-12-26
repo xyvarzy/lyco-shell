@@ -3524,7 +3524,10 @@ fn enter_spotlight_mode(hwnd: HWND, inner: &mut NotchWindowInner) {
     stop_translate_caret_timer(hwnd, inner);
     stop_chat_caret_timer(hwnd, inner);
     if let Some(ref indexer) = inner.spotlight_indexer {
-        inner.spotlight_entries = indexer.snapshot();
+        indexer.request_refresh_if_stale();
+        if let Some(snap) = indexer.try_snapshot() {
+            inner.spotlight_entries = snap;
+        }
     }
     stop_peek_reveal_timer(hwnd, inner);
     stop_auto_collapse_timer(hwnd, inner);
@@ -4642,7 +4645,9 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                 } else if vk == VK_DELETE.0 {
                     if inner.spotlight_entries.is_empty() {
                         if let Some(ref indexer) = inner.spotlight_indexer {
-                            inner.spotlight_entries = indexer.snapshot();
+                            if let Some(snap) = indexer.try_snapshot() {
+            inner.spotlight_entries = snap;
+        }
                         }
                     }
                     inner
@@ -4665,7 +4670,9 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                         (unsafe { GetKeyState(VK_CONTROL.0 as i32) } as u16 & 0x8000) != 0;
                     if inner.spotlight_entries.is_empty() {
                         if let Some(ref indexer) = inner.spotlight_indexer {
-                            inner.spotlight_entries = indexer.snapshot();
+                            if let Some(snap) = indexer.try_snapshot() {
+            inner.spotlight_entries = snap;
+        }
                         }
                     }
                     inner.state.spotlight_backspace(
@@ -4802,7 +4809,9 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     if let Some(ch) = char::from_u32(code) {
                         if inner.spotlight_entries.is_empty() {
                             if let Some(ref indexer) = inner.spotlight_indexer {
-                                inner.spotlight_entries = indexer.snapshot();
+                                if let Some(snap) = indexer.try_snapshot() {
+            inner.spotlight_entries = snap;
+        }
                             }
                         }
                         if inner.state.spotlight_insert_char(
@@ -6964,7 +6973,14 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     if inner.focus_manager.is_active() {
                         inner.focus_manager.exit_active_mode(false);
                     }
-                    if inner.state.is_maximized_topbar {
+                    if let Some(behavior) = inner
+                        .state
+                        .effective_hidden_behavior(inner.current_occlusion, &inner.config)
+                    {
+                        inner
+                            .state
+                            .set_hidden_with_behavior(behavior, &inner.config);
+                    } else if inner.state.is_maximized_topbar {
                         inner
                             .state
                             .set_hidden_with_behavior(HiddenBehavior::PeekBar, &inner.config);

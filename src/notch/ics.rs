@@ -30,8 +30,9 @@ const WINHTTP_ICS_TIMEOUT_MS: i32 = 6_500;
 /// Maximum `.ics` feed size read into memory (4 MiB).
 const MAX_ICS_BYTES: usize = 4 * 1024 * 1024;
 
-/// Past window (days before WIB today) kept when expanding `.ics` events.
-const ICS_WINDOW_PAST_DAYS: i64 = 7;
+/// Past window (days before WIB today) kept when expanding `.ics` events so historical
+/// calendar dates remain browsable while the main Todo list still filters `-1..=60` days.
+const ICS_WINDOW_PAST_DAYS: i64 = 365;
 
 /// Future window (days after WIB today) kept when expanding `.ics` events.
 const ICS_WINDOW_FUTURE_DAYS: i64 = 90;

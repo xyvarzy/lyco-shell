@@ -247,7 +247,7 @@ impl DockPreviewPopup {
         }
         .map_err(|err| format!("CreateWindowExW(DockPreview) failed: {err}"))?;
 
-        let renderer = match PreviewRenderer::new(hwnd, initial_w as u32, initial_h as u32, gpu) {
+        let renderer = match PreviewRenderer::new(hwnd, 16, 16, gpu) {
             Ok(r) => r,
             Err(err) => {
                 let _ = unsafe { DestroyWindow(hwnd) };
@@ -327,6 +327,8 @@ impl DockPreviewPopup {
             unsafe {
                 let _ = ShowWindow(self.hwnd(), SW_HIDE);
             }
+            let _ = self.renderer.resize(16, 16);
+            self.renderer.gpu.trim();
         }
     }
 

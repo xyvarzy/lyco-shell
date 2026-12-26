@@ -13,6 +13,7 @@ use windows::Win32::Networking::WinHttp::{
     WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
     WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders,
     WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+    WinHttpWriteData,
 };
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows::core::{PCWSTR, w};
@@ -30,7 +31,7 @@ pub const TRANSLATE_MAX_UNDO_HISTORY: usize = 50;
 pub const TRANSLATE_DEBOUNCE_MS: u32 = 600;
 
 /// WinHTTP per-phase network timeout (8 seconds) on the background worker thread.
-const WINHTTP_TIMEOUT_MS: i32 = 8_000;
+const WINHTTP_TIMEOUT_MS: i32 = 14_000;
 
 /// Upper bound on Gemini response body size (256 KiB) to prevent unbounded allocation.
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
@@ -1118,16 +1119,56 @@ fn execute_gemini_translate(req: &TranslateRequest) -> TranslateOutcome {
         return TranslateOutcome::Error("Invalid characters in Gemini API key".to_owned());
     }
 
-    let model = req
-        .model
-        .trim()
-        .strip_prefix("models/")
-        .unwrap_or(req.model.trim())
-        .trim();
-    if model.is_empty() {
-        return TranslateOutcome::Error("Gemini model name is empty".to_owned());
+    let Some(initial_model) = super::chat::resolve_gemini_model(&req.model, api_key) else {
+        return TranslateOutcome::Error(
+            "Could not auto-detect an available Gemini model".to_owned(),
+        );
+    };
+    match execute_gemini_translate_with_model(req, api_key, &initial_model) {
+        Err((404, _)) => {
+            if let Some(detected) = super::chat::detect_and_cache_gemini_model(api_key) {
+                if detected != initial_model {
+                    return match execute_gemini_translate_with_model(req, api_key, &detected) {
+                        Ok(outcome) => outcome,
+                        Err((_, msg)) => TranslateOutcome::Error(msg),
+                    };
+                }
+            }
+            TranslateOutcome::Error(format_http_error(404, &initial_model))
+        }
+        Err((code, first_msg)) if code == 503 || code == 408 || code == 502 => {
+            if let Some(fallback) =
+                super::chat::next_fallback_gemini_model(&initial_model, api_key)
+            {
+                tracing::warn!(
+                    primary = %initial_model,
+                    fallback = %fallback,
+                    code,
+                    error = %first_msg,
+                    "Gemini translate timed out, disconnected, or HTTP 503; retrying once with next fallback model"
+                );
+                return match execute_gemini_translate_with_model(req, api_key, &fallback) {
+                    Ok(outcome) => {
+                        if matches!(outcome, TranslateOutcome::Translated(_)) {
+                            super::chat::set_cached_gemini_model(&fallback);
+                        }
+                        outcome
+                    }
+                    Err((_, msg)) => TranslateOutcome::Error(msg),
+                };
+            }
+            TranslateOutcome::Error(first_msg)
+        }
+        Ok(outcome) => outcome,
+        Err((_, msg)) => TranslateOutcome::Error(msg),
     }
+}
 
+fn execute_gemini_translate_with_model(
+    req: &TranslateRequest,
+    api_key: &str,
+    model: &str,
+) -> Result<TranslateOutcome, (u32, String)> {
     let payload = build_gemini_request_json(&req.text, &req.source_lang, &req.target_lang);
     let payload_bytes = payload.as_bytes();
 
@@ -1140,7 +1181,9 @@ fn execute_gemini_translate(req: &TranslateRequest) -> TranslateOutcome {
             0,
         )
     }) else {
-        return TranslateOutcome::Error("Offline or network unavailable".to_owned());
+        return Ok(TranslateOutcome::Error(
+            "Offline or network unavailable".to_owned(),
+        ));
     };
 
     let _ = unsafe {
@@ -1161,11 +1204,20 @@ fn execute_gemini_translate(req: &TranslateRequest) -> TranslateOutcome {
             0,
         )
     }) else {
-        return TranslateOutcome::Error("Offline or could not connect to Gemini API".to_owned());
+        return Ok(TranslateOutcome::Error(
+            "Offline or could not connect to Gemini API".to_owned(),
+        ));
     };
 
-    let encoded_model = encode_model_segment(model);
+    let clean_model = model.trim().trim_start_matches("models/").trim();
+    let encoded_model = encode_model_segment(clean_model);
     let path_str = format!("/v1beta/models/{encoded_model}:generateContent");
+    tracing::info!(
+        model = %clean_model,
+        path = %path_str,
+        body_bytes = payload_bytes.len(),
+        "Sending Gemini translate generateContent request"
+    );
     let mut path_utf16: Vec<u16> = path_str.encode_utf16().collect();
     path_utf16.push(0);
 
@@ -1180,7 +1232,9 @@ fn execute_gemini_translate(req: &TranslateRequest) -> TranslateOutcome {
             WINHTTP_FLAG_SECURE,
         )
     }) else {
-        return TranslateOutcome::Error("Could not initialize HTTPS request".to_owned());
+        return Ok(TranslateOutcome::Error(
+            "Could not initialize HTTPS request".to_owned(),
+        ));
     };
 
     let headers_str = format!(
@@ -1189,23 +1243,60 @@ fn execute_gemini_translate(req: &TranslateRequest) -> TranslateOutcome {
     let headers_utf16: Vec<u16> = headers_str.encode_utf16().collect();
     let body_len = u32::try_from(payload_bytes.len()).unwrap_or(u32::MAX);
 
-    if unsafe {
+    if let Err(err) = unsafe {
         WinHttpSendRequest(
             request.raw(),
             Some(&headers_utf16),
-            Some(payload_bytes.as_ptr() as *const c_void),
-            body_len,
+            None,
+            0,
             body_len,
             0,
         )
-    }
-    .is_err()
-    {
-        return TranslateOutcome::Error("Offline or request timed out (8s)".to_owned());
+    } {
+        tracing::warn!(model = %clean_model, path = %path_str, error = %err, "Gemini translate WinHttpSendRequest failed");
+        return Ok(TranslateOutcome::Error(format!(
+            "Network error sending request ({err})"
+        )));
     }
 
-    if unsafe { WinHttpReceiveResponse(request.raw(), std::ptr::null_mut()) }.is_err() {
-        return TranslateOutcome::Error("Offline or request timed out (8s)".to_owned());
+    let mut written_total: usize = 0;
+    while written_total < payload_bytes.len() {
+        let slice = &payload_bytes[written_total..];
+        let to_write = u32::try_from(slice.len()).unwrap_or(u32::MAX);
+        let mut written_now: u32 = 0;
+        if let Err(err) = unsafe {
+            WinHttpWriteData(
+                request.raw(),
+                Some(slice.as_ptr() as *const c_void),
+                to_write,
+                &mut written_now,
+            )
+        } {
+            tracing::warn!(model = %clean_model, path = %path_str, error = %err, "Gemini translate WinHttpWriteData failed");
+            return Ok(TranslateOutcome::Error(format!(
+                "Network error writing request body ({err})"
+            )));
+        }
+        if written_now == 0 {
+            break;
+        }
+        written_total = written_total.saturating_add(written_now as usize);
+    }
+
+    if let Err(err) = unsafe { WinHttpReceiveResponse(request.raw(), std::ptr::null_mut()) } {
+        let code_u32 = err.code().0 as u32;
+        tracing::warn!(
+            model = %clean_model,
+            path = %path_str,
+            hresult = format_args!("0x{code_u32:08X}"),
+            error = %err,
+            "Gemini translate WinHttpReceiveResponse failed"
+        );
+        let msg = format!("Request timed out (14s) or network error ({err})");
+        if code_u32 == 0x8007_2EE2 {
+            return Err((408, msg));
+        }
+        return Err((502, msg));
     }
 
     let mut status_code: u32 = 0;
@@ -1223,14 +1314,19 @@ fn execute_gemini_translate(req: &TranslateRequest) -> TranslateOutcome {
     }
     .is_err()
     {
-        return TranslateOutcome::Error("Could not read HTTP status from Gemini API".to_owned());
+        return Ok(TranslateOutcome::Error(
+            "Could not read HTTP status from Gemini API".to_owned(),
+        ));
     }
 
     let mut body: Vec<u8> = Vec::new();
     loop {
         let mut avail: u32 = 0;
         if unsafe { WinHttpQueryDataAvailable(request.raw(), &mut avail) }.is_err() {
-            return TranslateOutcome::Error("Connection interrupted while reading response".to_owned());
+            return Err((
+                502,
+                "Connection interrupted while reading response".to_owned(),
+            ));
         }
         if avail == 0 {
             break;
@@ -1252,7 +1348,10 @@ fn execute_gemini_translate(req: &TranslateRequest) -> TranslateOutcome {
         }
         .is_err()
         {
-            return TranslateOutcome::Error("Connection interrupted while reading response".to_owned());
+            return Err((
+                502,
+                "Connection interrupted while reading response".to_owned(),
+            ));
         }
         if bytes_read == 0 {
             break;
@@ -1262,14 +1361,17 @@ fn execute_gemini_translate(req: &TranslateRequest) -> TranslateOutcome {
     }
 
     if status_code != 200 {
-        return TranslateOutcome::Error(format_http_error(status_code, model));
+        tracing::warn!(model = %clean_model, status_code, "Gemini translate returned non-200 HTTP status");
+        return Err((status_code, format_http_error(status_code, clean_model)));
     }
 
     let Ok(body_str) = String::from_utf8(body) else {
-        return TranslateOutcome::Error("Invalid UTF-8 response from Gemini API".to_owned());
+        return Ok(TranslateOutcome::Error(
+            "Invalid UTF-8 response from Gemini API".to_owned(),
+        ));
     };
 
-    match parse_gemini_response_text(&body_str) {
+    Ok(match parse_gemini_response_text(&body_str) {
         Ok(translated) => {
             let cleaned = clean_translated_output(&translated, &req.text);
             if cleaned.is_empty() {
@@ -1279,7 +1381,7 @@ fn execute_gemini_translate(req: &TranslateRequest) -> TranslateOutcome {
             }
         }
         Err(reason) => TranslateOutcome::Error(reason),
-    }
+    })
 }
 
 fn format_http_error(status_code: u32, model: &str) -> String {
