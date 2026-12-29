@@ -225,6 +225,19 @@ pub enum LycoduckModeSetting {
     Sleep,
 }
 
+/// Multi-monitor placement policy for the Notch (`[notch].monitor_mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotchMonitorMode {
+    /// One Notch instance on every detected monitor.
+    AllMonitors,
+    /// Notch lives on the primary monitor and follows the cursor when it dwells on the top
+    /// edge of a secondary monitor (default). Unknown values fall back here.
+    #[default]
+    #[serde(other)]
+    PrimaryFollowHover,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NotchTheme {
@@ -352,6 +365,9 @@ pub struct NotchConfig {
     /// Dedicated Notch UI language (`"en"` or `"id"`), independent from General Settings language.
     #[serde(default)]
     pub notch_language: NotchLanguage,
+    /// Multi-monitor policy: `"primary_follow_hover"` (default) or `"all_monitors"`.
+    #[serde(default)]
+    pub monitor_mode: NotchMonitorMode,
 }
 
 impl NotchConfig {
@@ -407,6 +423,7 @@ impl Default for NotchConfig {
             home_animation_enabled: default_home_animation_enabled(),
             home_nickname: String::new(),
             notch_language: NotchLanguage::default(),
+            monitor_mode: NotchMonitorMode::default(),
         }
     }
 }
@@ -461,22 +478,72 @@ impl NotchConfig {
         }
     }
 
-    /// Resolves the active Gemini API key from `config.toml` (`[notch].gemini_api_key`),
-    /// falling back to the `GEMINI_API_KEY` environment variable when unset or blank.
-    pub fn effective_gemini_api_key(&self) -> Option<String> {
+    /// Lightweight check used during rendering to know whether any Gemini API key is configured
+    /// without invoking Windows DPAPI on every paint frame.
+    pub fn has_configured_gemini_api_key(&self) -> bool {
         if let Some(ref key) = self.gemini_api_key {
-            let trimmed = key.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
+            if !key.trim().is_empty() {
+                return true;
             }
         }
         if let Ok(env_key) = std::env::var("GEMINI_API_KEY") {
-            let trimmed = env_key.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
+            if !env_key.trim().is_empty() {
+                return true;
             }
         }
-        None
+        false
+    }
+
+    /// Resolves and decrypts the active Gemini API key from `config.toml` (`[notch].gemini_api_key`),
+    /// falling back to the `GEMINI_API_KEY` environment variable when unset or blank.
+    ///
+    /// - Values prefixed with `"dpapi:"` are decrypted with Windows DPAPI (`CryptUnprotectData`).
+    /// - Plaintext values (`AIza...`) are returned trimmed as-is.
+    /// - Never returns a string still prefixed with `"dpapi:"`; returns `Err(...)` if decryption fails.
+    pub fn resolve_gemini_api_key(&self) -> Result<Option<String>, String> {
+        let raw = self
+            .gemini_api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                std::env::var("GEMINI_API_KEY")
+                    .ok()
+                    .map(|v| v.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            });
+
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+
+        if crate::win32::dpapi::has_dpapi_prefix(&raw) {
+            let decrypted = crate::win32::dpapi::unprotect_string(&raw).map_err(|err| {
+                tracing::warn!(error = %err, "Failed to decrypt DPAPI-protected gemini_api_key");
+                format!("{err}. Please re-save your Gemini API key in Settings.")
+            })?;
+            let clean = decrypted.trim();
+            if clean.is_empty() {
+                return Ok(None);
+            }
+            if crate::win32::dpapi::has_dpapi_prefix(clean) {
+                return Err(
+                    "Failed to decrypt saved API key (DPAPI error). Please re-save your Gemini API key in Settings."
+                        .to_owned(),
+                );
+            }
+            return Ok(Some(clean.to_owned()));
+        }
+
+        Ok(Some(raw))
+    }
+
+    /// Resolves the active Gemini API key from `config.toml` (`[notch].gemini_api_key`),
+    /// falling back to the `GEMINI_API_KEY` environment variable when unset or blank.
+    /// Returns `None` if unset or if DPAPI decryption fails.
+    pub fn effective_gemini_api_key(&self) -> Option<String> {
+        self.resolve_gemini_api_key().ok().flatten()
     }
 
     /// Resolves the configured Gemini model name, stripping an optional `"models/"` prefix

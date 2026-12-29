@@ -38,6 +38,7 @@ const FALLBACK_CONFIG: ConfigPayload = {
     geminiApiKey: "",
     calendarIcsUrl: "",
     monitorIndex: 0,
+    monitorMode: "primary_follow_hover",
   },
 };
 
@@ -127,6 +128,8 @@ export async function persistConfig(
           input.notch?.geminiApiKey ?? FALLBACK_CONFIG.notch.geminiApiKey,
         calendarIcsUrl:
           input.notch?.calendarIcsUrl ?? FALLBACK_CONFIG.notch.calendarIcsUrl,
+        monitorMode:
+          input.notch?.monitorMode ?? FALLBACK_CONFIG.notch.monitorMode,
       },
     };
   }

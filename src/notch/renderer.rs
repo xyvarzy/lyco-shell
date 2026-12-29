@@ -10090,9 +10090,14 @@ impl NotchRenderer {
             if total > visible_rows && max_scroll_px > 0.0 {
                 let track_top = inner_top + 2.0 * scale;
                 let track_h = (visible_rows as f32 * row_h - 4.0 * scale).max(12.0 * scale);
-                let thumb_h = ((visible_rows as f32 / total as f32) * track_h).clamp(12.0 * scale, track_h);
-                let frac = (scroll_px / max_scroll_px).clamp(0.0, 1.0);
-                let thumb_top = track_top + frac * (track_h - thumb_h);
+                let min_thumb_h = (12.0 * scale).min(track_h);
+                let thumb_h = safe_clamp_f32(
+                    (visible_rows as f32 / total as f32) * track_h,
+                    min_thumb_h,
+                    track_h,
+                );
+                let frac = safe_clamp_f32(scroll_px / max_scroll_px.max(1.0), 0.0, 1.0);
+                let thumb_top = track_top + frac * (track_h - thumb_h).max(0.0);
                 let thumb_rr = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: dd_rect.right - 5.5 * scale,
@@ -10903,7 +10908,7 @@ impl NotchRenderer {
         }
 
         if state.chat.input_text.is_empty() {
-            let missing_api_key = cfg.effective_gemini_api_key().is_none();
+            let missing_api_key = !cfg.has_configured_gemini_api_key();
             let is_id = cfg.is_indonesian();
             let placeholder_str = if missing_api_key {
                 tr(
@@ -11049,7 +11054,11 @@ impl NotchRenderer {
                 }
 
                 if state.chat.caret_visible {
-                    let cx_px = (in_box.left + caret_x).clamp(in_box.left, in_box.right - 1.0);
+                    let cx_px = safe_clamp_f32(
+                        in_box.left + caret_x,
+                        in_box.left,
+                        (in_box.right - 1.0).max(in_box.left),
+                    );
                     let cy_top = in_box.top + caret_y - in_scroll_y;
                     self.set_raw_color(accent_blue[0], accent_blue[1], accent_blue[2], 0.96 * alpha);
                     unsafe {
@@ -11526,10 +11535,14 @@ impl NotchRenderer {
             // Ultra-thin scroll thumb when conversation overflows viewport
             if max_scroll > 4.0 * scale {
                 let track_h = (view_h - 8.0 * scale).max(16.0 * scale);
-                let thumb_h = ((view_h / total_h.max(1.0)) * track_h)
-                    .clamp(18.0 * scale, track_h);
-                let ratio = (scroll_y / max_scroll).clamp(0.0, 1.0);
-                let thumb_top = view.top + 4.0 * scale + ratio * (track_h - thumb_h);
+                let min_thumb_h = (18.0 * scale).min(track_h);
+                let thumb_h = safe_clamp_f32(
+                    (view_h / total_h.max(1.0)) * track_h,
+                    min_thumb_h,
+                    track_h,
+                );
+                let ratio = safe_clamp_f32(scroll_y / max_scroll.max(1.0), 0.0, 1.0);
+                let thumb_top = view.top + 4.0 * scale + ratio * (track_h - thumb_h).max(0.0);
                 let thumb_rr = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: pill.right - 6.5 * scale,

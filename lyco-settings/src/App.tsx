@@ -105,6 +105,7 @@ function mergeConfigWithPatch(
           geminiApiKey: patch.notch.geminiApiKey ?? prev.notch.geminiApiKey,
           calendarIcsUrl:
             patch.notch.calendarIcsUrl ?? prev.notch.calendarIcsUrl,
+          monitorMode: patch.notch.monitorMode ?? prev.notch.monitorMode,
         }
       : prev.notch,
   };
@@ -161,6 +162,7 @@ export default function App() {
       geminiApiKey: "",
       calendarIcsUrl: "",
       monitorIndex: 0,
+      monitorMode: "primary_follow_hover",
     },
   });
   const [moduleStatus, setModuleStatus] = useState<ModuleStatusPayload>({

@@ -1,5 +1,4 @@
 use std::ffi::c_void;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
@@ -951,11 +950,15 @@ impl ChatWorkerHandle {
         let join_handle = thread::Builder::new()
             .name("lyco-gemini-chat".to_owned())
             .spawn(move || {
-                let result = catch_unwind(AssertUnwindSafe(|| {
+                let result = crate::win32::run_caught_ffi(|| {
                     run_chat_worker(hwnd_raw, req_rx, res_tx, req_latest);
-                }));
-                if result.is_err() {
-                    tracing::error!("lyco-gemini-chat worker caught a panic and exited cleanly");
+                });
+                if let Err(payload) = result {
+                    let msg = crate::win32::extract_panic_payload(payload.as_ref());
+                    crate::win32::write_panic_diagnostic(&format!(
+                        "lyco-gemini-chat worker panic: {msg}"
+                    ));
+                    tracing::error!(panic = %msg, "lyco-gemini-chat worker caught a panic and exited cleanly");
                 }
             })
             .ok();
@@ -1047,6 +1050,8 @@ static CACHED_GEMINI_MODEL: std::sync::OnceLock<std::sync::Mutex<Option<String>>
     std::sync::OnceLock::new();
 static CACHED_GEMINI_MODELS: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
     std::sync::OnceLock::new();
+static CACHED_GEMINI_KEY_FP: std::sync::OnceLock<std::sync::Mutex<Option<u64>>> =
+    std::sync::OnceLock::new();
 
 fn gemini_model_cache() -> &'static std::sync::Mutex<Option<String>> {
     CACHED_GEMINI_MODEL.get_or_init(|| std::sync::Mutex::new(None))
@@ -1054,6 +1059,51 @@ fn gemini_model_cache() -> &'static std::sync::Mutex<Option<String>> {
 
 fn gemini_models_list_cache() -> &'static std::sync::Mutex<Vec<String>> {
     CACHED_GEMINI_MODELS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn gemini_key_fp_cache() -> &'static std::sync::Mutex<Option<u64>> {
+    CACHED_GEMINI_KEY_FP.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn api_key_fingerprint(api_key: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in api_key.trim().as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Clears cached Gemini model auto-detection state (invoked on `LycoShell_ReloadConfig` or key change).
+pub(crate) fn invalidate_gemini_model_cache() {
+    if let Ok(mut guard) = gemini_model_cache().lock() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = gemini_models_list_cache().lock() {
+        guard.clear();
+    }
+    if let Ok(mut guard) = gemini_key_fp_cache().lock() {
+        *guard = None;
+    }
+}
+
+fn sync_cache_for_api_key(api_key: &str) {
+    let fp = api_key_fingerprint(api_key);
+    let changed = if let Ok(mut guard) = gemini_key_fp_cache().lock() {
+        let prev = *guard;
+        *guard = Some(fp);
+        prev.is_some() && prev != Some(fp)
+    } else {
+        false
+    };
+    if changed {
+        if let Ok(mut guard) = gemini_model_cache().lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = gemini_models_list_cache().lock() {
+            guard.clear();
+        }
+    }
 }
 
 /// Promotes a working fallback model to the active in-memory cache after a timeout/503 recovery.
@@ -1066,9 +1116,115 @@ pub(crate) fn set_cached_gemini_model(model: &str) {
     }
 }
 
-/// Returns the next ranked fallback model (e.g. another `flash` / `flash-lite` model)
-/// different from `failed_model` when `HTTP 503` or a timeout (`0x80072EE2`) occurs.
-pub(crate) fn next_fallback_gemini_model(failed_model: &str, api_key: &str) -> Option<String> {
+/// Default fallback models attempted when `/v1beta/models` auto-detection fails or returns no match.
+/// Uses the proven `v1.2.0` priority order before newer `3.5` models.
+pub(crate) const DEFAULT_FALLBACK_GEMINI_MODELS: &[&str] = &[
+    "gemini-flash-lite-latest",
+    "gemini-flash-latest",
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+];
+
+/// Normalizes and decrypts a Gemini API key before any HTTP call.
+/// Guarantees that a string prefixed with `"dpapi:"` is NEVER sent to Google's API.
+pub(crate) fn normalize_runtime_api_key(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "API key belum diatur \u{2014} tambahkan di Settings \u{2192} Integrations (disimpan lokal & private)."
+                .to_owned(),
+        );
+    }
+    let resolved = if crate::win32::dpapi::has_dpapi_prefix(trimmed) {
+        crate::win32::dpapi::unprotect_string(trimmed)?
+    } else {
+        trimmed.to_owned()
+    };
+    let clean = resolved.trim();
+    if clean.is_empty() {
+        return Err(
+            "API key belum diatur \u{2014} tambahkan di Settings \u{2192} Integrations (disimpan lokal & private)."
+                .to_owned(),
+        );
+    }
+    if crate::win32::dpapi::has_dpapi_prefix(clean) {
+        return Err("Failed to decrypt saved API key (DPAPI error)".to_owned());
+    }
+    if clean.chars().any(|c| c == '\r' || c == '\n') {
+        return Err("Invalid characters in Gemini API key".to_owned());
+    }
+    Ok(clean.to_owned())
+}
+
+/// Extracts Google Gemini API JSON `"error": { "message": "..." }` detail if present.
+pub(crate) fn extract_gemini_error_message(body: &str) -> Option<String> {
+    let search_slice = body
+        .find("\"error\"")
+        .map(|idx| &body[idx..])
+        .unwrap_or(body);
+    let msg_key = "\"message\"";
+    let key_idx = search_slice.find(msg_key)?;
+    let after_key = &search_slice[key_idx + msg_key.len()..];
+    let colon_idx = after_key.find(':')?;
+    let after_colon = after_key[colon_idx + 1..].trim_start();
+    if !after_colon.starts_with('"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut chars = after_colon[1..].chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => break,
+            '\\' => match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('/') => out.push('/'),
+                Some('n') => out.push(' '),
+                Some('r') | Some('t') => out.push(' '),
+                Some(other) => out.push(other),
+                None => break,
+            },
+            other => out.push(other),
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(240).collect())
+    }
+}
+
+pub(crate) fn format_gemini_http_error(
+    status_code: u32,
+    model: Option<&str>,
+    body: &str,
+) -> String {
+    let prefix = match (status_code, model) {
+        (400, _) => "Invalid request or API key (HTTP 400)".to_owned(),
+        (401 | 403, _) => format!("Invalid or unauthorized API key (HTTP {status_code})"),
+        (404, Some(m)) => format!("Model '{m}' not found (HTTP 404)"),
+        (404, None) => "Gemini endpoint not found (HTTP 404)".to_owned(),
+        (429, Some(m)) => {
+            format!("Rate limit reached \u{2014} try again shortly (HTTP 429) on '{m}'")
+        }
+        (429, None) => "Rate limit reached \u{2014} try again shortly (HTTP 429)".to_owned(),
+        (500..=599, Some(m)) => format!("Gemini service unavailable (HTTP {status_code}) on '{m}'"),
+        (500..=599, None) => format!("Gemini service unavailable (HTTP {status_code})"),
+        _ => format!("Gemini API error (HTTP {status_code})"),
+    };
+    if let Some(detail) = extract_gemini_error_message(body) {
+        format!("{prefix}: {detail}")
+    } else {
+        prefix
+    }
+}
+
+pub(crate) fn fallback_gemini_models_after(failed_model: &str, api_key: &str) -> Vec<String> {
+    sync_cache_for_api_key(api_key);
     let failed_clean = failed_model.trim().trim_start_matches("models/").trim();
     let mut list = gemini_models_list_cache()
         .lock()
@@ -1083,40 +1239,168 @@ pub(crate) fn next_fallback_gemini_model(failed_model: &str, api_key: &str) -> O
             .map(|g| g.clone())
             .unwrap_or_default();
     }
-    list.into_iter().find(|m| !m.eq_ignore_ascii_case(failed_clean))
+
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |candidate: &str| {
+        let clean = candidate.trim().trim_start_matches("models/").trim();
+        if clean.is_empty()
+            || clean.eq_ignore_ascii_case(failed_clean)
+            || out.iter().any(|existing| existing.eq_ignore_ascii_case(clean))
+        {
+            return;
+        }
+        out.push(clean.to_owned());
+    };
+    for m in &list {
+        push_unique(m);
+    }
+    for &m in DEFAULT_FALLBACK_GEMINI_MODELS {
+        push_unique(m);
+    }
+    out
+}
+
+pub(crate) const fn is_transient_gemini_status(code: u32) -> bool {
+    matches!(code, 503 | 429 | 502 | 408)
 }
 
 /// Resolves the Gemini model to use: explicit `configured` name -> in-memory cache ->
-/// auto-detect via `GET /v1beta/models?key=...`.
-pub(crate) fn resolve_gemini_model(configured: &str, api_key: &str) -> Option<String> {
+/// auto-detect via `GET /v1beta/models?key=...` -> default fallback (`gemini-flash-lite-latest`).
+pub(crate) fn resolve_gemini_model(configured: &str, api_key: &str) -> (String, Option<String>) {
+    sync_cache_for_api_key(api_key);
     let explicit = configured
         .trim()
         .strip_prefix("models/")
         .unwrap_or(configured.trim())
         .trim();
     if !explicit.is_empty() {
-        return Some(explicit.to_owned());
+        return (explicit.to_owned(), None);
     }
     if let Ok(guard) = gemini_model_cache().lock() {
         if let Some(ref cached) = *guard {
             if !cached.is_empty() {
-                return Some(cached.clone());
+                return (cached.clone(), None);
             }
         }
     }
-    detect_and_cache_gemini_model(api_key)
+    match detect_and_cache_gemini_model(api_key) {
+        Ok(detected) => (detected, None),
+        Err(err) => {
+            let fallback = DEFAULT_FALLBACK_GEMINI_MODELS[0].to_owned();
+            tracing::warn!(
+                error = %err,
+                fallback = %fallback,
+                "Gemini model auto-detection failed; falling back to default model"
+            );
+            (fallback, Some(err))
+        }
+    }
+}
+
+pub(crate) fn run_with_gemini_retry_and_fallback<T, F, S>(
+    configured_model: &str,
+    api_key: &str,
+    mut attempt: F,
+    is_success: S,
+    make_error: fn(String) -> T,
+) -> T
+where
+    F: FnMut(&str) -> Result<T, (u32, String)>,
+    S: Fn(&T) -> bool,
+{
+    let (initial_model, detect_err) = resolve_gemini_model(configured_model, api_key);
+    let mut last_err = match attempt(&initial_model) {
+        Ok(outcome) => {
+            if is_success(&outcome) {
+                set_cached_gemini_model(&initial_model);
+            }
+            return outcome;
+        }
+        Err((code, msg)) => {
+            if code != 404 && !is_transient_gemini_status(code) {
+                return make_error(msg);
+            }
+            (code, msg)
+        }
+    };
+
+    #[cfg(test)]
+    let (retry_backoff_ms, fallback_backoff_ms) = (10u64, 10u64);
+    #[cfg(not(test))]
+    let (retry_backoff_ms, fallback_backoff_ms) = (900u64, 1_100u64);
+
+    if matches!(last_err.0, 503 | 429) {
+        tracing::warn!(
+            model = %initial_model,
+            code = last_err.0,
+            backoff_ms = retry_backoff_ms,
+            error = %last_err.1,
+            "Gemini returned HTTP 503/429; retrying once after short backoff"
+        );
+        thread::sleep(std::time::Duration::from_millis(retry_backoff_ms));
+        match attempt(&initial_model) {
+            Ok(outcome) => {
+                if is_success(&outcome) {
+                    set_cached_gemini_model(&initial_model);
+                }
+                return outcome;
+            }
+            Err((code, msg)) => {
+                last_err = (code, msg);
+                if code != 404 && !is_transient_gemini_status(code) {
+                    return make_error(last_err.1);
+                }
+            }
+        }
+    }
+
+    if last_err.0 == 404 {
+        let _ = detect_and_cache_gemini_model(api_key);
+    }
+
+    let candidates = fallback_gemini_models_after(&initial_model, api_key);
+    for (idx, fallback_model) in candidates.into_iter().take(4).enumerate() {
+        if idx > 0 && matches!(last_err.0, 503 | 429) {
+            thread::sleep(std::time::Duration::from_millis(fallback_backoff_ms));
+        }
+        tracing::warn!(
+            primary = %initial_model,
+            fallback = %fallback_model,
+            code = last_err.0,
+            error = %last_err.1,
+            "Retrying Gemini request with alternate available Flash model"
+        );
+        match attempt(&fallback_model) {
+            Ok(outcome) => {
+                if is_success(&outcome) {
+                    set_cached_gemini_model(&fallback_model);
+                }
+                return outcome;
+            }
+            Err((code, msg)) => {
+                last_err = (code, msg);
+                if code != 404 && !is_transient_gemini_status(code) {
+                    return make_error(last_err.1);
+                }
+            }
+        }
+    }
+
+    if last_err.0 == 404 {
+        make_error(detect_err.unwrap_or(last_err.1))
+    } else {
+        make_error(last_err.1)
+    }
 }
 
 /// Queries `GET https://generativelanguage.googleapis.com/v1beta/models?key={API_KEY}`,
-/// filters models supporting `"generateContent"`, selects the newest `"flash"` model
-/// (or falls back to the first available model), and caches it in memory.
-pub(crate) fn detect_and_cache_gemini_model(api_key: &str) -> Option<String> {
-    let key = api_key.trim();
-    if key.is_empty() || key.chars().any(|c| c == '\r' || c == '\n') {
-        return None;
-    }
+/// filters Gemini models supporting `"generateContent"`, selects the newest `"flash"` model,
+/// and caches it in memory.
+pub(crate) fn detect_and_cache_gemini_model(api_key: &str) -> Result<String, String> {
+    let key = normalize_runtime_api_key(api_key)?;
+    let key = key.as_str();
 
-    let session = WinHttpHandle::new(unsafe {
+    let Some(session) = WinHttpHandle::new(unsafe {
         WinHttpOpen(
             w!("lyco-shell/1.0"),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
@@ -1124,7 +1408,9 @@ pub(crate) fn detect_and_cache_gemini_model(api_key: &str) -> Option<String> {
             PCWSTR::null(),
             0,
         )
-    })?;
+    }) else {
+        return Err("Network unavailable (WinHttpOpen failed)".to_owned());
+    };
     let _ = unsafe {
         WinHttpSetTimeouts(
             session.raw(),
@@ -1134,20 +1420,22 @@ pub(crate) fn detect_and_cache_gemini_model(api_key: &str) -> Option<String> {
             WINHTTP_MODELS_TIMEOUT_MS,
         )
     };
-    let connect = WinHttpHandle::new(unsafe {
+    let Some(connect) = WinHttpHandle::new(unsafe {
         WinHttpConnect(
             session.raw(),
             w!("generativelanguage.googleapis.com"),
             INTERNET_DEFAULT_HTTPS_PORT,
             0,
         )
-    })?;
+    }) else {
+        return Err("Could not connect to Gemini API".to_owned());
+    };
 
     let path_str = format!("/v1beta/models?key={}", encode_model_segment(key));
     let mut path_utf16: Vec<u16> = path_str.encode_utf16().collect();
     path_utf16.push(0);
 
-    let request = WinHttpHandle::new(unsafe {
+    let Some(request) = WinHttpHandle::new(unsafe {
         WinHttpOpenRequest(
             connect.raw(),
             w!("GET"),
@@ -1157,15 +1445,17 @@ pub(crate) fn detect_and_cache_gemini_model(api_key: &str) -> Option<String> {
             std::ptr::null(),
             WINHTTP_FLAG_SECURE,
         )
-    })?;
+    }) else {
+        return Err("Could not initialize HTTPS request".to_owned());
+    };
 
     if let Err(err) = unsafe { WinHttpSendRequest(request.raw(), None, None, 0, 0, 0) } {
         tracing::warn!(error = %err, "Gemini /v1beta/models WinHttpSendRequest failed");
-        return None;
+        return Err(format!("Network error listing Gemini models ({err})"));
     }
     if let Err(err) = unsafe { WinHttpReceiveResponse(request.raw(), std::ptr::null_mut()) } {
         tracing::warn!(error = %err, "Gemini /v1beta/models WinHttpReceiveResponse failed");
-        return None;
+        return Err(format!("Timed out or failed listing Gemini models ({err})"));
     }
 
     let mut status_code: u32 = 0;
@@ -1182,11 +1472,7 @@ pub(crate) fn detect_and_cache_gemini_model(api_key: &str) -> Option<String> {
         )
     } {
         tracing::warn!(error = %err, "Gemini /v1beta/models WinHttpQueryHeaders failed");
-        return None;
-    }
-    if status_code != 200 {
-        tracing::warn!(status_code, "Gemini /v1beta/models returned non-200 status");
-        return None;
+        return Err(format!("Could not read Gemini HTTP status ({err})"));
     }
 
     let mut body: Vec<u8> = Vec::new();
@@ -1194,7 +1480,7 @@ pub(crate) fn detect_and_cache_gemini_model(api_key: &str) -> Option<String> {
     loop {
         let mut avail: u32 = 0;
         if unsafe { WinHttpQueryDataAvailable(request.raw(), &mut avail) }.is_err() {
-            return None;
+            return Err("Connection interrupted while reading Gemini models list".to_owned());
         }
         if avail == 0 {
             break;
@@ -1216,7 +1502,7 @@ pub(crate) fn detect_and_cache_gemini_model(api_key: &str) -> Option<String> {
         }
         .is_err()
         {
-            return None;
+            return Err("Connection interrupted while reading Gemini models list".to_owned());
         }
         if bytes_read == 0 {
             break;
@@ -1225,9 +1511,17 @@ pub(crate) fn detect_and_cache_gemini_model(api_key: &str) -> Option<String> {
         body.extend_from_slice(&chunk[..valid_len]);
     }
 
-    let body_str = String::from_utf8(body).ok()?;
-    let ranked = pick_ranked_gemini_models_from_list_json(&body_str);
-    let chosen = ranked.first()?.clone();
+    let body_lossy = String::from_utf8_lossy(&body);
+    if status_code != 200 {
+        let err_msg = format_gemini_http_error(status_code, None, &body_lossy);
+        tracing::warn!(status_code, error = %err_msg, "Gemini /v1beta/models returned non-200 status");
+        return Err(err_msg);
+    }
+
+    let ranked = pick_ranked_gemini_models_from_list_json(&body_lossy);
+    let Some(chosen) = ranked.first().cloned() else {
+        return Err("No compatible Gemini generateContent models available for this API key".to_owned());
+    };
     if let Ok(mut guard) = gemini_models_list_cache().lock() {
         *guard = ranked;
     }
@@ -1235,7 +1529,7 @@ pub(crate) fn detect_and_cache_gemini_model(api_key: &str) -> Option<String> {
         *guard = Some(chosen.clone());
     }
     tracing::info!(model = %chosen, "Auto-detected Gemini model from /v1beta/models");
-    Some(chosen)
+    Ok(chosen)
 }
 
 fn pick_ranked_gemini_models_from_list_json(json: &str) -> Vec<String> {
@@ -1259,7 +1553,6 @@ fn pick_ranked_gemini_models_from_list_json(json: &str) -> Vec<String> {
         let raw_name = &json[val_start..val_start + q2_rel];
         let next_pos = val_start + q2_rel + 1;
 
-        // Bound this model object up to the next `"name"` entry.
         let obj_end = json[next_pos..]
             .find(needle)
             .map(|r| next_pos + r)
@@ -1267,7 +1560,15 @@ fn pick_ranked_gemini_models_from_list_json(json: &str) -> Vec<String> {
         let obj_slice = &json[name_key_idx..obj_end];
 
         if let Some(model_id) = raw_name.strip_prefix("models/") {
+            let lower = model_id.to_ascii_lowercase();
+            let is_non_chat_model = lower.contains("-tts")
+                || lower.contains("tts")
+                || lower.contains("embedding")
+                || lower.contains("imagen")
+                || lower.contains("aqa");
             if !model_id.is_empty()
+                && lower.contains("gemini")
+                && !is_non_chat_model
                 && obj_slice.contains("\"supportedGenerationMethods\"")
                 && obj_slice.contains("\"generateContent\"")
             {
@@ -1281,40 +1582,18 @@ fn pick_ranked_gemini_models_from_list_json(json: &str) -> Vec<String> {
         return Vec::new();
     }
 
-    // Prioritize fast, stable general-purpose Flash models (explicitly avoiding thinking/pro/tts/image/audio/preview).
-    let score = |m: &str| -> (u8, u32, u32, u8) {
+    let score = |m: &str| -> (u8, u32, u32, u8, u8) {
         let lower = m.to_ascii_lowercase();
-        let is_flash = lower.contains("flash");
-        if !is_flash {
-            return (0, 0, 0, 0);
-        }
         let is_excluded_variant = lower.contains("audio")
             || lower.contains("tts")
             || lower.contains("image")
             || lower.contains("thinking")
-            || lower.contains("pro")
             || lower.contains("embedding")
             || lower.contains("live")
             || lower.contains("vision")
             || lower.contains("omni")
             || lower.contains("8b");
-        if is_excluded_variant {
-            return (1, 0, 0, 0);
-        }
-        let is_preview = lower.contains("preview") || lower.contains("exp");
 
-        // Top priority: `gemini-flash-lite-latest` (#1) -> `gemini-flash-latest` (#2) ->
-        // other stable non-preview flash / flash-lite models (avoiding tts, image, preview, omni).
-        match lower.as_str() {
-            "gemini-flash-lite-latest" => return (10, 0, 0, 1),
-            "gemini-flash-latest" => return (9, 0, 0, 1),
-            "gemini-2.5-flash-lite" => return (8, 0, 0, 1),
-            "gemini-2.5-flash" => return (7, 0, 0, 1),
-            "gemini-2.0-flash" => return (6, 0, 0, 1),
-            _ => {}
-        }
-
-        // Next: other stable non-preview flash / flash-lite models, preferring flash-lite for speed.
         let mut major = 0u32;
         let mut minor = 0u32;
         if let Some(rest) = lower.strip_prefix("gemini-") {
@@ -1323,16 +1602,46 @@ fn pick_ranked_gemini_models_from_list_json(json: &str) -> Vec<String> {
             major = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
             minor = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
         }
+
+        let is_flash = lower.contains("flash");
         let is_lite = lower.contains("lite");
-        let tier = if is_preview {
-            2
-        } else if is_lite {
-            5
-        } else {
-            4
-        };
+        let is_preview = lower.contains("preview") || lower.contains("exp");
+
+        if !is_flash {
+            if is_excluded_variant {
+                return (1, major, minor, 0, 0);
+            }
+            return (2, major, minor, 0, if is_preview { 0 } else { 1 });
+        }
+        if is_excluded_variant {
+            return (1, major, minor, 0, 0);
+        }
+
+        // Restore proven `v1.2.0` priority order first, followed by `3.5` Flash models.
+        match lower.as_str() {
+            "gemini-flash-lite-latest" => return (12, 0, 0, 2, 1),
+            "gemini-flash-latest" => return (11, 0, 0, 1, 1),
+            "gemini-2.5-flash-lite" => return (10, 2, 5, 2, 1),
+            "gemini-2.5-flash" => return (9, 2, 5, 1, 1),
+            "gemini-2.0-flash" => return (8, 2, 0, 1, 1),
+            "gemini-3.5-flash-lite" => return (7, 3, 5, 2, 1),
+            "gemini-3.5-flash" => return (7, 3, 5, 1, 1),
+            _ => {}
+        }
+
         let stability = if is_preview { 0 } else { 1 };
-        (tier, major, minor, stability)
+        if major == 2 {
+            let tier = if is_preview { 4 } else { 6 };
+            let variant_pref = if is_lite { 2 } else { 1 };
+            return (tier, major, minor, variant_pref, stability);
+        }
+        if major >= 3 {
+            let tier = if is_preview { 3 } else { 6 };
+            let variant_pref = if is_lite { 2 } else { 1 };
+            return (tier, major, minor, variant_pref, stability);
+        }
+        let tier = if is_preview { 3 } else { 5 };
+        (tier, major, minor, if is_lite { 2 } else { 1 }, stability)
     };
 
     let mut ranked = candidates;
@@ -1342,59 +1651,22 @@ fn pick_ranked_gemini_models_from_list_json(json: &str) -> Vec<String> {
 }
 
 fn execute_gemini_chat(req: &ChatRequest) -> ChatOutcome {
-    let api_key = req.api_key.trim();
-    if api_key.is_empty() {
-        return ChatOutcome::Error(
-            "API key belum diatur \u{2014} tambahkan di Settings \u{2192} Integrations (disimpan lokal & private)."
-                .to_owned(),
-        );
-    }
-    if api_key.chars().any(|c| c == '\r' || c == '\n') {
-        return ChatOutcome::Error("Invalid characters in Gemini API key".to_owned());
-    }
+    let api_key = match normalize_runtime_api_key(&req.api_key) {
+        Ok(key) => key,
+        Err(err) => return ChatOutcome::Error(err),
+    };
+    let api_key = api_key.as_str();
     if req.turns.is_empty() {
         return ChatOutcome::Error("Prompt is empty".to_owned());
     }
 
-    let Some(initial_model) = resolve_gemini_model(&req.model, api_key) else {
-        return ChatOutcome::Error("Could not auto-detect an available Gemini model".to_owned());
-    };
-    match execute_gemini_chat_with_model(req, api_key, &initial_model) {
-        Err((404, _)) => {
-            if let Some(detected) = detect_and_cache_gemini_model(api_key) {
-                if detected != initial_model {
-                    return match execute_gemini_chat_with_model(req, api_key, &detected) {
-                        Ok(outcome) => outcome,
-                        Err((_, msg)) => ChatOutcome::Error(msg),
-                    };
-                }
-            }
-            ChatOutcome::Error(format_http_error(404, &initial_model))
-        }
-        Err((code, first_msg)) if code == 503 || code == 408 || code == 502 => {
-            if let Some(fallback) = next_fallback_gemini_model(&initial_model, api_key) {
-                tracing::warn!(
-                    primary = %initial_model,
-                    fallback = %fallback,
-                    code,
-                    error = %first_msg,
-                    "Gemini chat timed out, disconnected, or HTTP 503; retrying once with next fallback model"
-                );
-                return match execute_gemini_chat_with_model(req, api_key, &fallback) {
-                    Ok(outcome) => {
-                        if matches!(outcome, ChatOutcome::Reply(_)) {
-                            set_cached_gemini_model(&fallback);
-                        }
-                        outcome
-                    }
-                    Err((_, msg)) => ChatOutcome::Error(msg),
-                };
-            }
-            ChatOutcome::Error(first_msg)
-        }
-        Ok(outcome) => outcome,
-        Err((_, msg)) => ChatOutcome::Error(msg),
-    }
+    run_with_gemini_retry_and_fallback(
+        &req.model,
+        api_key,
+        |model| execute_gemini_chat_with_model(req, api_key, model),
+        |outcome| matches!(outcome, ChatOutcome::Reply(_)),
+        ChatOutcome::Error,
+    )
 }
 
 fn execute_gemini_chat_with_model(
@@ -1592,8 +1864,10 @@ fn execute_gemini_chat_with_model(
     }
 
     if status_code != 200 {
-        tracing::warn!(model = %clean_model, status_code, "Gemini chat returned non-200 HTTP status");
-        return Err((status_code, format_http_error(status_code, clean_model)));
+        let body_lossy = String::from_utf8_lossy(&body);
+        let err_msg = format_gemini_http_error(status_code, Some(clean_model), &body_lossy);
+        tracing::warn!(model = %clean_model, status_code, error = %err_msg, "Gemini chat returned non-200 HTTP status");
+        return Err((status_code, err_msg));
     }
 
     let Ok(body_str) = String::from_utf8(body) else {
@@ -1618,17 +1892,6 @@ fn execute_gemini_chat_with_model(
             ChatOutcome::Error(normalized)
         }
     })
-}
-
-fn format_http_error(status_code: u32, model: &str) -> String {
-    match status_code {
-        400 => "Invalid request or unsupported model (HTTP 400)".to_owned(),
-        401 | 403 => format!("Invalid or unauthorized API key (HTTP {status_code})"),
-        404 => format!("Model '{model}' not found (HTTP 404)"),
-        429 => "Rate limit reached \u{2014} try again shortly (HTTP 429)".to_owned(),
-        500..=599 => format!("Gemini service unavailable (HTTP {status_code})"),
-        _ => format!("Gemini API error (HTTP {status_code})"),
-    }
 }
 
 fn encode_model_segment(model: &str) -> String {
@@ -1726,5 +1989,71 @@ mod tests {
         assert!(cleaned.contains("\u{2022} Second link"));
         assert!(cleaned.contains("  let x = 1;"));
         assert!(!cleaned.contains("```"));
+    }
+
+    #[test]
+    fn pick_ranked_gemini_models_prioritizes_v120_order_and_skips_non_chat_models() {
+        let json = r#"{
+            "models": [
+                {"name": "models/text-embedding-004", "supportedGenerationMethods": ["embedContent"]},
+                {"name": "models/gemini-embedding-001", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-2.5-flash-preview-tts", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-imagen-3", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-aqa", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-3.5-flash", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-3.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-2.0-flash", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-2.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-flash-latest", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-flash-lite-latest", "supportedGenerationMethods": ["generateContent"]}
+            ]
+        }"#;
+        let ranked = super::pick_ranked_gemini_models_from_list_json(json);
+        assert_eq!(
+            ranked,
+            vec![
+                "gemini-flash-lite-latest",
+                "gemini-flash-latest",
+                "gemini-2.5-flash-lite",
+                "gemini-2.5-flash",
+                "gemini-2.0-flash",
+                "gemini-3.5-flash-lite",
+                "gemini-3.5-flash",
+            ]
+        );
+        assert_eq!(
+            super::DEFAULT_FALLBACK_GEMINI_MODELS[0],
+            "gemini-flash-lite-latest"
+        );
+    }
+
+    #[test]
+    fn format_gemini_http_error_includes_model_for_503_and_429() {
+        let err_503 = super::format_gemini_http_error(
+            503,
+            Some("gemini-flash-lite-latest"),
+            r#"{"error":{"message":"High demand"}}"#,
+        );
+        assert!(err_503.contains("HTTP 503"));
+        assert!(err_503.contains("gemini-flash-lite-latest"));
+        assert!(err_503.contains("High demand"));
+
+        let err_429 = super::format_gemini_http_error(429, Some("gemini-2.5-flash-lite"), "");
+        assert!(err_429.contains("HTTP 429"));
+        assert!(err_429.contains("gemini-2.5-flash-lite"));
+    }
+
+    #[test]
+    fn normalize_runtime_api_key_decrypts_dpapi_and_blocks_corrupted_prefix() {
+        let protected = crate::win32::dpapi::protect_string("AIzaSySecretKey").unwrap();
+        assert!(protected.starts_with("dpapi:"));
+        assert_eq!(
+            super::normalize_runtime_api_key(&protected).unwrap(),
+            "AIzaSySecretKey"
+        );
+        let err = super::normalize_runtime_api_key("dpapi:bad_blob").unwrap_err();
+        assert!(err.contains("DPAPI"));
+        assert!(!err.starts_with("dpapi:"));
     }
 }

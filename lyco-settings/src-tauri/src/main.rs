@@ -1,6 +1,8 @@
 // Prevents an extra console window on Windows in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod dpapi;
+
 use std::fs::{self, File};
 use std::io::Write;
 use std::mem::size_of;
@@ -306,6 +308,37 @@ impl LycoduckModeSetting {
     }
 }
 
+/// Which monitors show the notch. Unknown/legacy values fall back to `PrimaryFollowHover`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotchMonitorModeSetting {
+    #[default]
+    PrimaryFollowHover,
+    AllMonitors,
+}
+
+impl NotchMonitorModeSetting {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::PrimaryFollowHover => "primary_follow_hover",
+            Self::AllMonitors => "all_monitors",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for NotchMonitorModeSetting {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer).unwrap_or_default();
+        Ok(match raw.trim().to_ascii_lowercase().as_str() {
+            "all_monitors" => Self::AllMonitors,
+            _ => Self::PrimaryFollowHover,
+        })
+    }
+}
+
 /// Mirrors `[notch]` in `lyco-shell`'s `config.toml` while preserving extra dimension keys.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredNotchConfig {
@@ -313,6 +346,8 @@ struct StoredNotchConfig {
     enabled: bool,
     #[serde(default)]
     monitor_index: usize,
+    #[serde(default)]
+    monitor_mode: NotchMonitorModeSetting,
     #[serde(default = "default_true")]
     auto_hide_fullscreen: bool,
     #[serde(default = "default_true")]
@@ -364,6 +399,7 @@ impl Default for StoredNotchConfig {
         Self {
             enabled: true,
             monitor_index: 0,
+            monitor_mode: NotchMonitorModeSetting::default(),
             auto_hide_fullscreen: true,
             auto_hide_maximized: true,
             allow_hover_on_fullscreen: false,
@@ -470,6 +506,7 @@ pub struct NotchConfigPayload {
     pub gemini_api_key: String,
     pub calendar_ics_url: String,
     pub monitor_index: usize,
+    pub monitor_mode: NotchMonitorModeSetting,
 }
 
 /// Typed payload returned to the React frontend by `get_config` and `save_config`.
@@ -518,6 +555,7 @@ pub struct NotchSaveInput {
     pub notch_language: Option<NotchLanguage>,
     pub gemini_api_key: Option<String>,
     pub calendar_ics_url: Option<String>,
+    pub monitor_mode: Option<NotchMonitorModeSetting>,
 }
 
 /// Partial update accepted by `save_config`. Fields omitted (`None`) stay untouched in `config.toml`.
@@ -970,9 +1008,16 @@ fn build_payload(cfg: &StoredConfig, path: &Path, file_exists: bool) -> ConfigPa
             home_animation_enabled: cfg.notch.home_animation_enabled,
             home_nickname: cfg.notch.home_nickname.trim().chars().take(10).collect(),
             notch_language: cfg.notch.notch_language,
-            gemini_api_key: cfg.notch.gemini_api_key.clone(),
+            gemini_api_key: match dpapi::unprotect_string(&cfg.notch.gemini_api_key) {
+                Ok(plain) => plain,
+                Err(err) => {
+                    eprintln!("lyco-settings: {err}");
+                    String::new()
+                }
+            },
             calendar_ics_url: cfg.notch.calendar_ics_url.clone(),
             monitor_index: cfg.notch.monitor_index,
+            monitor_mode: cfg.notch.monitor_mode,
         },
     }
 }
@@ -1222,6 +1267,12 @@ fn save_config(
                     Item::Value(Value::from(lycoduck_mode.as_str())),
                 );
             }
+            if let Some(monitor_mode) = notch_patch.monitor_mode {
+                tbl.insert(
+                    "monitor_mode",
+                    Item::Value(Value::from(monitor_mode.as_str())),
+                );
+            }
             if let Some(home_animation_enabled) = notch_patch.home_animation_enabled {
                 tbl.insert(
                     "home_animation_enabled",
@@ -1246,8 +1297,13 @@ fn save_config(
                 let trimmed = api_key.trim();
                 if trimmed.is_empty() {
                     tbl.remove("gemini_api_key");
-                } else {
+                } else if dpapi::has_dpapi_prefix(trimmed) {
+                    // Already DPAPI-protected: validate decryption succeeds before persisting as-is.
+                    dpapi::unprotect_string(trimmed)?;
                     tbl.insert("gemini_api_key", Item::Value(Value::from(trimmed)));
+                } else {
+                    let protected = dpapi::protect_string(trimmed)?;
+                    tbl.insert("gemini_api_key", Item::Value(Value::from(protected)));
                 }
             }
             if let Some(ics_url) = notch_patch.calendar_ics_url.as_deref() {
