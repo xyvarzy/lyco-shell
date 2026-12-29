@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::ptr;
 use std::rc::Rc;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::time::Instant;
 
@@ -36,17 +36,17 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
-    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, SendInput,
-    SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey, VIRTUAL_KEY, VK_A,
-    VK_BACK, VK_C, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU,
-    VK_N, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP, VK_V, VK_VOLUME_DOWN, VK_VOLUME_UP,
-    VK_X, VK_Y, VK_Z,
+    GetAsyncKeyState, GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, SendInput,
+    SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey,
+    VIRTUAL_KEY, VK_A, VK_BACK, VK_C, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
+    VK_LBUTTON, VK_LEFT, VK_MENU, VK_N, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
+    VK_UP, VK_V, VK_VOLUME_DOWN, VK_VOLUME_UP, VK_X, VK_Y, VK_Z,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
     EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
-    GWLP_USERDATA, GetCursorPos, GetShellWindow, GetWindowLongPtrW, GetWindowRect,
+    FindWindowW, GWLP_USERDATA, GetCursorPos, GetShellWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowThreadProcessId, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IsWindow,
     IsWindowVisible, KillTimer, LoadCursorW, MA_ACTIVATE, MA_NOACTIVATE, MONITORINFOF_PRIMARY,
     MSGFLT_ALLOW, OBJID_WINDOW, PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC,
@@ -93,7 +93,7 @@ use crate::spotlight::parse_hotkey_spec;
 use crate::notch::focus::FocusManager;
 use crate::notch::fullscreen::{
     FULLSCREEN_DEBOUNCE_TIMER_ID, FullscreenMonitor, WindowOcclusion, detect_window_occlusion,
-    is_window_dragging,
+    is_foreground_transient_shell_flyout, is_window_dragging,
 };
 use crate::notch::ics::{IcsRequester, IcsUpdate, WM_APP_NOTCH_ICS_EVENT};
 use crate::notch::lyrics::{
@@ -123,6 +123,8 @@ use crate::notch::translate::{
 };
 use crate::win32::gpu_context::SharedGpuContext;
 
+mod multimon;
+
 const NOTCH_WINDOW_CLASS: PCWSTR = w!("LycoNotchWindow");
 const NOTCH_WINDOW_TITLE: PCWSTR = w!("LycoNotch");
 const NOTCH_BACKDROP_CLASS: PCWSTR = w!("LycoNotchFrostedBackdrop");
@@ -146,6 +148,8 @@ const SHORTCUT_AUTO_CLOSE_TIMER_ID: usize = 12;
 const NOTEPAD_SAVE_TIMER_ID: usize = 13;
 const NOTEPAD_SAVE_DEBOUNCE_MS: u32 = 500;
 const LYCODUCK_IDLE_EVICT_TIMER_ID: usize = 14;
+const FILE_SHELF_DRAG_POLL_TIMER_ID: usize = 17;
+const FILE_SHELF_DRAG_POLL_INTERVAL_MS: u32 = 55;
 const LYCODUCK_IDLE_EVICT_MS: u32 = 15_000;
 const SHORTCUT_AUTO_CLOSE_MS: u32 = 5_000;
 /// Short startup wait (ms) so initial `.ics` fetch can arrive before firing startup UrgencyPeek.
@@ -873,6 +877,7 @@ fn overlay_covers_monitor(hwnd: HWND, target_monitor: HMONITOR) -> bool {
         && win_rect.bottom >= mon_rect.bottom
 }
 
+#[derive(Clone, Copy)]
 struct MonitorGeometry {
     hmonitor: HMONITOR,
     rect: RECT,
@@ -880,6 +885,8 @@ struct MonitorGeometry {
     /// overshoots the usable desktop region.
     work_rect: RECT,
     dpi_scale: f32,
+    /// `true` when `MONITORINFOF_PRIMARY` is set for this monitor.
+    primary: bool,
 }
 
 const SPOTLIGHT_HOTKEY_ID: i32 = 9001;
@@ -960,6 +967,16 @@ struct NotchWindowInner {
     tracking_mouse: bool,
     last_tick: Instant,
     drop_target_registered: bool,
+    /// Shared GPU context, kept so render-only mirror windows can create their own renderers.
+    gpu: Rc<SharedGpuContext>,
+    /// Render-only replicas on the other monitors (`monitor_mode = "all_monitors"`).
+    mirrors: Vec<multimon::MirrorWindow>,
+    /// Pending follow-hover target `(monitor, dwell_start)` (~250 ms debounce).
+    follow_dwell: Option<(HMONITOR, Instant)>,
+    follow_timer_active: bool,
+    follow_tick_count: u32,
+    /// Last observed primary monitor, used to detect the primary display moving.
+    known_primary: HMONITOR,
 }
 
 /// Fixed-size, DirectComposition popup window for `lyco-notch`.
@@ -973,6 +990,7 @@ pub struct NotchWindow {
 #[implement(IDropTarget, Agile = false)]
 struct NotchDropTarget {
     hwnd_value: isize,
+    has_valid_drag: AtomicBool,
 }
 
 impl NotchDropTarget {
@@ -981,19 +999,56 @@ impl NotchDropTarget {
     }
 }
 
+/// Returns `true` when Windows Shell (`shell32!CDragDropHelper`) is actively dragging a file
+/// (mouse button held and top-level `SysDragImage` window is visible). Used to auto-expand the
+/// Notch Clipboard drop zone when `uiAccess="true"` / elevated UIPI falls back to `WM_DROPFILES`,
+/// and to allow multi-monitor Notch handoff during file drags.
+pub(super) fn is_shell_file_drag_in_progress() -> bool {
+    let mouse_down = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0
+        || unsafe { GetAsyncKeyState(VK_RBUTTON.0 as i32) } < 0;
+    if !mouse_down {
+        return false;
+    }
+    if let Ok(drag_hwnd) = unsafe { FindWindowW(w!("SysDragImage"), PCWSTR::null()) } {
+        if !drag_hwnd.is_invalid() && unsafe { IsWindowVisible(drag_hwnd) }.as_bool() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Expands the Notch into Clipboard drop-zone mode during a `WM_DROPFILES` Shell file drag and
+/// arms [`FILE_SHELF_DRAG_POLL_TIMER_ID`] to collapse smoothly if the user moves away or cancels.
+pub(super) fn begin_wm_dropfiles_drag_hover(hwnd: HWND) {
+    if begin_file_drag_hover(hwnd) {
+        let _ = unsafe {
+            SetTimer(
+                Some(hwnd),
+                FILE_SHELF_DRAG_POLL_TIMER_ID,
+                FILE_SHELF_DRAG_POLL_INTERVAL_MS,
+                None,
+            )
+        };
+    }
+}
+
+#[cfg_attr(not(debug_assertions), allow(unused_variables))]
 fn dnd_diag_log(line: &str) {
-    use std::io::Write;
-    let path = std::env::temp_dir().join("lyco-dnd.log");
-    let ts_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
+    #[cfg(debug_assertions)]
     {
-        let _ = writeln!(file, "[{ts_ms}] {line}");
+        use std::io::Write;
+        let path = std::env::temp_dir().join("lyco-dnd.log");
+        let ts_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(file, "[{ts_ms}] {line}");
+        }
     }
 }
 
@@ -1012,6 +1067,7 @@ impl IDropTarget_Impl for NotchDropTarget_Impl {
             }
             let in_effect = unsafe { *effect };
             let Some(data) = data.as_ref() else {
+                self.has_valid_drag.store(false, Ordering::Relaxed);
                 dnd_diag_log(&format!(
                     "DragEnter: data=None pt=({},{}) in_effect=0x{:X}",
                     point.x, point.y, in_effect.0
@@ -1025,6 +1081,7 @@ impl IDropTarget_Impl for NotchDropTarget_Impl {
             let qgd_hr = qgd.0;
             let chosen_effect = choose_drop_effect(in_effect);
             if !has_hdrop || chosen_effect == DROPEFFECT_NONE {
+                self.has_valid_drag.store(false, Ordering::Relaxed);
                 dnd_diag_log(&format!(
                     "DragEnter: REJECT hwnd={:?} pt=({},{}) has_hdrop={has_hdrop} qgd_hr=0x{:08X} in_effect=0x{:X}",
                     self.hwnd(),
@@ -1036,6 +1093,7 @@ impl IDropTarget_Impl for NotchDropTarget_Impl {
                 unsafe { *effect = DROPEFFECT_NONE };
                 return Ok(());
             }
+            self.has_valid_drag.store(true, Ordering::Relaxed);
             let began = begin_file_drag_hover(self.hwnd());
             dnd_diag_log(&format!(
                 "DragEnter: hwnd={:?} pt=({},{}) has_hdrop={has_hdrop} qgd_hr=0x{:08X} in_effect=0x{:X} began={began}",
@@ -1065,12 +1123,15 @@ impl IDropTarget_Impl for NotchDropTarget_Impl {
                 return Err(com_failure());
             }
             let in_effect = unsafe { *effect };
-            let active = with_window_inner(self.hwnd(), |rc| {
+            let mut active = with_window_inner(self.hwnd(), |rc| {
                 rc.try_borrow()
                     .map(|inner| inner.state.drag_hover_active)
                     .unwrap_or(false)
             })
             .unwrap_or(false);
+            if !active && self.has_valid_drag.load(Ordering::Relaxed) {
+                active = begin_file_drag_hover(self.hwnd());
+            }
             let out_effect = if active {
                 choose_drop_effect(in_effect)
             } else {
@@ -1083,6 +1144,7 @@ impl IDropTarget_Impl for NotchDropTarget_Impl {
 
     fn DragLeave(&self) -> windows::core::Result<()> {
         catch_com_drop(|| {
+            self.has_valid_drag.store(false, Ordering::Relaxed);
             dnd_diag_log(&format!("DragLeave: hwnd={:?}", self.hwnd()));
             end_file_drag_hover(self.hwnd(), 275);
             Ok(())
@@ -1097,6 +1159,7 @@ impl IDropTarget_Impl for NotchDropTarget_Impl {
         effect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
         catch_com_drop(|| {
+            self.has_valid_drag.store(false, Ordering::Relaxed);
             dnd_diag_log(&format!(
                 "Drop: hwnd={:?} pt=({},{})",
                 self.hwnd(),
@@ -1149,7 +1212,7 @@ impl IDropTarget_Impl for NotchDropTarget_Impl {
 }
 
 fn catch_com_drop(f: impl FnOnce() -> windows::core::Result<()>) -> windows::core::Result<()> {
-    match catch_unwind(AssertUnwindSafe(f)) {
+    match crate::win32::run_caught_ffi(f) {
         Ok(result) => result,
         Err(_) => Err(com_failure()),
     }
@@ -1218,6 +1281,9 @@ fn query_process_integrity_rid(process: HANDLE) -> Option<u32> {
         tokeninformationlength: u32,
         returnlength: *mut u32,
     ) -> BOOL);
+    windows::core::link!("advapi32.dll" "system" fn IsValidSid(
+        psid: *const c_void,
+    ) -> BOOL);
     windows::core::link!("advapi32.dll" "system" fn GetSidSubAuthorityCount(
         psid: *const c_void,
     ) -> *mut u8);
@@ -1260,7 +1326,7 @@ fn query_process_integrity_rid(process: HANDLE) -> Option<u32> {
         return None;
     }
     let sid_ptr = unsafe { ptr::read_unaligned(buf.as_ptr().cast::<*const c_void>()) };
-    if sid_ptr.is_null() {
+    if sid_ptr.is_null() || !unsafe { IsValidSid(sid_ptr) }.as_bool() {
         return None;
     }
     let count_ptr = unsafe { GetSidSubAuthorityCount(sid_ptr) };
@@ -1402,6 +1468,7 @@ fn end_file_drag_hover(hwnd: HWND, delay_ms: u32) {
 
 fn restore_file_drag_ui(hwnd: HWND, inner: &mut NotchWindowInner) {
     let _ = unsafe { KillTimer(Some(hwnd), FILE_SHELF_DRAG_CLOSE_TIMER_ID) };
+    let _ = unsafe { KillTimer(Some(hwnd), FILE_SHELF_DRAG_POLL_TIMER_ID) };
     inner.state.drag_hover_active = false;
     inner.state.drag_drop_hold_until = None;
     let previous_mode = inner.state.drag_restore_mode.take();
@@ -1442,6 +1509,7 @@ fn add_dropped_paths_to_shelf(hwnd: HWND, paths: Vec<PathBuf>) {
             Instant::now(),
         ));
         let _ = unsafe { KillTimer(Some(hwnd), FILE_SHELF_DRAG_CLOSE_TIMER_ID) };
+        let _ = unsafe { KillTimer(Some(hwnd), FILE_SHELF_DRAG_POLL_TIMER_ID) };
         inner.state.drag_hover_active = false;
         inner.state.drag_restore_mode = None;
         inner.state.drag_restore_slide = None;
@@ -1505,12 +1573,13 @@ impl NotchWindow {
 
         let mon = resolve_target_monitor(config.monitor_index);
         let (logical_w, logical_h) = canvas_logical_size(&config);
-        let width_px = ((logical_w * mon.dpi_scale).ceil() as i32).max(64);
-        let height_px = ((logical_h * mon.dpi_scale).ceil() as i32).max(32);
+        // Size the fixed canvas for the densest attached monitor so the notch can hop between
+        // monitors of different DPI without clipping or recreating the swapchain.
+        let canvas_dpi = multimon::max_raw_dpi_scale().max(mon.dpi_scale);
+        let width_px = ((logical_w * canvas_dpi).ceil() as i32).max(64);
+        let height_px = ((logical_h * canvas_dpi).ceil() as i32).max(32);
 
-        let mon_width = (mon.rect.right - mon.rect.left).max(width_px);
-        let pos_x = mon.rect.left + (mon_width - width_px) / 2;
-        let pos_y = mon.rect.top;
+        let (pos_x, pos_y) = multimon::centered_origin(mon.rect, width_px);
 
         let hmodule = unsafe { GetModuleHandleW(None) }
             .map_err(|err| format!("GetModuleHandleW failed: {err}"))?;
@@ -1538,7 +1607,7 @@ impl NotchWindow {
         }
         .map_err(|err| format!("CreateWindowExW (LycoNotchWindow) failed: {err}"))?;
 
-        let mut renderer = match NotchRenderer::new(gpu, hwnd, width_px as u32, height_px as u32) {
+        let mut renderer = match NotchRenderer::new(Rc::clone(&gpu), hwnd, width_px as u32, height_px as u32) {
             Ok(r) => r,
             Err(err) => {
                 let _ = unsafe { DestroyWindow(hwnd) };
@@ -1690,6 +1759,12 @@ impl NotchWindow {
             tracking_mouse: false,
             last_tick: Instant::now(),
             drop_target_registered: false,
+            gpu,
+            mirrors: Vec::new(),
+            follow_dwell: None,
+            follow_timer_active: false,
+            follow_tick_count: 0,
+            known_primary: multimon::primary_monitor_handle(),
         }));
 
         // Store an owned Rc reference inside GWLP_USERDATA; released in WM_NCDESTROY.
@@ -1707,10 +1782,9 @@ impl NotchWindow {
         }
 
         // Under Windows UIPI, OLE `RegisterDragDrop` (`IDropTarget`) is blocked across integrity
-        // boundaries (Medium Explorer -> High elevated app). Prefer pure OLE `RegisterDragDrop`
-        // (without `DragAcceptFiles` on the same HWND) when running at normal integrity so
-        // `DragEnter` fires immediately; fall back to UIPI-permitted `DragAcceptFiles` + `WM_DROPFILES`
-        // only when elevated or if `RegisterDragDrop` fails.
+        // boundaries (Medium Explorer -> High elevated / `uiAccess="true"` app), showing a blocked
+        // cursor (`⊘`). Skip `RegisterDragDrop` when `self_rid > shell_rid` and use the
+        // UIPI-permitted `DragAcceptFiles` + `WM_DROPFILES` fallback (with `ChangeWindowMessageFilterEx`).
         let (self_rid, shell_rid) = query_self_and_shell_integrity();
         let mut use_wm_dropfiles_fallback = false;
         if self_rid > shell_rid {
@@ -1727,6 +1801,7 @@ impl NotchWindow {
         } else if ole_guard.0 {
             let target: IDropTarget = NotchDropTarget {
                 hwnd_value: hwnd.0 as isize,
+                has_valid_drag: AtomicBool::new(false),
             }
             .into();
             let reg_res = unsafe { RegisterDragDrop(hwnd, &target) };
@@ -1735,7 +1810,7 @@ impl NotchWindow {
                 Err(e) => e.code().0 as u32,
             };
             dnd_diag_log(&format!(
-                "RegisterDragDrop(hwnd={hwnd:?}) ok={} hr=0x{reg_hr:08X} result={reg_res:?}",
+                "RegisterDragDrop(hwnd={hwnd:?}) self_rid=0x{self_rid:X} shell_rid=0x{shell_rid:X} ok={} hr=0x{reg_hr:08X} result={reg_res:?}",
                 reg_res.is_ok()
             ));
             match reg_res {
@@ -1756,6 +1831,9 @@ impl NotchWindow {
             }
         } else {
             use_wm_dropfiles_fallback = true;
+            dnd_diag_log(&format!(
+                "RegisterDragDrop skipped (OLE not initialized): hwnd={hwnd:?} self_rid=0x{self_rid:X} shell_rid=0x{shell_rid:X}; using WM_DROPFILES"
+            ));
         }
         if use_wm_dropfiles_fallback {
             for (msg_id, label) in [
@@ -1790,6 +1868,11 @@ impl NotchWindow {
                 let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
                 ensure_notch_topmost(hwnd);
             }
+        }
+
+        if let Ok(mut guard) = inner.try_borrow_mut() {
+            multimon::sync_follow_timer(hwnd, &mut guard);
+            multimon::sync_mirrors(hwnd, &mut guard);
         }
 
         let ole_initialized = ole_guard.0;
@@ -1942,10 +2025,15 @@ impl NotchWindow {
             return false;
         }
 
-        let mon = resolve_target_monitor(cfg.monitor_index);
+        let (cur_target, prev_cfg) = match self.inner.try_borrow() {
+            Ok(inner) => (inner.target_monitor, inner.config.clone()),
+            Err(_) => return false,
+        };
+        let mon = multimon::resolve_monitor_for_reload(cur_target, &prev_cfg, &cfg);
         let (logical_w, logical_h) = canvas_logical_size(&cfg);
-        let needed_w = ((logical_w * mon.dpi_scale).ceil() as u32).max(64);
-        let needed_h = ((logical_h * mon.dpi_scale).ceil() as u32).max(32);
+        let canvas_dpi = multimon::max_raw_dpi_scale().max(mon.dpi_scale);
+        let needed_w = ((logical_w * canvas_dpi).ceil() as u32).max(64);
+        let needed_h = ((logical_h * canvas_dpi).ceil() as u32).max(32);
 
         let mut should_show = false;
         let mut should_hide = false;
@@ -1958,8 +2046,7 @@ impl NotchWindow {
             if cfg.enabled && (needed_w != cur_w || needed_h != cur_h) {
                 needs_recreate = true;
             } else {
-                let monitor_changed = inner.config.monitor_index != cfg.monitor_index
-                    || inner.target_monitor != mon.hmonitor
+                let monitor_changed = inner.target_monitor != mon.hmonitor
                     || (inner.raw_dpi_scale - mon.dpi_scale).abs() > 0.001;
                 let floating_changed = inner.config.floating_pill != cfg.floating_pill;
                 let was_enabled = inner.config.enabled;
@@ -1997,14 +2084,12 @@ impl NotchWindow {
                 inner.state.monitor_logical_height = mon_logical_h;
 
                 if monitor_changed {
-                    let mon_width = (mon.rect.right - mon.rect.left).max(cur_w as i32);
-                    let pos_x = mon.rect.left + (mon_width - cur_w as i32) / 2;
-                    let pos_y = mon.rect.top;
-                    reposition_to = Some((pos_x, pos_y));
+                    reposition_to = Some(multimon::centered_origin(mon.rect, cur_w as i32));
                 }
 
                 if !inner.config.enabled {
                     let _ = unsafe { KillTimer(Some(self.hwnd), FILE_SHELF_DRAG_CLOSE_TIMER_ID) };
+                    let _ = unsafe { KillTimer(Some(self.hwnd), FILE_SHELF_DRAG_POLL_TIMER_ID) };
                     inner.state.drag_hover_active = false;
                     inner.state.drag_drop_hold_until = None;
                     inner.state.drag_restore_mode = None;
@@ -2096,6 +2181,7 @@ impl NotchWindow {
                     if inner.timer_interval_ms.is_none() {
                         let dpi = inner.dpi_scale;
                         let _ = inner.renderer.render(&inner.state, &inner.config, dpi);
+                        multimon::render_mirrors(inner);
                         if should_hide_hwnd_after_settle(inner) {
                             should_hide = true;
                             should_show = false;
@@ -2134,6 +2220,11 @@ impl NotchWindow {
             ensure_notch_topmost(self.hwnd);
         }
 
+        if let Ok(mut inner_guard) = self.inner.try_borrow_mut() {
+            multimon::sync_mirrors(self.hwnd, &mut inner_guard);
+            multimon::sync_follow_timer(self.hwnd, &mut inner_guard);
+        }
+
         false
     }
 
@@ -2159,6 +2250,7 @@ impl NotchWindow {
                 ov_hook.unhook();
             }
             inner.auto_overview_hwnd = None;
+            multimon::shutdown(self.hwnd, inner);
             if inner.focus_manager.is_active() {
                 inner.focus_manager.exit_active_mode(true);
             }
@@ -2173,6 +2265,7 @@ impl NotchWindow {
             let _ = unsafe { KillTimer(Some(self.hwnd), SHRINK_GRACE_TIMER_ID) };
             let _ = unsafe { KillTimer(Some(self.hwnd), BATTERY_TIMER_ID) };
             let _ = unsafe { KillTimer(Some(self.hwnd), FILE_SHELF_DRAG_CLOSE_TIMER_ID) };
+            let _ = unsafe { KillTimer(Some(self.hwnd), FILE_SHELF_DRAG_POLL_TIMER_ID) };
             let _ = unsafe { KillTimer(Some(self.hwnd), STARTUP_PEEK_TIMER_ID) };
             inner.tracking_mouse = false;
             inner.event_rx = None;
@@ -2791,6 +2884,7 @@ fn sync_inner_window_region_guarded(hwnd: HWND, inner: &mut NotchWindowInner) {
         inner.height_px,
         &mut inner.last_rgn_rect,
     );
+    multimon::sync_mirror_regions(inner);
     if inner.config.effective_frosted() {
         if inner.frosted_backdrop.is_none() && !inner.frosted_backdrop_attempted {
             inner.frosted_backdrop_attempted = true;
@@ -3028,6 +3122,7 @@ fn render_now_or_fault(hwnd: HWND, inner: &mut NotchWindowInner) -> bool {
         let _ = unsafe { KillTimer(Some(hwnd), BATTERY_TIMER_ID) };
         return true;
     }
+    multimon::render_mirrors(inner);
     false
 }
 
@@ -3057,20 +3152,85 @@ unsafe extern "system" fn notch_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let outcome = catch_unwind(AssertUnwindSafe(|| {
+    let outcome = crate::win32::run_caught_ffi(|| {
         handle_wnd_message(hwnd, msg, wparam, lparam)
-    }));
+    });
 
     match outcome {
         Ok(res) => res,
-        Err(_) => {
-            handle_wnd_proc_fault(hwnd);
+        Err(payload) => {
+            let panic_msg = crate::win32::extract_panic_payload(payload.as_ref());
+            handle_wnd_proc_fault(hwnd, msg, &panic_msg);
             LRESULT(0)
         }
     }
 }
 
-fn handle_wnd_proc_fault(hwnd: HWND) {
+fn handle_wnd_proc_fault(hwnd: HWND, msg: u32, panic_msg: &str) {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    thread_local! {
+        static FAULT_WINDOW_START: Cell<Option<Instant>> = const { Cell::new(None) };
+        static FAULT_COUNT: Cell<u32> = const { Cell::new(0) };
+    }
+
+    let now = Instant::now();
+    let count = FAULT_COUNT.with(|c| {
+        let reset = FAULT_WINDOW_START.with(|start| match start.get() {
+            Some(ts) if now.duration_since(ts) <= Duration::from_secs(10) => false,
+            _ => {
+                start.set(Some(now));
+                true
+            }
+        });
+        let next = if reset { 1 } else { c.get().saturating_add(1) };
+        c.set(next);
+        next
+    });
+
+    crate::win32::write_panic_diagnostic(&format!(
+        "notch_wnd_proc fault #{count} on msg=0x{msg:04X}: {panic_msg}"
+    ));
+
+    // For isolated transient faults (< 3 within 10s), recover gracefully back to resting Compact
+    // mode instead of permanently hiding the Notch.
+    if count < 3 {
+        let recovered = with_window_inner(hwnd, |rc| {
+            if let Ok(mut inner) = rc.try_borrow_mut() {
+                stop_chat_caret_timer(hwnd, &mut inner);
+                stop_spotlight_caret_timer(hwnd, &mut inner);
+                stop_translate_caret_timer(hwnd, &mut inner);
+                if inner.focus_manager.is_active() {
+                    inner.focus_manager.exit_active_mode(false);
+                }
+                inner.state.chat.status = crate::notch::chat::ChatStatus::Idle;
+                let next = inner.state.resting_mode();
+                let inner_ref = &mut *inner;
+                inner_ref.state.set_mode(next, &inner_ref.config);
+                sync_inner_window_region(hwnd, &mut inner);
+                sync_anim_timer(hwnd, &mut inner);
+                sync_lyrics_timer(hwnd, &mut inner);
+                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                return true;
+            }
+            false
+        })
+        .unwrap_or(false);
+
+        if recovered {
+            let _ = crate::win32::run_caught_ffi(|| {
+                tracing::error!(
+                    fault_count = count,
+                    msg = format_args!("0x{msg:04X}"),
+                    panic = panic_msg,
+                    "Caught panic inside notch_wnd_proc; recovered notch back to resting mode"
+                );
+            });
+            return;
+        }
+    }
+
     let _ = unsafe { KillTimer(Some(hwnd), ANIM_TIMER_ID) };
     let _ = unsafe { KillTimer(Some(hwnd), FULLSCREEN_DEBOUNCE_TIMER_ID) };
     let _ = unsafe { KillTimer(Some(hwnd), PEEK_REVEAL_TIMER_ID) };
@@ -3093,6 +3253,7 @@ fn handle_wnd_proc_fault(hwnd: HWND) {
                 ov_hook.unhook();
             }
             inner.auto_overview_hwnd = None;
+            multimon::shutdown(hwnd, &mut inner);
             if inner.focus_manager.is_active() {
                 inner.focus_manager.exit_active_mode(false);
             }
@@ -3113,7 +3274,12 @@ fn handle_wnd_proc_fault(hwnd: HWND) {
     });
     let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
     let _ = catch_unwind(|| {
-        tracing::error!("Caught panic inside notch_wnd_proc; notch marked faulted and hidden");
+        tracing::error!(
+            fault_count = count,
+            msg = format_args!("0x{msg:04X}"),
+            panic = panic_msg,
+            "Repeated panics inside notch_wnd_proc; notch marked faulted and hidden"
+        );
     });
 }
 
@@ -3324,7 +3490,20 @@ fn dispatch_chat_turns(
     request_id: u64,
     turns: Vec<ChatTurnPayload>,
 ) {
-    let api_key = inner.config.effective_gemini_api_key().unwrap_or_default();
+    let api_key = match inner.config.resolve_gemini_api_key() {
+        Ok(Some(key)) => key,
+        Ok(None) => String::new(),
+        Err(err) => {
+            let _ = inner.state.chat.apply_update(
+                ChatUpdate {
+                    request_id,
+                    outcome: ChatOutcome::Error(err),
+                },
+                format_chat_timestamp_ampm(),
+            );
+            return;
+        }
+    };
     let model = inner.config.effective_gemini_model().to_owned();
     if let Some(ref req) = inner.chat_req {
         req.request(ChatRequest {
@@ -3486,16 +3665,27 @@ fn trigger_translate_now(hwnd: HWND, inner: &mut NotchWindowInner) {
         return;
     }
 
-    let Some(api_key) = inner.config.effective_gemini_api_key() else {
-        if let Some(ref req) = inner.translate_req {
-            req.cancel_pending(next_id);
+    let api_key = match inner.config.resolve_gemini_api_key() {
+        Ok(Some(key)) => key,
+        Ok(None) => {
+            if let Some(ref req) = inner.translate_req {
+                req.cancel_pending(next_id);
+            }
+            inner.state.translate.status = TranslateStatus::Error(
+                "API key belum diatur — tambahkan di Settings → Integrations (disimpan lokal & private)."
+                    .to_owned(),
+            );
+            sync_anim_timer(hwnd, inner);
+            return;
         }
-        inner.state.translate.status = TranslateStatus::Error(
-            "API key belum diatur — tambahkan di Settings → Integrations (disimpan lokal & private)."
-                .to_owned(),
-        );
-        sync_anim_timer(hwnd, inner);
-        return;
+        Err(err) => {
+            if let Some(ref req) = inner.translate_req {
+                req.cancel_pending(next_id);
+            }
+            inner.state.translate.status = TranslateStatus::Error(err);
+            sync_anim_timer(hwnd, inner);
+            return;
+        }
     };
 
     let model = inner.config.effective_gemini_model().to_owned();
@@ -3704,6 +3894,7 @@ fn return_from_ask_gemini_to_notch(hwnd: HWND, inner: &mut NotchWindowInner) {
 fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let reload_msg = reload_config_window_message();
     if reload_msg != 0 && msg == reload_msg {
+        crate::notch::chat::invalidate_gemini_model_cache();
         if let Some(new_cfg) = reload_notch_config_from_disk() {
             let mut should_show = false;
             let mut should_hide = false;
@@ -3718,10 +3909,13 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     return;
                 }
 
-                let mon = resolve_target_monitor(new_cfg.monitor_index);
+                let mon = multimon::resolve_monitor_for_reload(
+                    inner.target_monitor,
+                    &inner.config,
+                    &new_cfg,
+                );
                 let (cur_w, _cur_h) = inner.renderer.canvas_size_px();
-                let monitor_changed = inner.config.monitor_index != new_cfg.monitor_index
-                    || inner.target_monitor != mon.hmonitor
+                let monitor_changed = inner.target_monitor != mon.hmonitor
                     || (inner.raw_dpi_scale - mon.dpi_scale).abs() > 0.001;
                 let floating_changed = inner.config.floating_pill != new_cfg.floating_pill;
                 let was_enabled = inner.config.enabled;
@@ -3760,10 +3954,7 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                 inner.state.monitor_logical_height = mon_logical_h;
 
                 if monitor_changed {
-                    let mon_width = (mon.rect.right - mon.rect.left).max(cur_w as i32);
-                    let pos_x = mon.rect.left + (mon_width - cur_w as i32) / 2;
-                    let pos_y = mon.rect.top;
-                    reposition_to = Some((pos_x, pos_y));
+                    reposition_to = Some(multimon::centered_origin(mon.rect, cur_w as i32));
                 }
 
                 stop_auto_collapse_timer(hwnd, inner);
@@ -3873,6 +4064,15 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
             } else if should_show {
                 let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
             }
+
+            // Apply the (possibly changed) monitor policy cleanly: reconcile mirror windows and
+            // the follow-hover timer without ever hiding or recreating the primary notch.
+            let _ = with_window_inner(hwnd, |rc| {
+                if let Ok(mut guard) = rc.try_borrow_mut() {
+                    multimon::sync_mirrors(hwnd, &mut guard);
+                    multimon::sync_follow_timer(hwnd, &mut guard);
+                }
+            });
         }
         return LRESULT(0);
     }
@@ -4921,7 +5121,7 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
 
             let info = with_window_inner(hwnd, |rc| {
                 let Ok(inner) = rc.try_borrow() else {
-                    return (false, None, NotchMode::Hidden, None, false, false);
+                    return (false, None, NotchMode::Hidden, None, false, false, false, false);
                 };
                 if inner.state.faulted || !inner.config.enabled {
                     return (
@@ -4931,6 +5131,8 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                         inner.last_rgn_rect,
                         inner.state.faulted,
                         inner.config.enabled,
+                        inner.drop_target_registered,
+                        inner.state.drag_hover_active,
                     );
                 }
                 let hr = hit_rect_for_state(&inner.state, inner.width_px as f32, inner.dpi_scale);
@@ -4942,11 +5144,31 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     inner.last_rgn_rect,
                     inner.state.faulted,
                     inner.config.enabled,
+                    inner.drop_target_registered,
+                    inner.state.drag_hover_active,
                 )
             })
-            .unwrap_or((false, None, NotchMode::Hidden, None, false, false));
+            .unwrap_or((false, None, NotchMode::Hidden, None, false, false, false, false));
 
-            let (inside, hit_rect, mode, rgn, faulted, enabled) = info;
+            let (
+                inside,
+                hit_rect,
+                mode,
+                rgn,
+                faulted,
+                enabled,
+                drop_target_registered,
+                drag_hover_active,
+            ) = info;
+            if inside
+                && enabled
+                && !faulted
+                && !drop_target_registered
+                && !drag_hover_active
+                && is_shell_file_drag_in_progress()
+            {
+                begin_wm_dropfiles_drag_hover(hwnd);
+            }
             let ret_code: i8 = if inside { 1 } else { 0 };
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -7455,6 +7677,69 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
         }
 
         WM_TIMER => {
+            if wparam.0 == multimon::MONITOR_FOLLOW_TIMER_ID {
+                multimon::handle_follow_tick(hwnd);
+                return LRESULT(0);
+            }
+            if wparam.0 == multimon::DISPLAY_SETTLE_TIMER_ID {
+                multimon::handle_display_settle(hwnd);
+                return LRESULT(0);
+            }
+
+            if wparam.0 == FILE_SHELF_DRAG_POLL_TIMER_ID {
+                let drag_active = is_shell_file_drag_in_progress();
+                let mut should_end = false;
+                let mut stop_poll = false;
+                let _ = with_window_inner(hwnd, |rc| {
+                    let Ok(inner) = rc.try_borrow() else {
+                        return;
+                    };
+                    if !inner.state.drag_hover_active {
+                        stop_poll = true;
+                        return;
+                    }
+                    if !drag_active {
+                        stop_poll = true;
+                        should_end = true;
+                        return;
+                    }
+                    let mut pt = POINT::default();
+                    if unsafe { GetCursorPos(&mut pt) }.is_ok()
+                        && unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool()
+                    {
+                        let margin = 24.0 * inner.dpi_scale;
+                        let px = pt.x as f32;
+                        let py = pt.y as f32;
+                        let inside_with_margin = hit_rect_for_state(
+                            &inner.state,
+                            inner.width_px as f32,
+                            inner.dpi_scale,
+                        )
+                        .map(|r| {
+                            px >= r.left - margin
+                                && px <= r.right + margin
+                                && py >= r.top - margin
+                                && py <= r.bottom + margin
+                        })
+                        .unwrap_or(false);
+                        if !inside_with_margin {
+                            stop_poll = true;
+                            should_end = true;
+                        }
+                    } else {
+                        stop_poll = true;
+                        should_end = true;
+                    }
+                });
+                if stop_poll {
+                    let _ = unsafe { KillTimer(Some(hwnd), FILE_SHELF_DRAG_POLL_TIMER_ID) };
+                }
+                if should_end {
+                    end_file_drag_hover(hwnd, 275);
+                }
+                return LRESULT(0);
+            }
+
             if wparam.0 == FILE_SHELF_DRAG_CLOSE_TIMER_ID {
                 let _ = with_window_inner(hwnd, |rc| {
                     if let Ok(mut inner) = rc.try_borrow_mut() {
@@ -7523,6 +7808,13 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                             sync_anim_timer(hwnd, inner);
                             sync_lyrics_timer(hwnd, inner);
                         }
+                    }
+
+                    // Preserve previous peek/occlusion state when a transient Windows shell flyout
+                    // (Quick Control, Notification Center, Hidden Icons, Start Menu, Taskbar) is
+                    // foreground so opening `Win+A` / `Win+N` / `^` never forces peek mode.
+                    if is_foreground_transient_shell_flyout() {
+                        return;
                     }
 
                     let prev_occlusion = inner.current_occlusion;
@@ -8274,6 +8566,12 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
             LRESULT(0)
         }
 
+        windows::Win32::UI::WindowsAndMessaging::WM_DISPLAYCHANGE
+        | windows::Win32::UI::WindowsAndMessaging::WM_DPICHANGED => {
+            multimon::handle_display_change(hwnd);
+            LRESULT(0)
+        }
+
         WM_DESTROY => {
             stop_timer_done_alarm();
             let _ = unsafe { KillTimer(Some(hwnd), ANIM_TIMER_ID) };
@@ -8285,6 +8583,7 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
             let _ = unsafe { KillTimer(Some(hwnd), BATTERY_TIMER_ID) };
             let _ = unsafe { KillTimer(Some(hwnd), AUTO_COLLAPSE_TIMER_ID) };
             let _ = unsafe { KillTimer(Some(hwnd), FILE_SHELF_DRAG_CLOSE_TIMER_ID) };
+            let _ = unsafe { KillTimer(Some(hwnd), FILE_SHELF_DRAG_POLL_TIMER_ID) };
             let _ = unsafe { KillTimer(Some(hwnd), SPOTLIGHT_CARET_TIMER_ID) };
             let _ = unsafe { KillTimer(Some(hwnd), TRANSLATE_DEBOUNCE_TIMER_ID) };
             let _ = unsafe { KillTimer(Some(hwnd), TRANSLATE_CARET_TIMER_ID) };
@@ -8295,6 +8594,7 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
             let _ = unsafe { KillTimer(Some(hwnd), STARTUP_PEEK_TIMER_ID) };
             let _ = with_window_inner(hwnd, |rc| {
                 if let Ok(mut inner) = rc.try_borrow_mut() {
+                    multimon::shutdown(hwnd, &mut inner);
                     inner.notepad_save_pending = false;
                     inner.state.flush_notepad_if_dirty();
                     inner.state.tasks.save_sync();
@@ -8379,62 +8679,10 @@ fn work_area_logical_size(mon: &MonitorGeometry) -> (f32, f32) {
     )
 }
 
+/// Resolves the configured home monitor. `monitor_index` is interpreted over a **primary-first**
+/// ordering (`0` = primary display), never raw `EnumDisplayMonitors` order.
 fn resolve_target_monitor(monitor_index: usize) -> MonitorGeometry {
-    let mut monitors: Vec<HMONITOR> = Vec::new();
-    let lparam = LPARAM((&mut monitors as *mut Vec<HMONITOR>) as isize);
-    // SAFETY: `monitors` lives on the current stack frame for the entire synchronous enumeration.
-    let _ = unsafe { EnumDisplayMonitors(None, None, Some(enum_monitors_proc), lparam) };
-
-    let chosen = monitors
-        .get(monitor_index)
-        .copied()
-        .or_else(|| find_primary_in_list(&monitors))
-        .unwrap_or_else(|| {
-            unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) }
-        });
-
-    let rect = query_monitor_rect(chosen).unwrap_or(RECT {
-        left: 0,
-        top: 0,
-        right: 1920,
-        bottom: 1080,
-    });
-    let work_rect = query_monitor_work_rect(chosen).unwrap_or(rect);
-
-    let mut dpi_x: u32 = 96;
-    let mut dpi_y: u32 = 96;
-    let dpi_scale = if unsafe {
-        GetDpiForMonitor(chosen, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)
-    }
-    .is_ok()
-        && dpi_x > 0
-    {
-        (dpi_x as f32 / 96.0).clamp(0.5, 4.0)
-    } else {
-        1.0
-    };
-
-    MonitorGeometry {
-        hmonitor: chosen,
-        rect,
-        work_rect,
-        dpi_scale,
-    }
-}
-
-fn find_primary_in_list(monitors: &[HMONITOR]) -> Option<HMONITOR> {
-    for &hmon in monitors {
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if unsafe { GetMonitorInfoW(hmon, &mut info) }.as_bool()
-            && (info.dwFlags & MONITORINFOF_PRIMARY) != 0
-        {
-            return Some(hmon);
-        }
-    }
-    monitors.first().copied()
+    multimon::resolve_home_monitor(monitor_index)
 }
 
 fn query_monitor_rect(hmon: HMONITOR) -> Option<RECT> {
@@ -8447,23 +8695,6 @@ fn query_monitor_rect(hmon: HMONITOR) -> Option<RECT> {
     };
     if unsafe { GetMonitorInfoW(hmon, &mut info) }.as_bool() {
         Some(info.rcMonitor)
-    } else {
-        None
-    }
-}
-
-/// Returns `MONITORINFO::rcWork` (the monitor's work area, excluding the taskbar), falling back
-/// to `None` when the monitor handle is invalid.
-fn query_monitor_work_rect(hmon: HMONITOR) -> Option<RECT> {
-    if hmon.is_invalid() {
-        return None;
-    }
-    let mut info = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    if unsafe { GetMonitorInfoW(hmon, &mut info) }.as_bool() {
-        Some(info.rcWork)
     } else {
         None
     }

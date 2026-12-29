@@ -31,6 +31,7 @@ export type CompactDateFormat = "day_month_short" | "day_month_numeric" | "none"
 export type ShortcutAutoCloseMode = "auto_close_5s" | "esc_only";
 export type WhatsAppNotifPrivacy = "count_only" | "sender_only" | "full";
 export type NotchLanguage = "en" | "id";
+export type NotchMonitorMode = "primary_follow_hover" | "all_monitors";
 export type LycoduckMode = "auto" | "wake_up" | "productive" | "sleep";
 
 export type LycoPalette =
@@ -68,6 +69,7 @@ export interface NotchConfigPayload {
   geminiApiKey?: string;
   calendarIcsUrl?: string;
   monitorIndex: number;
+  monitorMode?: NotchMonitorMode;
 }
 
 export interface ConfigPayload {
@@ -111,6 +113,7 @@ export interface NotchSaveInput {
   notchLanguage?: NotchLanguage;
   geminiApiKey?: string;
   calendarIcsUrl?: string;
+  monitorMode?: NotchMonitorMode;
 }
 
 export interface SaveConfigInput {

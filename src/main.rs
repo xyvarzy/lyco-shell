@@ -199,9 +199,12 @@ fn init_logging() {
 /// and backtrace through `tracing` so crashes are persisted in `lyco-shell.log`.
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|panic_info| {
-        // Emergency cleanup: always restore native Windows Taskbar if hidden and remove tray icon.
-        win32::dock::emergency_restore_windows_taskbar();
-        win32::tray::emergency_remove_tray_icon();
+        let caught_ffi = win32::is_inside_caught_ffi();
+        if !caught_ffi {
+            // Fatal uncaught panic: restore native Windows Taskbar and remove tray icon.
+            win32::dock::emergency_restore_windows_taskbar();
+            win32::tray::emergency_remove_tray_icon();
+        }
 
         let payload = if let Some(msg) = panic_info.payload().downcast_ref::<&str>() {
             *msg
@@ -216,16 +219,26 @@ fn install_panic_hook() {
         let backtrace = Backtrace::force_capture();
 
         if let Some(loc) = panic_info.location() {
+            win32::write_panic_diagnostic(&format!(
+                "panic (caught_ffi={caught_ffi}) on thread '{thread_name}' at {}:{}:{}: {payload}",
+                loc.file(),
+                loc.line(),
+                loc.column()
+            ));
             tracing::error!(
                 thread = thread_name,
+                caught_ffi,
                 file = loc.file(),
                 line = loc.line(),
                 column = loc.column(),
                 panic = payload,
                 %backtrace,
-                "Unhandled panic captured"
+                "Panic captured"
             );
         } else {
+            win32::write_panic_diagnostic(&format!(
+                "panic (caught_ffi={caught_ffi}) on thread '{thread_name}': {payload}"
+            ));
             tracing::error!(
                 thread = thread_name,
                 panic = payload,

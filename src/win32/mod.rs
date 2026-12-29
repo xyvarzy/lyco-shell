@@ -2,6 +2,7 @@ pub mod appbar;
 pub mod desktops;
 pub mod dock;
 pub mod dock_preview;
+pub mod dpapi;
 pub mod enum_windows;
 pub mod gpu_context;
 pub mod hotkey;
@@ -12,6 +13,11 @@ pub mod thumbnail;
 pub mod tray;
 pub mod window;
 
+use std::cell::Cell;
+use std::io::Write;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -20,6 +26,90 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage, WM_HOTKEY,
     WM_QUIT,
 };
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn OutputDebugStringW(lpOutputString: *const u16);
+}
+
+thread_local! {
+    /// Tracks active `run_caught_ffi` depth on the current thread so the process-wide panic hook
+    /// does not destroy the system tray icon or unhide the taskbar when a panic is about to be
+    /// caught and recovered by `catch_unwind`.
+    static CAUGHT_FFI_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+struct CaughtFfiGuard;
+
+impl Drop for CaughtFfiGuard {
+    fn drop(&mut self) {
+        CAUGHT_FFI_DEPTH.with(|depth| {
+            depth.set(depth.get().saturating_sub(1));
+        });
+    }
+}
+
+/// Runs `f` inside `std::panic::catch_unwind` while marking the current thread as inside a
+/// recoverable caught boundary (so the global panic hook logs the panic without removing the
+/// tray icon or tearing down shell state).
+pub fn run_caught_ffi<F, R>(f: F) -> std::thread::Result<R>
+where
+    F: FnOnce() -> R,
+{
+    CAUGHT_FFI_DEPTH.with(|depth| {
+        depth.set(depth.get().saturating_add(1));
+    });
+    let _guard = CaughtFfiGuard;
+    catch_unwind(AssertUnwindSafe(f))
+}
+
+/// Returns `true` when the current thread is unwinding inside [`run_caught_ffi`].
+pub fn is_inside_caught_ffi() -> bool {
+    CAUGHT_FFI_DEPTH.with(|depth| depth.get() > 0)
+}
+
+/// Extracts a human-readable message from a boxed `catch_unwind` panic payload.
+pub fn extract_panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+/// Appends a diagnostic panic/fault record to `%APPDATA%\lyco-shell\lyco-panic.log`
+/// (falling back to `%LOCALAPPDATA%\lyco-shell\lyco-panic.log`) and emits it to
+/// `OutputDebugStringW`. Never panics.
+pub fn write_panic_diagnostic(entry: &str) {
+    let mut wide: Vec<u16> = format!("[lyco-shell] {entry}\r\n").encode_utf16().collect();
+    wide.push(0);
+    unsafe {
+        OutputDebugStringW(wide.as_ptr());
+    }
+
+    let base_dir = std::env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()));
+    let Some(base) = base_dir else {
+        return;
+    };
+    let dir = PathBuf::from(base).join("lyco-shell");
+    let _ = std::fs::create_dir_all(&dir);
+    let log_path = dir.join("lyco-panic.log");
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+    {
+        let _ = writeln!(file, "[{ts_ms}] {entry}");
+    }
+}
 
 use self::dock::DockEvent;
 use self::dock_preview::DockPreviewEvent;

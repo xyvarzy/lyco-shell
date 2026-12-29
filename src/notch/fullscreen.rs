@@ -4,12 +4,15 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::time::Instant;
 
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
+};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Shell::{
     QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
@@ -20,6 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
     OBJID_WINDOW, SetTimer, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_CAPTION,
 };
+use windows::core::PWSTR;
 
 /// One-shot timer ID scheduled on `NotchWindow` to debounce occlusion re-evaluation.
 pub const FULLSCREEN_DEBOUNCE_TIMER_ID: usize = 2;
@@ -39,11 +43,27 @@ const OVERLAP_ENTER_TOLERANCE_Y_DIP: f32 = 6.0;
 /// Vertical tolerance margin (in logical DIPs) to EXIT overlap/peek (hysteresis deadzone).
 const OVERLAP_EXIT_TOLERANCE_Y_DIP: f32 = 24.0;
 
-const EXCLUDED_SHELL_CLASSES: [&str; 4] = [
+const EXCLUDED_SHELL_CLASSES: [&str; 7] = [
     "Progman",
     "WorkerW",
     "Shell_TrayWnd",
     "Shell_SecondaryTrayWnd",
+    "ControlCenterWindow",
+    "TopLevelWindowForOverflowXamlIsland",
+    "NotifyIconOverflowWindow",
+];
+
+const TRANSIENT_SHELL_FLYOUT_CLASSES: [&str; 5] = [
+    "ControlCenterWindow",
+    "TopLevelWindowForOverflowXamlIsland",
+    "NotifyIconOverflowWindow",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+];
+
+const EXCLUDED_CORE_WINDOW_EXES: [&str; 2] = [
+    "shellexperiencehost.exe",
+    "startmenuexperiencehost.exe",
 ];
 
 /// Active `NotchWindow` HWND (`HWND.0 as isize`) receiving debounced WinEvent timer triggers.
@@ -351,7 +371,7 @@ fn is_excluded_window(hwnd: HWND) -> bool {
         return true;
     }
 
-    let mut class_buf = [0u16; 64];
+    let mut class_buf = [0u16; 128];
     let copied = unsafe { GetClassNameW(hwnd, &mut class_buf) };
     if copied > 0 {
         let slice = &class_buf[..(copied as usize).min(class_buf.len())];
@@ -359,13 +379,90 @@ fn is_excluded_window(hwnd: HWND) -> bool {
         if is_excluded_shell_class(&class_name) {
             return true;
         }
+        if class_name.eq_ignore_ascii_case("Windows.UI.Core.CoreWindow")
+            && query_hwnd_exe_name_lower(hwnd)
+                .is_some_and(|exe| is_excluded_core_window_exe(&exe))
+        {
+            return true;
+        }
     }
 
     false
 }
 
+/// Returns `true` when `hwnd` is a transient Windows shell flyout (Quick Control / Control Center,
+/// Notification Center, Hidden Icons overflow, Start Menu, or Taskbar) that should never force the
+/// Notch into peek mode.
+pub fn is_transient_shell_flyout(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return false;
+    }
+
+    let mut class_buf = [0u16; 128];
+    let copied = unsafe { GetClassNameW(hwnd, &mut class_buf) };
+    if copied <= 0 {
+        return false;
+    }
+    let slice = &class_buf[..(copied as usize).min(class_buf.len())];
+    let class_name = String::from_utf16_lossy(slice);
+    if is_transient_shell_flyout_class(&class_name) {
+        return true;
+    }
+    if class_name.eq_ignore_ascii_case("Windows.UI.Core.CoreWindow") {
+        return query_hwnd_exe_name_lower(hwnd)
+            .is_some_and(|exe| is_excluded_core_window_exe(&exe));
+    }
+    false
+}
+
+/// Convenience helper checking whether the current foreground window is a transient shell flyout.
+pub fn is_foreground_transient_shell_flyout() -> bool {
+    is_transient_shell_flyout(unsafe { GetForegroundWindow() })
+}
+
 fn is_excluded_shell_class(class_name: &str) -> bool {
     EXCLUDED_SHELL_CLASSES.contains(&class_name)
+}
+
+fn is_transient_shell_flyout_class(class_name: &str) -> bool {
+    TRANSIENT_SHELL_FLYOUT_CLASSES.contains(&class_name)
+}
+
+fn is_excluded_core_window_exe(exe_name: &str) -> bool {
+    let lower = exe_name.to_ascii_lowercase();
+    EXCLUDED_CORE_WINDOW_EXES.contains(&lower.as_str())
+}
+
+fn query_hwnd_exe_name_lower(hwnd: HWND) -> Option<String> {
+    let mut pid: u32 = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 {
+        return None;
+    }
+    let proc_handle =
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            proc_handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .is_ok();
+    let _ = unsafe { CloseHandle(proc_handle) };
+    if !ok || len == 0 {
+        return None;
+    }
+    let full = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
+    let file = full
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(&full)
+        .to_ascii_lowercase();
+    if file.is_empty() { None } else { Some(file) }
 }
 
 fn rect_covers_monitor(window_rect: RECT, monitor_rect: RECT) -> bool {
@@ -431,7 +528,8 @@ mod tests {
     use windows::Win32::Foundation::RECT;
 
     use super::{
-        WindowOcclusion, classify_window_occlusion, is_excluded_shell_class, rect_covers_monitor,
+        WindowOcclusion, classify_window_occlusion, is_excluded_core_window_exe,
+        is_excluded_shell_class, is_transient_shell_flyout_class, rect_covers_monitor,
         rect_overlaps_compact_notch,
     };
 
@@ -441,6 +539,18 @@ mod tests {
         assert!(is_excluded_shell_class("WorkerW"));
         assert!(is_excluded_shell_class("Shell_TrayWnd"));
         assert!(is_excluded_shell_class("Shell_SecondaryTrayWnd"));
+        assert!(is_excluded_shell_class("ControlCenterWindow"));
+        assert!(is_excluded_shell_class("TopLevelWindowForOverflowXamlIsland"));
+        assert!(is_excluded_shell_class("NotifyIconOverflowWindow"));
+        assert!(is_transient_shell_flyout_class("ControlCenterWindow"));
+        assert!(is_transient_shell_flyout_class("TopLevelWindowForOverflowXamlIsland"));
+        assert!(is_transient_shell_flyout_class("NotifyIconOverflowWindow"));
+        assert!(is_transient_shell_flyout_class("Shell_TrayWnd"));
+        assert!(is_transient_shell_flyout_class("Shell_SecondaryTrayWnd"));
+        assert!(!is_transient_shell_flyout_class("Progman"));
+        assert!(is_excluded_core_window_exe("ShellExperienceHost.exe"));
+        assert!(is_excluded_core_window_exe("StartMenuExperienceHost.exe"));
+        assert!(!is_excluded_core_window_exe("chrome.exe"));
         assert!(!is_excluded_shell_class("Chrome_WidgetWin_1"));
     }
 

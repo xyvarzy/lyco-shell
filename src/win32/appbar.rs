@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -56,6 +57,7 @@ impl From<VisibilityMode> for DockVisibilityMode {
 pub struct AppBarGuard {
     hwnd: HWND,
     registered: bool,
+    last_applied_rc: Cell<Option<RECT>>,
 }
 
 impl AppBarGuard {
@@ -64,6 +66,7 @@ impl AppBarGuard {
         Self {
             hwnd: HWND::default(),
             registered: false,
+            last_applied_rc: Cell::new(None),
         }
     }
 
@@ -74,7 +77,8 @@ impl AppBarGuard {
 
     /// Registers `hwnd` as a bottom-edge AppBar (`ABM_NEW`), negotiates bounds (`ABM_QUERYPOS`),
     /// and reserves `height_px` at the bottom of `monitor_rect` (`ABM_SETPOS` with `uEdge = ABE_BOTTOM`).
-    /// Returns `true` if registration succeeded.
+    /// Idempotent when already registered on `hwnd` so re-applying `AlwaysVisible` never bounces
+    /// `ABM_REMOVE` + `ABM_SETPOS` or shifts desktop windows unnecessarily.
     pub fn register(
         &mut self,
         hwnd: HWND,
@@ -84,6 +88,10 @@ impl AppBarGuard {
     ) -> bool {
         if hwnd.is_invalid() || height_px <= 0 {
             return false;
+        }
+        if self.registered && self.hwnd == hwnd {
+            let _ = self.update_pos(monitor_rect, height_px);
+            return true;
         }
         if self.registered {
             self.unregister();
@@ -104,31 +112,57 @@ impl AppBarGuard {
 
         self.hwnd = hwnd;
         self.registered = true;
+        self.last_applied_rc.set(None);
         let _ = self.update_pos(monitor_rect, height_px);
         true
     }
 
     /// Re-negotiates and applies the bottom-edge AppBar rectangle (`ABM_QUERYPOS` + `ABM_SETPOS`)
     /// in response to `ABN_POSCHANGED`, DPI changes, or monitor resolution updates.
+    ///
+    /// Uses `compute_appbar_rect` so the reserved band only covers the visual dock pill + margin
+    /// (`monitor_rect.bottom - height_px .. monitor_rect.bottom`) and never stacks on top of a
+    /// hidden native Windows Taskbar (`Shell_TrayWnd` / `Shell_SecondaryTrayWnd`).
+    /// Skips `ABM_SETPOS` when the negotiated reservation rectangle has not changed.
     pub fn update_pos(&self, monitor_rect: RECT, height_px: i32) -> Option<RECT> {
         if !self.registered || self.hwnd.is_invalid() || height_px <= 0 {
             return None;
         }
 
+        let clamped_h = height_px.clamp(1, (monitor_rect.bottom - monitor_rect.top).max(1));
+        let desired_top = (monitor_rect.bottom - clamped_h).max(monitor_rect.top);
         let mut abd = APPBARDATA {
             cbSize: size_of::<APPBARDATA>() as u32,
             hWnd: self.hwnd,
             uEdge: ABE_BOTTOM,
-            rc: monitor_rect,
+            rc: RECT {
+                left: monitor_rect.left,
+                top: desired_top,
+                right: monitor_rect.right,
+                bottom: monitor_rect.bottom,
+            },
             ..Default::default()
         };
 
         // SAFETY: `abd` is valid stack storage with `cbSize`, `hWnd`, `uEdge`, and `rc` populated.
         unsafe {
             let _ = SHAppBarMessage(ABM_QUERYPOS, &mut abd);
-            // Compute reserved height upward from `bottom` after `ABM_QUERYPOS`.
-            abd.rc.top = abd.rc.bottom - height_px;
-            let _ = SHAppBarMessage(ABM_SETPOS, &mut abd);
+            abd.rc = compute_appbar_rect(monitor_rect, abd.rc, clamped_h);
+            let prev = self.last_applied_rc.get();
+            let unchanged = prev.is_some_and(|p| {
+                p.left == abd.rc.left
+                    && p.top == abd.rc.top
+                    && p.right == abd.rc.right
+                    && p.bottom == abd.rc.bottom
+            });
+            let is_empty = abd.rc.top >= abd.rc.bottom;
+            let had_non_empty = prev.is_some_and(|p| p.top < p.bottom);
+            if !unchanged && (!is_empty || had_non_empty) {
+                let _ = SHAppBarMessage(ABM_SETPOS, &mut abd);
+                self.last_applied_rc.set(Some(abd.rc));
+            } else if prev.is_none() && is_empty {
+                self.last_applied_rc.set(Some(abd.rc));
+            }
         }
 
         Some(abd.rc)
@@ -140,6 +174,7 @@ impl AppBarGuard {
             return;
         }
         self.registered = false;
+        self.last_applied_rc.set(None);
         let hwnd = std::mem::take(&mut self.hwnd);
         if hwnd.is_invalid() {
             return;
@@ -163,6 +198,34 @@ impl Drop for AppBarGuard {
     }
 }
 
+/// Computes the exact bottom-edge AppBar reservation rectangle from:
+/// - `monitor_rect`: full physical bounds (`MONITORINFO::rcMonitor`) of the target monitor,
+/// - `queried_rect`: rectangle returned by `SHAppBarMessage(ABM_QUERYPOS, ...)`,
+/// - `height_px`: desired total bottom reservation height in physical pixels (already scaled
+///   once by the target monitor's `dpi_scale`, e.g. `pill_height + margin * 2`).
+///
+/// Never stacks another `height_px` on top of an already-reserved hidden system taskbar
+/// (`Shell_TrayWnd` / `Shell_SecondaryTrayWnd`): if `queried_rect.bottom` is already at or above
+/// `monitor_rect.bottom - height_px`, returns a zero-height rect so the work area is not carved
+/// out twice. Otherwise reserves only `[monitor_rect.bottom - height_px, queried_rect.bottom]`.
+pub fn compute_appbar_rect(monitor_rect: RECT, queried_rect: RECT, height_px: i32) -> RECT {
+    let mon_h = (monitor_rect.bottom - monitor_rect.top).max(0);
+    let clamped_h = height_px.clamp(0, mon_h);
+    let desired_top = (monitor_rect.bottom - clamped_h).max(monitor_rect.top);
+    let bottom = queried_rect
+        .bottom
+        .clamp(monitor_rect.top, monitor_rect.bottom);
+    let top = desired_top.min(bottom);
+    let left = queried_rect.left.max(monitor_rect.left);
+    let right = queried_rect.right.min(monitor_rect.right).max(left);
+    RECT {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
 /// Returns `true` if `hwnd` is a visible, non-desktop window on `monitor_rect` that is either
 /// maximized (`IsZoomed`) or completely covers `monitor_rect` (fullscreen).
 /// Always ignores `self_hwnd`, invalid/hidden/minimized windows, and Windows shell desktop classes.
@@ -180,7 +243,9 @@ pub fn is_window_maximized_or_fullscreen(
         return false;
     }
 
-    if is_ignored_desktop_or_tray_class(hwnd) {
+    if is_ignored_desktop_or_tray_class(hwnd)
+        || crate::win32::dock::is_start_menu_or_search_window(hwnd)
+    {
         return false;
     }
 
@@ -295,7 +360,9 @@ pub fn is_window_overlapping_dock(
         return false;
     }
 
-    if is_ignored_desktop_or_tray_class(hwnd) {
+    if is_ignored_desktop_or_tray_class(hwnd)
+        || crate::win32::dock::is_start_menu_or_search_window(hwnd)
+    {
         return false;
     }
 
@@ -495,5 +562,73 @@ mod tests {
             },
             dock
         ));
+    }
+
+    #[test]
+    fn compute_appbar_rect_does_not_stack_above_hidden_native_taskbar() {
+        let mon = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        // Case 1: Native Windows Taskbar is hidden via SW_HIDE but still reserves 48px (1032..1080).
+        // Dock Small wants 52px total (1028..1080) -> AppBar only reserves the 4px delta (1028..1032).
+        let queried_with_taskbar = RECT {
+            left: 0,
+            top: 1028,
+            right: 1920,
+            bottom: 1032,
+        };
+        let rc = compute_appbar_rect(mon, queried_with_taskbar, 52);
+        assert_eq!(rc.left, 0);
+        assert_eq!(rc.right, 1920);
+        assert_eq!(rc.top, 1028);
+        assert_eq!(rc.bottom, 1032);
+
+        // Case 2: Native Windows Taskbar is auto-hide (reserves 0px -> bottom stays 1080).
+        // AppBar reserves the full 52px (1028..1080).
+        let queried_no_taskbar = RECT {
+            left: 0,
+            top: 1028,
+            right: 1920,
+            bottom: 1080,
+        };
+        let rc2 = compute_appbar_rect(mon, queried_no_taskbar, 52);
+        assert_eq!(rc2.top, 1028);
+        assert_eq!(rc2.bottom, 1080);
+
+        // Case 3: Native Taskbar already reserves >= dock height (e.g. 60px -> bottom = 1020).
+        // AppBar returns zero-height rect so it never carves out extra work area.
+        let queried_tall_taskbar = RECT {
+            left: 0,
+            top: 1020,
+            right: 1920,
+            bottom: 1020,
+        };
+        let rc3 = compute_appbar_rect(mon, queried_tall_taskbar, 52);
+        assert_eq!(rc3.top, 1020);
+        assert_eq!(rc3.bottom, 1020);
+    }
+
+    #[test]
+    fn compute_appbar_rect_handles_negative_offset_secondary_monitor() {
+        let sec_mon = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        let queried = RECT {
+            left: -1920,
+            top: 1028,
+            right: 0,
+            bottom: 1080,
+        };
+        let rc = compute_appbar_rect(sec_mon, queried, 52);
+        assert_eq!(rc.left, -1920);
+        assert_eq!(rc.right, 0);
+        assert_eq!(rc.top, 1028);
+        assert_eq!(rc.bottom, 1080);
     }
 }

@@ -2321,14 +2321,17 @@ pub fn restore_all_staged_windows() -> usize {
 }
 
 /// Installs a one-time process panic hook that restores all staged windows and the native
-/// Windows Taskbar as a last-resort safety net before delegating to the previous panic hook.
+/// Windows Taskbar as a last-resort safety net on uncaught panics before delegating to the
+/// previous panic hook. Caught/recoverable FFI panics skip tray & taskbar teardown.
 fn install_cleanup_panic_hook() {
     INSTALL_PANIC_HOOK_ONCE.call_once(|| {
         let prev_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |panic_info| {
-            let _ = restore_all_staged_windows();
-            dock::emergency_restore_windows_taskbar();
-            tray::emergency_remove_tray_icon();
+            if !win32::is_inside_caught_ffi() {
+                let _ = restore_all_staged_windows();
+                dock::emergency_restore_windows_taskbar();
+                tray::emergency_remove_tray_icon();
+            }
             prev_hook(panic_info);
         }));
     });
@@ -3041,9 +3044,7 @@ impl ShellApp {
         self.hotzone_dwell_since = None;
         self.hover_leave_since = None;
 
-        let monitor_rect = OverlayPlacement::for_primary_work_area()
-            .map(|p| p.monitor_rect)
-            .unwrap_or_else(|_| self.window.placement().monitor_rect);
+        let monitor_rect = self.dock.primary_monitor_rect();
 
         if mode == VisibilityMode::AlwaysVisible && self.dock.is_dock_enabled() {
             let appbar_h = self.dock.appbar_height_px();
@@ -3152,8 +3153,10 @@ impl ShellApp {
     /// Evaluates whether the bottom-edge dock should currently be visible according to
     /// `visibility_mode`, `fullscreen_active`, foreground window state, and cursor dwell/leave timers.
     fn update_dock_visibility(&mut self) {
-        let mon = self.window.placement().monitor_rect;
+        let mon = self.dock.primary_monitor_rect();
         let fg_hwnd = unsafe { GetForegroundWindow() };
+        let primary_fs = self.dock.is_primary_monitor_fullscreen();
+        self.fullscreen_active = primary_fs;
         let dock_rect = self.dock.pill_screen_rect();
         let is_max = if self.visibility_mode == VisibilityMode::AutoHideOnMaximize {
             any_window_overlapping_dock(self.window.hwnd(), self.dock.hwnd(), dock_rect, mon)
@@ -3171,7 +3174,14 @@ impl ShellApp {
         });
         let now = Instant::now();
 
-        let next_show = if self.fullscreen_active {
+        let start_menu_open = self.dock.refresh_and_is_start_menu_open();
+        let next_show = if start_menu_open {
+            // Force-reveal the dock whenever Windows Start Menu / Search is open (never toggle
+            // or auto-hide it while Start Menu is active, even over fullscreen/maximized apps).
+            self.hotzone_dwell_since = None;
+            self.hover_leave_since = None;
+            true
+        } else if self.fullscreen_active {
             self.hotzone_dwell_since = None;
             self.hover_leave_since = None;
             false
@@ -3604,7 +3614,8 @@ impl ShellApp {
                     .set_switcher_scrim_enabled(self.dock.switcher_scrim_enabled());
                 match dock_action {
                     DockAction::OpenStartMenu => {
-                        dock::open_windows_start_menu();
+                        self.dock.notify_start_menu_triggered();
+                        dock::open_windows_start_menu_from(self.dock.active_hwnd());
                     }
                     DockAction::ClickApp(target_hwnd) => {
                         self.on_dock_app_clicked(target_hwnd, last_frame_time)?;
@@ -3649,9 +3660,7 @@ impl ShellApp {
                             if self.visibility_mode == VisibilityMode::AlwaysVisible
                                 && self.dock.is_dock_enabled()
                             {
-                                let mon_rect = OverlayPlacement::for_primary_work_area()
-                                    .map(|p| p.monitor_rect)
-                                    .unwrap_or_else(|_| self.window.placement().monitor_rect);
+                                let mon_rect = self.dock.primary_monitor_rect();
                                 let _ = self
                                     .appbar_guard
                                     .update_pos(mon_rect, self.dock.appbar_height_px());
@@ -3662,6 +3671,24 @@ impl ShellApp {
                             self.update_strip_safe_bottom_margin();
                             self.update_dock_visibility();
                         }
+                    }
+                    DockAction::DisplayChanged => {
+                        if self.visibility_mode == VisibilityMode::AlwaysVisible
+                            && self.dock.is_dock_enabled()
+                        {
+                            let mon_rect = self.dock.primary_monitor_rect();
+                            let _ = self.appbar_guard.register(
+                                self.window.hwnd(),
+                                WM_APPBAR_CALLBACK,
+                                mon_rect,
+                                self.dock.appbar_height_px(),
+                            );
+                        }
+                        if self.controller.state() == OverlayState::Hidden {
+                            let _ = self.sync_work_area_while_hidden();
+                        }
+                        self.update_strip_safe_bottom_margin();
+                        self.update_dock_visibility();
                     }
                     DockAction::ConfigRequestQuit => {
                         tracing::info!(
@@ -3704,9 +3731,7 @@ impl ShellApp {
             PumpEvent::AppBar(appbar_event) => match appbar_event {
                 AppBarEvent::PosChanged => {
                     if self.visibility_mode == VisibilityMode::AlwaysVisible {
-                        let mon_rect = OverlayPlacement::for_primary_work_area()
-                            .map(|p| p.monitor_rect)
-                            .unwrap_or_else(|_| self.window.placement().monitor_rect);
+                        let mon_rect = self.dock.primary_monitor_rect();
                         let _ = self
                             .appbar_guard
                             .update_pos(mon_rect, self.dock.appbar_height_px());
@@ -3722,7 +3747,8 @@ impl ShellApp {
                         // Ignore false `ABN_FULLSCREENAPP(1)` fired by Windows Shell when
                         // `lyco-shell`'s own Alt+Tab overlay is shown so the Dock stays visible.
                     } else {
-                        self.fullscreen_active = is_fs;
+                        self.fullscreen_active =
+                            is_fs && self.dock.is_primary_monitor_fullscreen();
                         self.update_dock_visibility();
                     }
                 }

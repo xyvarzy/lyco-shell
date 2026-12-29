@@ -12,6 +12,7 @@ import type {
   CompactDateFormat,
   ConfigPayload,
   LycoduckMode,
+  NotchMonitorMode,
   LycoPalette,
   ModuleStatusPayload,
   NotchLanguage,
@@ -113,6 +114,12 @@ export function NotchPage({
       : "dark";
   const currentPalette: LycoPalette = notch.lycoPalet ?? "default";
   const currentLycoduckMode: LycoduckMode = notch.lycoduckMode ?? "auto";
+  const currentMonitorMode: NotchMonitorMode =
+    notch.monitorMode === "all_monitors" ? "all_monitors" : "primary_follow_hover";
+  const monitorModeOptions: readonly { value: NotchMonitorMode; label: string }[] = [
+    { value: "primary_follow_hover", label: n.monitorModePrimaryFollowHover },
+    { value: "all_monitors", label: n.monitorModeAll },
+  ];
   const homeAnimationEnabled = notch.homeAnimationEnabled ?? true;
   const homeAnimationLabelId = useId();
   const currentNotchLanguage: NotchLanguage =
@@ -298,6 +305,33 @@ export function NotchPage({
               disabled={!notchEnabled}
               onChange={(next) => onUpdate({ notch: { floatingPill: next } })}
             />
+          </div>
+
+          <div
+            className={[
+              "flex items-center justify-between gap-6 py-3.5",
+              !notchEnabled ? "opacity-50" : "",
+            ].join(" ")}
+          >
+            <div className="min-w-0 flex-1">
+              <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                {n.monitorMode}
+              </div>
+              <p className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
+                {currentMonitorMode === "all_monitors"
+                  ? n.monitorModeAllDesc
+                  : n.monitorModePrimaryFollowHoverDesc}
+              </p>
+            </div>
+            <div className="shrink-0">
+              <SegmentedControl
+                ariaLabel={n.monitorModeAria}
+                options={monitorModeOptions}
+                value={currentMonitorMode}
+                disabled={!notchEnabled}
+                onChange={(next) => onUpdate({ notch: { monitorMode: next } })}
+              />
+            </div>
           </div>
 
           <div

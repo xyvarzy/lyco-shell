@@ -194,6 +194,12 @@ export interface LocalizedStrings {
     homeNickname: string;
     homeNicknameDesc: string;
     homeNicknamePlaceholder: string;
+    monitorMode: string;
+    monitorModeAria: string;
+    monitorModePrimaryFollowHover: string;
+    monitorModePrimaryFollowHoverDesc: string;
+    monitorModeAll: string;
+    monitorModeAllDesc: string;
     lycoduckMode: string;
     lycoduckModeDesc: string;
     lycoduckModeAria: string;
@@ -484,6 +490,13 @@ const EN: LocalizedStrings = {
     homeNickname: "Home Nickname",
     homeNicknameDesc: "Optional name shown in the Home greeting (max 10 characters).",
     homeNicknamePlaceholder: "Optional (max 10 chars)",
+    monitorMode: "Monitor",
+    monitorModeAria: "Notch monitor mode",
+    monitorModePrimaryFollowHover: "Primary + follow hover",
+    monitorModePrimaryFollowHoverDesc:
+      "Shows on the primary monitor and moves to a secondary monitor when the cursor hovers its top edge, unless you are typing in the notch.",
+    monitorModeAll: "All monitors",
+    monitorModeAllDesc: "Shows a notch on every detected monitor.",
     lycoduckMode: "Lycoduck Mode",
     lycoduckModeDesc: "Choose automatic time-based animation or preview a specific Home mood.",
     lycoduckModeAria: "Lycoduck Mode",
@@ -772,6 +785,13 @@ const ID: LocalizedStrings = {
     homeNickname: "Nama Panggilan Home",
     homeNicknameDesc: "Nama opsional yang tampil di sapaan Home (maks. 10 karakter).",
     homeNicknamePlaceholder: "Opsional (maks. 10 karakter)",
+    monitorMode: "Monitor",
+    monitorModeAria: "Mode monitor notch",
+    monitorModePrimaryFollowHover: "Utama + ikuti hover",
+    monitorModePrimaryFollowHoverDesc:
+      "Tampil di monitor utama dan berpindah ke monitor sekunder saat kursor berada di tepi atasnya, kecuali saat kamu sedang mengetik di notch.",
+    monitorModeAll: "Semua monitor",
+    monitorModeAllDesc: "Menampilkan notch di setiap monitor yang terdeteksi.",
     lycoduckMode: "Mode Lycoduck",
     lycoduckModeDesc: "Pilih animasi otomatis sesuai waktu atau pratinjau suasana Home tertentu.",
     lycoduckModeAria: "Mode Lycoduck",
