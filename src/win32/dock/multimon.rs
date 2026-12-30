@@ -6,7 +6,7 @@
 //!   `WM_NCHITTEST`, `ScreenToClient` click-through toggling, and mouse button client coordinates
 //!   always agree 1-to-1 on every monitor, negative coordinate offset, and mixed-DPI setup.
 //! * Manages full interactive secondary dock windows (`SecondaryDock`) synchronized with the
-//!   primary dock's apps, theme, size, magnification, bouncy tray drawer, clock, and visibility mode.
+//!   primary dock's apps, theme, size, magnification, shortcuts, and visibility mode.
 
 use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -524,7 +524,7 @@ impl SecondaryDock {
         let pill = self.layout.pill_rect;
         let bottom_limit = (DOCK_WINDOW_HEIGHT_PX as f32).max(pill.bottom);
         // +4 DIP lead-in margin ensures `WS_EX_TRANSPARENT` clears immediately as the pointer
-        // enters any edge (including the right-hand chevron / tray / notification bell).
+        // enters any edge (including the right-hand shortcuts).
         let inside_pill = pill.right > pill.left
             && cx >= pill.left - 4.0
             && cx <= pill.right + 4.0
