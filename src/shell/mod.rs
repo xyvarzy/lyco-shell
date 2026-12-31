@@ -3626,12 +3626,6 @@ impl ShellApp {
                     DockAction::OpenHiddenIcons => {
                         system_status::open_windows_hidden_icons_tray();
                     }
-                    DockAction::OpenQuickSettings => {
-                        system_status::open_windows_quick_settings();
-                    }
-                    DockAction::OpenNotificationCenter => {
-                        system_status::open_windows_notification_center();
-                    }
                     DockAction::ToggleStageManager => {
                         self.toggle_stage_manager();
                     }

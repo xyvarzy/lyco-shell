@@ -12,8 +12,8 @@ use std::sync::mpsc::{Receiver, SyncSender};
 use std::time::Instant;
 
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, GlobalFree, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT,
-    TRUE, WPARAM,
+    CloseHandle, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, GetLastError,
+    GlobalFree, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, S_OK, TRUE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, CreateRectRgn, CreateRoundRectRgn, DeleteObject, EnumDisplayMonitors,
@@ -22,14 +22,17 @@ use windows::Win32::Graphics::Gdi::{
     SetWindowRgn, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
+};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT};
 use windows::Win32::System::Com::{FORMATETC, IDataObject, STGMEDIUM, TYMED_HGLOBAL};
 use windows::Win32::System::Ole::{
-    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropTarget,
-    IDropTarget_Impl, OleInitialize, OleUninitialize, RegisterDragDrop, ReleaseStgMedium,
-    RevokeDragDrop,
+    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE, DoDragDrop,
+    IDropSource, IDropSource_Impl, IDropTarget, IDropTarget_Impl, OleInitialize, OleUninitialize,
+    RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
 };
+use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -41,16 +44,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey,
     VIRTUAL_KEY, VK_A, VK_BACK, VK_C, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
     VK_LBUTTON, VK_LEFT, VK_MENU, VK_N, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
-    VK_UP, VK_V, VK_VOLUME_DOWN, VK_VOLUME_UP, VK_X, VK_Y, VK_Z,
+    VK_TAB, VK_UP, VK_V, VK_VOLUME_DOWN, VK_VOLUME_UP, VK_X, VK_Y, VK_Z,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
     EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
-    FindWindowW, GWLP_USERDATA, GetCursorPos, GetShellWindow, GetWindowLongPtrW, GetWindowRect,
+    FindWindowW, GWLP_USERDATA, GetCursorPos, GetForegroundWindow, GetShellWindow,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
     GetWindowThreadProcessId, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IsWindow,
     IsWindowVisible, KillTimer, LoadCursorW, MA_ACTIVATE, MA_NOACTIVATE, MONITORINFOF_PRIMARY,
     MSGFLT_ALLOW, OBJID_WINDOW, PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC,
-    PBT_APMRESUMESUSPEND, PostMessageW, RegisterClassExW, RegisterWindowMessageW, SW_HIDE,
+    PBT_APMRESUMESUSPEND, PostMessageW, RegisterClassExW, RegisterWindowMessageW, SM_CXDRAG,
+    SM_CYDRAG, SW_HIDE,
     SW_SHOWNORMAL, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WA_INACTIVE, WHEEL_DELTA,
     WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_COPYDATA,
@@ -60,7 +65,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::Win32::UI::Shell::{
-    DROPFILES, DragAcceptFiles, DragFinish, DragQueryFileW, HDROP, ShellExecuteW,
+    BHID_DataObject, DROPFILES, DragAcceptFiles, DragFinish, DragQueryFileW, HDROP, IShellItem,
+    SHCreateItemFromParsingName, ShellExecuteW,
 };
 use windows::core::{BOOL, Error, HRESULT, Interface, PCWSTR, Ref, implement, w};
 use windows::Win32::UI::WindowsAndMessaging::SWP_NOREDRAW;
@@ -79,6 +85,9 @@ use windows::Win32::System::WinRT::{
 
 use crate::config::SpotlightConfig;
 use crate::notch::activity::{ActivityRange, ActivitySnapshot, WM_APP_NOTCH_ACTIVITY_EVENT};
+use crate::notch::quick_control::{
+    QuickControlReceiver, QuickControlRequester, QuickControlSnapshot, WM_APP_NOTCH_QC_EVENT,
+};
 use crate::notch::sysmon::{SysMonRequester, SysMonSnapshot, WM_APP_NOTCH_SYSMON_EVENT};
 use crate::notch::chat::{
     ChatHit, ChatOutcome, ChatRequest, ChatRequester, ChatTurnPayload, ChatUpdate,
@@ -107,13 +116,18 @@ use crate::notch::providers::power::read_low_battery_threshold_pct;
 use crate::notch::providers::{
     MediaCommand, NotchEvent, WM_APP_NOTCH_EVENT, read_battery_snapshot,
 };
-use crate::notch::renderer::{NotchRenderer, WM_APP_NOTCH_LYCODUCK_READY};
+use crate::notch::renderer::{
+    NotchRenderer, WM_APP_NOTCH_CLIP_THUMB_READY, WM_APP_NOTCH_LYCODUCK_READY,
+};
 use crate::notch::state::{
-    AskGeminiLayout, ClipboardPaneLayout, HiddenBehavior, HomeCardHit, HomePaneLayout,
+    AskGeminiLayout, ClipboardPaneLayout,
+    HiddenBehavior, HomeCardHit, HomePaneLayout, HomeSliderKind,
+    HomeSubView, HomeSubViewLayout,
     LyricsSplitLayout, MediaButton,
     NotchMode, NotchSlide, NotchState, NotepadPaneLayout, PEEK_HEIGHT_DIP, PEEK_HIT_HEIGHT_DIP, PEEK_OPACITY,
     PEEK_WIDTH_DIP, PillRect, ScreenTimeHit, ScreenTimePaneLayout, SlideNavHit, SlideNavLayout,
-    TasksHit, TasksPaneLayout, TimerHit, TimerPaneLayout, TranslatePaneLayout, UrgencyPeekHit, UrgencyPeekLayout, canvas_logical_size,
+    TasksHit, TasksPaneLayout, TimerHit, TimerPaneLayout, TranslatePaneLayout, UrgencyPeekHit, UrgencyPeekLayout,
+    WifiContextMenuState, canvas_logical_size,
     format_local_clock_hhmm, resolve_occlusion_hidden_behavior, ui_scale,
 };
 use crate::notch::tasks::{format_ymd, shift_month};
@@ -902,6 +916,9 @@ const TRANSLATE_CARET_TIMER_ID: usize = 9102;
 const TRANSLATE_CARET_BLINK_MS: u32 = 530;
 const CHAT_CARET_TIMER_ID: usize = 9103;
 const CHAT_CARET_BLINK_MS: u32 = 530;
+const HOME_WIFI_CARET_TIMER_ID: usize = 9104;
+const HOME_WIFI_CARET_BLINK_MS: u32 = 530;
+const WIFI_PASSWORD_MAX_CHARS: usize = 63;
 
 struct NotchWindowInner {
     config: NotchConfig,
@@ -951,6 +968,11 @@ struct NotchWindowInner {
     sysmon_rx: Option<Receiver<SysMonSnapshot>>,
     sysmon_req: Option<SysMonRequester>,
     sysmon_polling_active: bool,
+    qc_rx: Option<QuickControlReceiver>,
+    qc_req: Option<QuickControlRequester>,
+    pending_qc_snapshot: Option<QuickControlSnapshot>,
+    home_wifi_caret_timer_active: bool,
+    home_subview_owns_focus: bool,
     startup_peek_evaluated: bool,
     last_urgency_tick: Instant,
     /// **Effective layout scale** (`raw_dpi_scale * UI_SCALE`). Both `renderer.render` and every
@@ -967,6 +989,11 @@ struct NotchWindowInner {
     tracking_mouse: bool,
     last_tick: Instant,
     drop_target_registered: bool,
+    /// Pending File Shelf drag-out candidate `(item_index, down_client_x, down_client_y)` awaiting
+    /// either `SM_CXDRAG`/`SM_CYDRAG` threshold (`DoDragDrop`) or `WM_LBUTTONUP` (click-to-copy).
+    file_shelf_drag_candidate: Option<(usize, i32, i32)>,
+    /// Last observed Win32 clipboard sequence number so unchanged polls stay O(1).
+    last_clipboard_seq: u32,
     /// Shared GPU context, kept so render-only mirror windows can create their own renderers.
     gpu: Rc<SharedGpuContext>,
     /// Render-only replicas on the other monitors (`monitor_mode = "all_monitors"`).
@@ -985,6 +1012,59 @@ pub struct NotchWindow {
     inner: Rc<RefCell<NotchWindowInner>>,
     destroyed: bool,
     ole_initialized: bool,
+}
+
+#[implement(IDropSource, Agile = false)]
+struct FileShelfDropSource;
+
+impl IDropSource_Impl for FileShelfDropSource_Impl {
+    fn QueryContinueDrag(
+        &self,
+        fescapepressed: windows::core::BOOL,
+        grfkeystate: MODIFIERKEYS_FLAGS,
+    ) -> windows::core::HRESULT {
+        if fescapepressed.as_bool() {
+            return DRAGDROP_S_CANCEL;
+        }
+        if (grfkeystate.0 & MK_LBUTTON.0) == 0 {
+            return DRAGDROP_S_DROP;
+        }
+        S_OK
+    }
+
+    fn GiveFeedback(&self, _dweffect: DROPEFFECT) -> windows::core::HRESULT {
+        DRAGDROP_S_USEDEFAULTCURSORS
+    }
+}
+
+/// Starts a native Win32 OLE drag-out (`DoDragDrop`) for a File Shelf file/image using the Shell's
+/// `IShellItem -> BHID_DataObject` handler so Explorer, browsers, and chat apps accept the drop.
+fn start_file_shelf_drag_out(path: &std::path::Path) -> Result<(), &'static str> {
+    if !path.exists() {
+        return Err("File is missing");
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let shell_item: IShellItem =
+        unsafe { SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None) }
+            .map_err(|_| "Could not prepare file for drag")?;
+    let data_obj: IDataObject = unsafe { shell_item.BindToHandler(None, &BHID_DataObject) }
+        .map_err(|_| "Could not bind drag data object")?;
+    let drop_source: IDropSource = FileShelfDropSource.into();
+    let mut effect = DROPEFFECT_NONE;
+    let hr = unsafe {
+        DoDragDrop(
+            &data_obj,
+            &drop_source,
+            DROPEFFECT_COPY | DROPEFFECT_LINK,
+            &mut effect,
+        )
+    };
+    if hr == DRAGDROP_S_DROP || hr == DRAGDROP_S_CANCEL || hr.is_ok() {
+        Ok(())
+    } else {
+        tracing::debug!(?hr, path = %path.display(), "DoDragDrop returned non-ok");
+        Err("Drag-out was blocked")
+    }
 }
 
 #[implement(IDropTarget, Agile = false)]
@@ -1493,12 +1573,22 @@ fn restore_file_drag_ui(hwnd: HWND, inner: &mut NotchWindowInner) {
 
 fn add_dropped_paths_to_shelf(hwnd: HWND, paths: Vec<PathBuf>) {
     let _ = with_window_inner(hwnd, |rc| {
-        let Ok(mut inner) = rc.try_borrow_mut() else {
+        let Ok(mut inner_guard) = rc.try_borrow_mut() else {
             return;
         };
+        let inner = &mut *inner_guard;
+        let was_empty = inner.state.file_shelf.is_empty();
         let mut added = false;
         for path in paths {
             added |= inner.state.push_file_shelf_path(path);
+        }
+        if added {
+            inner.renderer.sync_clip_thumbnails(&inner.state.file_shelf);
+            if was_empty && inner.state.active_slide == NotchSlide::Clipboard {
+                inner.state.set_mode(NotchMode::MediaExpanded, &inner.config);
+                sync_inner_window_region(hwnd, inner);
+                sync_anim_timer(hwnd, inner);
+            }
         }
         inner.state.file_shelf_feedback = Some((
             if added {
@@ -1516,9 +1606,9 @@ fn add_dropped_paths_to_shelf(hwnd: HWND, paths: Vec<PathBuf>) {
         inner.state.drag_drop_hold_until = Some(
             Instant::now() + std::time::Duration::from_millis(1600),
         );
-        stop_auto_collapse_timer(hwnd, &mut inner);
+        stop_auto_collapse_timer(hwnd, inner);
         if inner.timer_interval_ms.is_none() {
-            let hide = render_now_or_fault(hwnd, &mut inner);
+            let hide = render_now_or_fault(hwnd, inner);
             if hide {
                 let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
             }
@@ -1748,6 +1838,11 @@ impl NotchWindow {
             sysmon_rx: None,
             sysmon_req: None,
             sysmon_polling_active: false,
+            qc_rx: None,
+            qc_req: None,
+            pending_qc_snapshot: None,
+            home_wifi_caret_timer_active: false,
+            home_subview_owns_focus: false,
             startup_peek_evaluated: false,
             last_urgency_tick: Instant::now(),
             dpi_scale: ui_scale(mon.dpi_scale),
@@ -1759,6 +1854,8 @@ impl NotchWindow {
             tracking_mouse: false,
             last_tick: Instant::now(),
             drop_target_registered: false,
+            file_shelf_drag_candidate: None,
+            last_clipboard_seq: 0,
             gpu,
             mirrors: Vec::new(),
             follow_dwell: None,
@@ -1974,6 +2071,18 @@ impl NotchWindow {
             inner.sysmon_req = Some(sysmon_req);
             inner.sysmon_polling_active = false;
             sync_sysmon_polling(&mut inner);
+        }
+    }
+
+    /// Connects the non-blocking Notch Home Quick Control worker channels.
+    pub fn attach_quick_control_channels(
+        &mut self,
+        qc_rx: QuickControlReceiver,
+        qc_req: QuickControlRequester,
+    ) {
+        if let Ok(mut inner) = self.inner.try_borrow_mut() {
+            inner.qc_rx = Some(qc_rx);
+            inner.qc_req = Some(qc_req);
         }
     }
 
@@ -2354,7 +2463,35 @@ fn arm_lycoduck_evict_timer(hwnd: HWND, inner: &mut NotchWindowInner) {
     }
 }
 
+fn sync_home_subview_focus(hwnd: HWND, inner: &mut NotchWindowInner) {
+    let available = inner.config.enabled && !inner.state.faulted && !inner.state.overview_active;
+    let wants_focus = available && inner.state.is_home_subview_open();
+    if wants_focus && !inner.home_subview_owns_focus {
+        inner.home_subview_owns_focus = true;
+        stop_auto_collapse_timer(hwnd, inner);
+        stop_shortcut_auto_close_timer(hwnd, inner);
+        let _ = unsafe { KillTimer(Some(hwnd), SHRINK_GRACE_TIMER_ID) };
+        inner.state.shrink_leave_grace_until = None;
+        inner.focus_manager.enter_active_mode();
+    } else if !wants_focus && inner.home_subview_owns_focus {
+        inner.home_subview_owns_focus = false;
+        release_home_slider_capture(inner);
+        inner.state.home_dragging_slider = None;
+        inner.state.home_audio_drag = None;
+        inner.state.wifi_password_focused = false;
+        stop_home_wifi_caret_timer(hwnd, inner);
+        // Spotlight or Ask Gemini may already have taken ownership of this activation.
+        if !matches!(
+            inner.state.mode,
+            NotchMode::Spotlight | NotchMode::AskGemini
+        ) {
+            inner.focus_manager.exit_active_mode(available);
+        }
+    }
+}
+
 fn sync_anim_timer(hwnd: HWND, inner: &mut NotchWindowInner) {
+    sync_home_subview_focus(hwnd, inner);
     sync_dynamic_notch_hotkeys(hwnd, inner);
     sync_sysmon_polling(inner);
     if inner.state.is_home_visible() {
@@ -2605,6 +2742,10 @@ fn stop_peek_reveal_timer(hwnd: HWND, inner: &mut NotchWindowInner) {
 }
 
 fn start_auto_collapse_timer(hwnd: HWND, inner: &mut NotchWindowInner) {
+    if inner.state.is_home_subview_open() {
+        stop_auto_collapse_timer(hwnd, inner);
+        return;
+    }
     if inner.state.faulted || !inner.config.enabled || inner.state.overview_active {
         return;
     }
@@ -2622,6 +2763,212 @@ fn stop_auto_collapse_timer(hwnd: HWND, inner: &mut NotchWindowInner) {
     if inner.auto_collapse_pending {
         let _ = unsafe { KillTimer(Some(hwnd), AUTO_COLLAPSE_TIMER_ID) };
         inner.auto_collapse_pending = false;
+    }
+}
+
+fn home_target_pill_rect(width_px: u32, scale: f32, state: &NotchState) -> PillRect {
+    state.home_target_pill_rect(
+        width_px as f32,
+        scale,
+        state.home_subview == HomeSubView::AudioOutput,
+    )
+}
+
+fn hit_home_root(inner: &NotchWindowInner, x: i32, y: i32) -> Option<HomeCardHit> {
+    let scale = inner.dpi_scale;
+    let pill = inner.state.current_pill_rect(inner.width_px as f32, scale);
+    let frame = inner.state.home_root_frame(pill, scale)?;
+    let (x, y) = frame.layout_point(x, y);
+    let has_nickname = !inner.config.effective_home_nickname().is_empty();
+    HomePaneLayout::compute(frame.layout_pill, has_nickname, scale).hit_test(x, y)
+}
+
+fn home_root_slider_percent(inner: &NotchWindowInner, kind: HomeSliderKind, x: i32) -> Option<u8> {
+    let scale = inner.dpi_scale;
+    let pill = inner.state.current_pill_rect(inner.width_px as f32, scale);
+    let frame = inner.state.home_root_frame(pill, scale)?;
+    let has_nickname = !inner.config.effective_home_nickname().is_empty();
+    let layout = HomePaneLayout::compute(frame.layout_pill, has_nickname, scale);
+    Some(layout.slider_percent_for_x(kind, frame.layout_x(x)))
+}
+
+fn apply_or_defer_qc_snapshot(
+    hwnd: HWND,
+    inner: &mut NotchWindowInner,
+    mut snap: QuickControlSnapshot,
+) -> bool {
+    if inner.state.faulted || !inner.config.enabled {
+        return false;
+    }
+    // Preserve live slider thumb position while the user is actively dragging it.
+    match inner.state.home_dragging_slider {
+        Some(HomeSliderKind::Brightness) => {
+            snap.brightness_percent = inner.state.qc.brightness_percent;
+        }
+        Some(HomeSliderKind::Volume) => {
+            snap.volume_percent = inner.state.qc.volume_percent;
+            snap.volume_muted = inner.state.qc.volume_muted;
+        }
+        None => {}
+    }
+    if let Some(key) = &inner.state.home_audio_drag
+        && let Some(old) = inner.state.qc.audio_sessions.iter().find(|s| &s.key == key)
+        && let Some(new) = snap.audio_sessions.iter_mut().find(|s| &s.key == key)
+    {
+        new.percent = old.percent;
+    }
+    // Defer UI list/layout updates while Notch is collapsing or leaving the Home tab so
+    // background Wi-Fi operations never stall or disturb the collapse animation.
+    let home_visible = inner.state.is_home_visible();
+    if inner.state.is_home_subview_collapsing()
+        || inner.state.is_home_subview_leaving_tab()
+        || (!home_visible && inner.state.is_animating())
+    {
+        inner.pending_qc_snapshot = Some(snap);
+        return false;
+    }
+    if snap == inner.state.qc {
+        return false;
+    }
+    if !home_visible {
+        // Notch is already collapsed/hidden or on another tab: keep data fresh silently
+        // without computing Home layouts, waking the animation timer, or triggering redraws.
+        inner.state.qc = snap;
+        inner.state.snap_qc_tile_fills();
+        return false;
+    }
+    let was_sampled = inner.state.qc.has_sample;
+    let pill = home_target_pill_rect(inner.width_px, inner.dpi_scale, &inner.state);
+    let layout = HomeSubViewLayout::compute(pill, inner.dpi_scale);
+    inner.state.apply_quick_control_snapshot(snap, layout);
+    if !was_sampled && inner.state.qc.has_sample {
+        inner.state.snap_qc_tile_fills();
+    }
+    sync_anim_timer(hwnd, inner);
+    if inner.timer_interval_ms.is_none() {
+        return render_now_or_fault(hwnd, inner);
+    }
+    false
+}
+
+fn flush_pending_qc_snapshot(hwnd: HWND, inner: &mut NotchWindowInner) -> bool {
+    if let Some(snap) = inner.pending_qc_snapshot.take() {
+        return apply_or_defer_qc_snapshot(hwnd, inner, snap);
+    }
+    false
+}
+
+fn trigger_home_qc_refresh(inner: &NotchWindowInner) {
+    if let Some(ref req) = inner.qc_req {
+        req.refresh_summary();
+    }
+}
+
+fn update_home_app_volume(inner: &mut NotchWindowInner, client_x: i32) -> bool {
+    let Some(key) = inner.state.home_audio_drag.as_ref() else {
+        return false;
+    };
+    let Some(idx) = inner
+        .state
+        .qc
+        .audio_sessions
+        .iter()
+        .position(|session| &session.key == key)
+    else {
+        return false;
+    };
+    let pill = home_target_pill_rect(inner.width_px, inner.dpi_scale, &inner.state);
+    let layout = HomeSubViewLayout::compute(pill, inner.dpi_scale);
+    let (rows, _) = layout.audio_rows(&inner.state, true);
+    let Some(row) = rows.get(idx + 1) else {
+        return false;
+    };
+    let (_, _, track) = row.mixer_controls(layout.scale);
+    let ratio = (client_x as f32 - track.left) / track.width().max(1.0);
+    let percent = (ratio.clamp(0.0, 1.0) * 100.0).round() as u8;
+    let session = &mut inner.state.qc.audio_sessions[idx];
+    if session.percent == percent {
+        return false;
+    }
+    session.percent = percent;
+    if let Some(req) = &inner.qc_req {
+        req.set_app_volume(key.clone(), percent);
+    }
+    true
+}
+
+fn start_home_wifi_caret_timer(hwnd: HWND, inner: &mut NotchWindowInner) {
+    let _ = unsafe { SetTimer(Some(hwnd), HOME_WIFI_CARET_TIMER_ID, HOME_WIFI_CARET_BLINK_MS, None) };
+    inner.home_wifi_caret_timer_active = true;
+}
+
+fn stop_home_wifi_caret_timer(hwnd: HWND, inner: &mut NotchWindowInner) {
+    if inner.home_wifi_caret_timer_active {
+        let _ = unsafe { KillTimer(Some(hwnd), HOME_WIFI_CARET_TIMER_ID) };
+        inner.home_wifi_caret_timer_active = false;
+    }
+}
+
+fn enter_wifi_password_focus(hwnd: HWND, inner: &mut NotchWindowInner) {
+    inner.state.wifi_password_focused = true;
+    inner.state.wifi_password_caret_visible = true;
+    stop_auto_collapse_timer(hwnd, inner);
+    stop_shortcut_auto_close_timer(hwnd, inner);
+    inner.focus_manager.enter_active_mode();
+    start_home_wifi_caret_timer(hwnd, inner);
+}
+
+fn exit_timer_editing(
+    hwnd: HWND,
+    inner: &mut NotchWindowInner,
+    commit: bool,
+    restore_previous: bool,
+) {
+    if inner.state.timer_edit_segment.is_some() {
+        if commit {
+            inner.state.timer_commit_edit();
+        } else {
+            inner.state.timer_cancel_edit();
+        }
+        inner.focus_manager.exit_active_mode(restore_previous);
+        sync_dynamic_notch_hotkeys(hwnd, inner);
+    }
+}
+
+fn exit_wifi_password_focus(hwnd: HWND, inner: &mut NotchWindowInner, restore_previous: bool) {
+    let was_focused = inner.state.wifi_password_focused;
+    inner.state.wifi_password_focused = false;
+    inner.state.wifi_password_caret_visible = true;
+    stop_home_wifi_caret_timer(hwnd, inner);
+    if was_focused && !inner.home_subview_owns_focus {
+        inner.focus_manager.exit_active_mode(restore_previous);
+    }
+}
+
+fn submit_wifi_password_connect(hwnd: HWND, inner: &mut NotchWindowInner) {
+    let Some(ssid) = inner.state.wifi_expanded_ssid.clone() else {
+        exit_wifi_password_focus(hwnd, inner, true);
+        return;
+    };
+    let password = inner.state.wifi_password_input.clone();
+    if password.is_empty() {
+        return;
+    }
+    let is_wpa3 = inner
+        .state
+        .qc
+        .wifi_networks
+        .iter()
+        .find(|n| n.ssid == ssid)
+        .is_some_and(|n| n.is_wpa3);
+    inner.state.wifi_password_input.clear();
+    inner.state.wifi_expanded_ssid = None;
+    inner.state.wifi_password_revealed = false;
+    inner.state.qc.wifi_connecting_ssid = Some(ssid.clone());
+    inner.state.qc.wifi_error = None;
+    exit_wifi_password_focus(hwnd, inner, true);
+    if let Some(ref req) = inner.qc_req {
+        req.connect_wifi(ssid, None, Some(password), is_wpa3);
     }
 }
 
@@ -3083,12 +3430,162 @@ fn read_clipboard_text() -> Option<String> {
     }
 }
 
-/// Pulls the latest clipboard text into the in-memory history. Returns `true` when it changed.
-fn refresh_clipboard_history(inner: &mut NotchWindowInner) -> bool {
-    match read_clipboard_text() {
-        Some(text) => inner.state.push_clipboard_text(&text),
-        None => false,
+fn read_clipboard_hdrop_paths() -> Vec<PathBuf> {
+    windows::core::link!("user32.dll" "system" fn OpenClipboard(hwnd_new_owner: HWND) -> i32);
+    windows::core::link!("user32.dll" "system" fn CloseClipboard() -> i32);
+    windows::core::link!("user32.dll" "system" fn GetClipboardData(uformat: u32) -> *mut c_void);
+    windows::core::link!("user32.dll" "system" fn IsClipboardFormatAvailable(uformat: u32) -> i32);
+
+    const CF_HDROP_FORMAT: u32 = 15;
+    unsafe {
+        if IsClipboardFormatAvailable(CF_HDROP_FORMAT) == 0 {
+            return Vec::new();
+        }
+        if OpenClipboard(HWND::default()) == 0 {
+            return Vec::new();
+        }
+        let paths = (|| {
+            let hmem = GetClipboardData(CF_HDROP_FORMAT);
+            if hmem.is_null() {
+                return Vec::new();
+            }
+            query_dropped_paths(HDROP(hmem))
+                .unwrap_or_default()
+                .into_iter()
+                .take(4)
+                .collect::<Vec<_>>()
+        })();
+        let _ = CloseClipboard();
+        paths
     }
+}
+
+/// Reads a `CF_DIB` clipboard bitmap (e.g. screenshot / copied image), writes a lightweight
+/// temporary `.bmp` file under `%TEMP%\lyco-shell-clip\`, and returns `(path, display_name)`.
+fn capture_clipboard_dib_to_temp_bmp() -> Option<(PathBuf, String)> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    windows::core::link!("user32.dll" "system" fn OpenClipboard(hwnd_new_owner: HWND) -> i32);
+    windows::core::link!("user32.dll" "system" fn CloseClipboard() -> i32);
+    windows::core::link!("user32.dll" "system" fn GetClipboardData(uformat: u32) -> *mut c_void);
+    windows::core::link!("user32.dll" "system" fn IsClipboardFormatAvailable(uformat: u32) -> i32);
+    windows::core::link!("kernel32.dll" "system" fn GlobalLock(hmem: *mut c_void) -> *mut c_void);
+    windows::core::link!("kernel32.dll" "system" fn GlobalUnlock(hmem: *mut c_void) -> i32);
+    windows::core::link!("kernel32.dll" "system" fn GlobalSize(hmem: *mut c_void) -> usize);
+
+    const CF_DIB_FORMAT: u32 = 8;
+    const MAX_DIB_BYTES: usize = 32 * 1024 * 1024;
+    let dib_bytes: Vec<u8> = unsafe {
+        if IsClipboardFormatAvailable(CF_DIB_FORMAT) == 0 {
+            return None;
+        }
+        if OpenClipboard(HWND::default()) == 0 {
+            return None;
+        }
+        let bytes = (|| {
+            let hmem = GetClipboardData(CF_DIB_FORMAT);
+            if hmem.is_null() {
+                return None;
+            }
+            let len = GlobalSize(hmem);
+            if len < 40 || len > MAX_DIB_BYTES {
+                return None;
+            }
+            let ptr = GlobalLock(hmem);
+            if ptr.is_null() {
+                return None;
+            }
+            let slice = std::slice::from_raw_parts(ptr.cast::<u8>(), len);
+            let out = slice.to_vec();
+            let _ = GlobalUnlock(hmem);
+            Some(out)
+        })();
+        let _ = CloseClipboard();
+        bytes?
+    };
+
+    // Parse BITMAPINFOHEADER to compute pixel data offset for BITMAPFILEHEADER.
+    let header_size = u32::from_le_bytes(dib_bytes[0..4].try_into().ok()?);
+    if header_size < 40 || (header_size as usize) > dib_bytes.len() {
+        return None;
+    }
+    let bit_count = u16::from_le_bytes(dib_bytes[14..16].try_into().ok()?);
+    let compression = u32::from_le_bytes(dib_bytes[16..20].try_into().ok()?);
+    let clr_used = u32::from_le_bytes(dib_bytes[32..36].try_into().ok()?);
+    let color_table_bytes = if clr_used > 0 {
+        clr_used.saturating_mul(4)
+    } else if bit_count <= 8 {
+        (1u32 << bit_count).saturating_mul(4)
+    } else if compression == 3 && header_size == 40 {
+        12 // BI_BITFIELDS 3 DWORD masks
+    } else {
+        0
+    };
+    let pixel_offset = 14u32.saturating_add(header_size).saturating_add(color_table_bytes);
+    let file_size = 14u32.saturating_add(dib_bytes.len() as u32);
+
+    let mut hasher = DefaultHasher::new();
+    dib_bytes.len().hash(&mut hasher);
+    dib_bytes[..dib_bytes.len().min(65536)].hash(&mut hasher);
+    let hash = hasher.finish();
+
+    let dir = std::env::temp_dir().join("lyco-shell-clip");
+    let _ = std::fs::create_dir_all(&dir);
+    let filename = format!("clip-{hash:016x}.bmp");
+    let path = dir.join(&filename);
+    if !path.exists() {
+        let mut bmp = Vec::with_capacity(14 + dib_bytes.len());
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&file_size.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&pixel_offset.to_le_bytes());
+        bmp.extend_from_slice(&dib_bytes);
+        std::fs::write(&path, &bmp).ok()?;
+    }
+    let display = format!("Image-{:04X}.bmp", (hash & 0xFFFF) as u16);
+    Some((path, display))
+}
+
+/// Pulls the latest clipboard files, bitmap images, or text into the in-memory Clipboard tab.
+/// Returns `true` when any list changed.
+fn refresh_clipboard_history(inner: &mut NotchWindowInner) -> bool {
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    if seq != 0 && seq == inner.last_clipboard_seq {
+        return false;
+    }
+    inner.last_clipboard_seq = seq;
+
+    let was_shelf_empty = inner.state.file_shelf.is_empty();
+    let mut changed = false;
+
+    let hdrop_paths = read_clipboard_hdrop_paths();
+    if !hdrop_paths.is_empty() {
+        for path in hdrop_paths {
+            changed |= inner.state.push_file_shelf_path(path);
+        }
+    } else if let Some((bmp_path, display_name)) = capture_clipboard_dib_to_temp_bmp() {
+        changed |= inner
+            .state
+            .push_clipboard_image_path(bmp_path, display_name);
+    }
+
+    if let Some(text) = read_clipboard_text() {
+        changed |= inner.state.push_clipboard_text(&text);
+    }
+
+    if changed && !inner.state.file_shelf.is_empty() {
+        inner.renderer.sync_clip_thumbnails(&inner.state.file_shelf);
+        if was_shelf_empty
+            && inner.state.mode == NotchMode::MediaExpanded
+            && inner.state.active_slide == NotchSlide::Clipboard
+        {
+            inner
+                .state
+                .set_mode(NotchMode::MediaExpanded, &inner.config);
+        }
+    }
+    changed
 }
 
 fn open_url_in_default_browser(url: &str) {
@@ -3328,7 +3825,7 @@ fn register_notch_toggle_hotkey(hwnd: HWND) -> bool {
 }
 
 /// Dynamically registers `Ctrl + Alt + Left/Right` only while the notch is expanded,
-/// and `Esc` only while opened via `Ctrl + Alt + N` (when no inner editor owns focus).
+/// and `Esc` for shortcut expansion and Home sub-views (outside focused text input).
 fn sync_dynamic_notch_hotkeys(hwnd: HWND, inner: &mut NotchWindowInner) {
     let is_expanded = !inner.state.faulted
         && inner.config.enabled
@@ -3356,9 +3853,17 @@ fn sync_dynamic_notch_hotkeys(hwnd: HWND, inner: &mut NotchWindowInner) {
 
     let inner_editor_active = inner.state.is_adding_task
         || inner.state.notepad_editing
-        || inner.state.translate.editing;
+        || inner.state.translate.editing
+        || inner.state.is_timer_editing()
+        || inner.state.is_home_text_input_focused();
+    let needs_escape_hotkey = if inner.state.is_home_subview_open() {
+        // Active sub-views receive Esc through WM_KEYDOWN.
+        unsafe { GetForegroundWindow() != hwnd }
+    } else {
+        inner.opened_via_shortcut
+    };
     let want_esc = is_expanded
-        && inner.opened_via_shortcut
+        && needs_escape_hotkey
         && matches!(
             inner.state.mode,
             NotchMode::MediaExpanded | NotchMode::LyricsSplit
@@ -3397,7 +3902,8 @@ fn stop_shortcut_auto_close_timer(hwnd: HWND, inner: &mut NotchWindowInner) {
 }
 
 fn reset_shortcut_auto_close_timer(hwnd: HWND, inner: &mut NotchWindowInner) {
-    if !inner.opened_via_shortcut
+    if inner.state.is_home_subview_open()
+        || !inner.opened_via_shortcut
         || inner.config.shortcut_auto_close_mode != ShortcutAutoCloseMode::AutoClose5s
         || !matches!(
             inner.state.mode,
@@ -3418,19 +3924,64 @@ fn reset_shortcut_auto_close_timer(hwnd: HWND, inner: &mut NotchWindowInner) {
     inner.shortcut_auto_close_pending = id != 0;
 }
 
-fn collapse_notch_from_shortcut(hwnd: HWND, inner: &mut NotchWindowInner) {
+fn return_home_subview_to_root(hwnd: HWND, inner: &mut NotchWindowInner) {
+    release_home_slider_capture(inner);
+    inner.state.set_home_subview(HomeSubView::Root);
+    trigger_home_qc_refresh(inner);
+    sync_anim_timer(hwnd, inner);
+    reset_shortcut_auto_close_timer(hwnd, inner);
+
+    let mut pt = POINT::default();
+    let pointer_is_outside = unsafe { GetCursorPos(&mut pt) }.is_ok()
+        && unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool()
+        && !inner
+            .state
+            .hover_hit_rect(inner.width_px as f32, inner.dpi_scale)
+            .contains_px(pt.x, pt.y);
+    let esc_only = inner.opened_via_shortcut
+        && inner.config.shortcut_auto_close_mode == ShortcutAutoCloseMode::EscOnly;
+    if pointer_is_outside && !esc_only {
+        if NotchState::collapse_delay_ms(&inner.config).is_some() {
+            start_auto_collapse_timer(hwnd, inner);
+        } else {
+            inner
+                .state
+                .on_mouse_leave(&inner.config, inner.current_occlusion);
+            sync_anim_timer(hwnd, inner);
+        }
+    }
+    sync_inner_window_region(hwnd, inner);
+}
+
+fn release_home_slider_capture(inner: &NotchWindowInner) {
+    if inner.state.home_dragging_slider.is_some() || inner.state.home_audio_drag.is_some() {
+        let _ = unsafe { ReleaseCapture() };
+    }
+}
+
+fn collapse_notch(hwnd: HWND, inner: &mut NotchWindowInner, restore_focus: bool) {
     stop_shortcut_auto_close_timer(hwnd, inner);
     stop_auto_collapse_timer(hwnd, inner);
     stop_translate_caret_timer(hwnd, inner);
     stop_chat_caret_timer(hwnd, inner);
+    stop_home_wifi_caret_timer(hwnd, inner);
     inner.opened_via_shortcut = false;
     if inner.state.is_adding_task {
         inner.state.set_adding_task(false, &inner.config);
     }
+    if inner.state.timer_edit_segment.is_some() {
+        inner.state.timer_commit_edit();
+    }
     inner.state.notepad_editing = false;
     inner.state.translate.editing = false;
+    if std::mem::take(&mut inner.notepad_dragging_selection) {
+        let _ = unsafe { ReleaseCapture() };
+    }
+    stop_notepad_save_timer(hwnd, inner);
+    release_home_slider_capture(inner);
+    inner.home_subview_owns_focus = false;
     if inner.focus_manager.is_active() {
-        inner.focus_manager.exit_active_mode(false);
+        inner.focus_manager.exit_active_mode(restore_focus);
     }
 
     // Prevent immediate hover-bounce if the cursor happens to be inside the notch.
@@ -3813,6 +4364,9 @@ fn enter_ask_gemini_mode(hwnd: HWND, inner: &mut NotchWindowInner) {
     stop_peek_reveal_timer(hwnd, inner);
     stop_auto_collapse_timer(hwnd, inner);
     inner.state.is_adding_task = false;
+    if inner.state.timer_edit_segment.is_some() {
+        inner.state.timer_commit_edit();
+    }
     inner.state.notepad_editing = false;
     inner.state.translate.editing = false;
     inner.state.chat.caret_visible = true;
@@ -4287,7 +4841,7 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                         inner.state.mode,
                         NotchMode::MediaExpanded | NotchMode::LyricsSplit
                     ) {
-                        collapse_notch_from_shortcut(hwnd, inner);
+                        collapse_notch(hwnd, inner, false);
                     } else if inner.state.mode == NotchMode::AskGemini {
                         exit_ask_gemini_mode(hwnd, inner, true);
                     } else {
@@ -4386,7 +4940,8 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     {
                         return;
                     }
-                    collapse_notch_from_shortcut(hwnd, inner);
+                    let restore_focus = inner.state.is_home_subview_open();
+                    collapse_notch(hwnd, inner, restore_focus);
                 });
                 return LRESULT(0);
             }
@@ -4405,6 +4960,95 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     return;
                 }
                 let vk = wparam.0 as u16;
+                if vk == VK_ESCAPE.0 && inner.state.is_home_subview_open() {
+                    collapse_notch(hwnd, inner, true);
+                    if inner.timer_interval_ms.is_none() {
+                        hide_hwnd = render_now_or_fault(hwnd, inner);
+                    }
+                    return;
+                }
+                // Timer slide inline HH:MM:SS keyboard handling.
+                if inner.state.is_timer_editing() {
+                    if vk == VK_ESCAPE.0 {
+                        exit_timer_editing(hwnd, inner, false, true);
+                        sync_anim_timer(hwnd, inner);
+                        if inner.timer_interval_ms.is_none() {
+                            hide_hwnd = render_now_or_fault(hwnd, inner);
+                        }
+                    } else if vk == VK_RETURN.0 {
+                        let total = inner.state.timer_commit_edit();
+                        inner.focus_manager.exit_active_mode(true);
+                        if total > 0 {
+                            stop_timer_done_alarm();
+                            inner.state.timer_toggle();
+                        }
+                        sync_anim_timer(hwnd, inner);
+                        if inner.timer_interval_ms.is_none() {
+                            hide_hwnd = render_now_or_fault(hwnd, inner);
+                        }
+                    } else if vk == VK_BACK.0 {
+                        if inner.state.timer_edit_backspace() && inner.timer_interval_ms.is_none() {
+                            hide_hwnd = render_now_or_fault(hwnd, inner);
+                        }
+                    } else if vk == VK_TAB.0 {
+                        let shift_down =
+                            (unsafe { GetKeyState(VK_SHIFT.0 as i32) } as u16 & 0x8000) != 0;
+                        inner.state.timer_edit_step_segment(!shift_down);
+                        if inner.timer_interval_ms.is_none() {
+                            hide_hwnd = render_now_or_fault(hwnd, inner);
+                        }
+                    } else if vk == VK_LEFT.0 {
+                        inner.state.timer_edit_step_segment(false);
+                        if inner.timer_interval_ms.is_none() {
+                            hide_hwnd = render_now_or_fault(hwnd, inner);
+                        }
+                    } else if vk == VK_RIGHT.0 {
+                        inner.state.timer_edit_step_segment(true);
+                        if inner.timer_interval_ms.is_none() {
+                            hide_hwnd = render_now_or_fault(hwnd, inner);
+                        }
+                    }
+                    return;
+                }
+                // Home Wi-Fi sub-view inline password input keyboard handling.
+                if inner.state.is_home_text_input_focused() {
+                    let ctrl_down =
+                        (unsafe { GetKeyState(VK_CONTROL.0 as i32) } as u16 & 0x8000) != 0;
+                    if vk == VK_RETURN.0 {
+                        submit_wifi_password_connect(hwnd, inner);
+                        if inner.timer_interval_ms.is_none() {
+                            hide_hwnd = render_now_or_fault(hwnd, inner);
+                        }
+                    } else if vk == VK_BACK.0 {
+                        if ctrl_down {
+                            inner.state.wifi_password_input.clear();
+                        } else {
+                            inner.state.wifi_password_input.pop();
+                        }
+                        inner.state.wifi_password_caret_visible = true;
+                        start_home_wifi_caret_timer(hwnd, inner);
+                        if inner.timer_interval_ms.is_none() {
+                            hide_hwnd = render_now_or_fault(hwnd, inner);
+                        }
+                    } else if ctrl_down && vk == VK_V.0 {
+                        if let Some(clip) = read_clipboard_text() {
+                            for ch in clip.chars().filter(|c| !c.is_control()) {
+                                if inner.state.wifi_password_input.chars().count()
+                                    >= WIFI_PASSWORD_MAX_CHARS
+                                {
+                                    break;
+                                }
+                                inner.state.wifi_password_input.push(ch);
+                            }
+                            inner.state.wifi_password_caret_visible = true;
+                            start_home_wifi_caret_timer(hwnd, inner);
+                            if inner.timer_interval_ms.is_none() {
+                                hide_hwnd = render_now_or_fault(hwnd, inner);
+                            }
+                        }
+                    }
+                    return;
+                }
                 if vk == VK_ESCAPE.0
                     && inner.state.mode == NotchMode::MediaExpanded
                     && inner.state.active_slide == NotchSlide::Translate
@@ -4914,6 +5558,38 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     return;
                 }
                 let code = wparam.0 as u32;
+                if inner.state.is_timer_editing() {
+                    if let Some(ch) = char::from_u32(code)
+                        && ch.is_ascii_digit()
+                        && inner.state.timer_edit_push_digit(ch)
+                        && inner.timer_interval_ms.is_none()
+                    {
+                        hide_hwnd = render_now_or_fault(hwnd, inner);
+                    }
+                    return;
+                }
+                if inner.state.is_home_text_input_focused() {
+                    let ctrl_down =
+                        (unsafe { GetKeyState(VK_CONTROL.0 as i32) } as u16 & 0x8000) != 0;
+                    let alt_down =
+                        (unsafe { GetKeyState(VK_MENU.0 as i32) } as u16 & 0x8000) != 0;
+                    let ctrl_only = ctrl_down && !alt_down;
+                    if !ctrl_only && code >= 0x20 && code != 0x7F {
+                        if let Some(ch) = char::from_u32(code) {
+                            if inner.state.wifi_password_input.chars().count()
+                                < WIFI_PASSWORD_MAX_CHARS
+                            {
+                                inner.state.wifi_password_input.push(ch);
+                                inner.state.wifi_password_caret_visible = true;
+                                start_home_wifi_caret_timer(hwnd, inner);
+                                if inner.timer_interval_ms.is_none() {
+                                    hide_hwnd = render_now_or_fault(hwnd, inner);
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
                 if inner.state.mode == NotchMode::MediaExpanded
                     && inner.state.active_slide == NotchSlide::Tasks
                     && inner.state.is_adding_task
@@ -5050,7 +5726,18 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                         return;
                     };
                     let inner = &mut *inner_guard;
-                    if inner.focus_manager.is_active() && !inner.state.spotlight_context_menu_open {
+                    if inner.state.is_home_subview_open()
+                        || inner.state.notepad_editing
+                        || inner.state.is_timer_editing()
+                    {
+                        if inner.state.is_timer_editing() {
+                            inner.state.timer_commit_edit();
+                        }
+                        // WA_INACTIVE leaves focus with the window the user activated.
+                        collapse_notch(hwnd, inner, false);
+                    } else if inner.focus_manager.is_active()
+                        && !inner.state.spotlight_context_menu_open
+                    {
                         if inner.state.mode == NotchMode::Spotlight {
                             // User clicked outside the notch; do NOT pull focus back (`restore_previous = false`).
                             exit_spotlight_mode(hwnd, inner, false);
@@ -5059,10 +5746,6 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                             exit_ask_gemini_mode(hwnd, inner, false);
                         } else if inner.state.is_adding_task {
                             inner.state.set_adding_task(false, &inner.config);
-                            inner.focus_manager.exit_active_mode(false);
-                            sync_anim_timer(hwnd, inner);
-                        } else if inner.state.notepad_editing {
-                            inner.state.notepad_editing = false;
                             inner.focus_manager.exit_active_mode(false);
                             sync_anim_timer(hwnd, inner);
                         } else if inner.state.translate.editing {
@@ -5197,6 +5880,7 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
             let client_x = (lparam.0 & 0xFFFF) as i16 as i32;
             let client_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let mut hide_hwnd = false;
+            let mut drag_out_path: Option<PathBuf> = None;
 
             let _ = with_window_inner(hwnd, |rc| {
                 let Ok(mut inner_guard) = rc.try_borrow_mut() else {
@@ -5204,6 +5888,16 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                 };
                 let inner = &mut *inner_guard;
                 if inner.state.faulted || !inner.config.enabled || inner.state.overview_active {
+                    return;
+                }
+
+                if let Some((idx, down_x, down_y)) = inner.file_shelf_drag_candidate {
+                    let cx_drag = unsafe { GetSystemMetrics(SM_CXDRAG) }.max(4);
+                    let cy_drag = unsafe { GetSystemMetrics(SM_CYDRAG) }.max(4);
+                    if (client_x - down_x).abs() >= cx_drag || (client_y - down_y).abs() >= cy_drag {
+                        inner.file_shelf_drag_candidate = None;
+                        drag_out_path = inner.state.file_shelf.get(idx).map(|it| it.path.clone());
+                    }
                     return;
                 }
 
@@ -5269,6 +5963,9 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                 } else if matches!(inner.state.mode, NotchMode::Compact | NotchMode::LyricsSingle) {
                     if inner.config.expand_on_hover && !inner.state.suppress_hover_expand_until_leave {
                         inner.state.on_hover_enter(&inner.config);
+                        if inner.state.active_slide == NotchSlide::Home {
+                            trigger_home_qc_refresh(inner);
+                        }
                         sync_inner_window_region(hwnd, inner);
                         sync_anim_timer(hwnd, inner);
                         sync_lyrics_timer(hwnd, inner);
@@ -5358,7 +6055,48 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     inner.state.mode,
                     NotchMode::MediaExpanded | NotchMode::LyricsSplit
                 ) {
-                    if inner.state.is_seeking {
+                    if inner.state.home_audio_drag.is_some() {
+                        if update_home_app_volume(inner, client_x) {
+                            hide_hwnd = render_now_or_fault(hwnd, inner);
+                        }
+                    } else if let Some(slider_kind) = inner.state.home_dragging_slider {
+                        let Some(pct) = home_root_slider_percent(inner, slider_kind, client_x)
+                        else {
+                            return;
+                        };
+                        let changed = match slider_kind {
+                            HomeSliderKind::Brightness => {
+                                if inner.state.qc.brightness_percent != pct {
+                                    inner.state.qc.brightness_percent = pct;
+                                    if let Some(ref req) = inner.qc_req {
+                                        req.set_brightness(pct);
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            HomeSliderKind::Volume => {
+                                if inner.state.qc.volume_percent != pct
+                                    || (pct > 0 && inner.state.qc.volume_muted)
+                                {
+                                    inner.state.qc.volume_percent = pct;
+                                    if pct > 0 {
+                                        inner.state.qc.volume_muted = false;
+                                    }
+                                    if let Some(ref req) = inner.qc_req {
+                                        req.set_volume(pct);
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                        };
+                        if changed {
+                            hide_hwnd = render_now_or_fault(hwnd, inner);
+                        }
+                    } else if inner.state.is_seeking {
                         if let Some(layout) =
                             inner.state.seek_layout(inner.width_px as f32, inner.dpi_scale)
                         {
@@ -5508,26 +6246,48 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                         let home_card_hover = if inner.state.mode == NotchMode::MediaExpanded
                             && inner.state.active_slide == NotchSlide::Home
                         {
-                            let has_nickname = !inner.config.effective_home_nickname().is_empty();
-                            HomePaneLayout::compute(pill, has_nickname, inner.dpi_scale)
-                                .hit_test(client_x, client_y)
+                            if inner.state.home_subview == HomeSubView::Root {
+                                hit_home_root(inner, client_x, client_y)
+                            } else {
+                                let home_pill = home_target_pill_rect(
+                                    inner.width_px,
+                                    inner.dpi_scale,
+                                    &inner.state,
+                                );
+                                HomeSubViewLayout::compute(home_pill, inner.dpi_scale).hit_test(
+                                    &inner.state,
+                                    client_x,
+                                    client_y,
+                                )
+                            }
                         } else {
                             None
                         };
-                        let search_corner_hovered =
-                            crate::notch::state::spotlight_corner_btn_rect_for_slide(
-                                pill,
-                                inner.state.active_slide,
-                                inner.dpi_scale,
-                            )
+                        let search_corner_hovered = inner
+                            .state
+                            .spotlight_corner_btn_rect(pill, inner.dpi_scale)
                             .contains_px(client_x, client_y);
-                        let home_corner_hovered =
-                            crate::notch::state::home_corner_btn_rect_for_slide(
-                                pill,
-                                inner.state.active_slide,
-                                inner.dpi_scale,
-                            )
+                        let settings_corner_hovered = inner
+                            .state
+                            .settings_corner_btn_rect(pill, inner.dpi_scale)
                             .contains_px(client_x, client_y);
+                        let home_corner_hovered = inner
+                            .state
+                            .home_corner_btn_rect(pill, inner.dpi_scale)
+                            .contains_px(client_x, client_y);
+                        let gemini_corner_hovered = inner
+                            .state
+                            .gemini_corner_btn_rect(pill, inner.dpi_scale)
+                            .contains_px(client_x, client_y);
+                        let mut file_remove_hover = None;
+                        if inner.state.active_slide == NotchSlide::Clipboard {
+                            let layout = ClipboardPaneLayout::compute(
+                                pill,
+                                &inner.state,
+                                inner.dpi_scale,
+                            );
+                            file_remove_hover = layout.hit_test_file_remove(client_x, client_y);
+                        }
                         if hovered != inner.state.hovered_button
                             || seek_hover != inner.state.seek_hover
                             || slide_nav_hover != inner.state.hovered_slide_nav
@@ -5539,12 +6299,15 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                             || timer_hover != inner.state.hovered_timer_btn
                             || clip_hover != inner.state.clipboard_hovered
                             || file_hover != inner.state.file_shelf_hovered
+                            || file_remove_hover != inner.state.file_shelf_remove_hovered
                             || note_hover != inner.state.notepad_body_hovered
                             || translate_hover != inner.state.translate.hovered_hit
                             || screen_time_hover != inner.state.hovered_screen_time_hit
                             || home_card_hover != inner.state.hovered_home_card
                             || search_corner_hovered != inner.state.spotlight_corner_hovered
+                            || settings_corner_hovered != inner.state.settings_corner_hovered
                             || home_corner_hovered != inner.state.home_corner_hovered
+                            || gemini_corner_hovered != inner.state.gemini_corner_hovered
                         {
                             inner.state.hovered_button = hovered;
                             inner.state.seek_hover = seek_hover;
@@ -5557,12 +6320,21 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                             inner.state.hovered_timer_btn = timer_hover;
                             inner.state.clipboard_hovered = clip_hover;
                             inner.state.file_shelf_hovered = file_hover;
+                            inner.state.file_shelf_remove_hovered = file_remove_hover;
                             inner.state.notepad_body_hovered = note_hover;
                             inner.state.translate.hovered_hit = translate_hover;
                             inner.state.hovered_screen_time_hit = screen_time_hover;
                             inner.state.hovered_home_card = home_card_hover;
+                            let corner_tip_changed =
+                                search_corner_hovered != inner.state.spotlight_corner_hovered
+                                    || gemini_corner_hovered != inner.state.gemini_corner_hovered;
                             inner.state.spotlight_corner_hovered = search_corner_hovered;
+                            inner.state.settings_corner_hovered = settings_corner_hovered;
                             inner.state.home_corner_hovered = home_corner_hovered;
+                            inner.state.gemini_corner_hovered = gemini_corner_hovered;
+                            if corner_tip_changed {
+                                sync_anim_timer(hwnd, inner);
+                            }
                             if inner.timer_interval_ms.is_none() {
                                 hide_hwnd = render_now_or_fault(hwnd, inner);
                             }
@@ -5571,6 +6343,12 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                 }
             });
 
+            if let Some(path) = drag_out_path {
+                let _ = unsafe { ReleaseCapture() };
+                if let Err(msg) = start_file_shelf_drag_out(&path) {
+                    set_file_shelf_feedback(hwnd, msg);
+                }
+            }
             if hide_hwnd {
                 let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
             }
@@ -5591,9 +6369,13 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     || inner.state.is_adding_task
                     || inner.state.notepad_editing
                     || inner.state.translate.editing
+                    || inner.state.is_timer_editing()
+                    || inner.state.is_home_text_input_focused()
+                    || inner.state.home_dragging_slider.is_some()
+                    || inner.state.home_audio_drag.is_some()
                 {
                     inner.state.translate.hovered_hit = None;
-                    // Keep notch open while the user is dragging the seek bar or typing in Tasks/Notepad/Translate.
+                    // Keep notch open while dragging seek/Quick Control sliders or typing in Tasks/Notepad/Translate/Wi-Fi password.
                     return;
                 }
                 inner.state.seek_hover = false;
@@ -5605,6 +6387,7 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                 inner.state.hovered_timer_btn = None;
                 inner.state.clipboard_hovered = None;
                 inner.state.file_shelf_hovered = None;
+                inner.state.file_shelf_remove_hovered = None;
                 inner.state.notepad_body_hovered = false;
                 inner.state.translate.hovered_hit = None;
                 inner.state.hovered_screen_time_hit = None;
@@ -5614,7 +6397,9 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                 inner.state.spotlight_back_hovered = false;
                 inner.state.spotlight_close_hovered = false;
                 inner.state.spotlight_corner_hovered = false;
+                inner.state.settings_corner_hovered = false;
             inner.state.home_corner_hovered = false;
+                inner.state.gemini_corner_hovered = false;
                 if inner.state.expanded_hovered {
                     inner.state.expanded_hovered = false;
                     sync_anim_timer(hwnd, inner);
@@ -5643,6 +6428,15 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
 
                 // Always clear hover-expand suppression once the cursor genuinely leaves the notch.
                 inner.state.suppress_hover_expand_until_leave = false;
+
+                if inner.state.is_home_subview_open() {
+                    stop_auto_collapse_timer(hwnd, inner);
+                    stop_shortcut_auto_close_timer(hwnd, inner);
+                    if inner.timer_interval_ms.is_none() {
+                        let _ = render_now_or_fault(hwnd, inner);
+                    }
+                    return;
+                }
 
                 // During the 300ms shrink grace after `LyricsSplit -> MediaExpanded`, ignore
                 // transient edge-graze `WM_MOUSELEAVE` events; `SHRINK_GRACE_TIMER_ID` will
@@ -5722,18 +6516,33 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     if inner.state.translate.editing {
                         exit_translate_editing(hwnd, inner, true);
                     }
+                    if inner.state.wifi_password_focused {
+                        exit_wifi_password_focus(hwnd, inner, true);
+                    }
+                    if inner.state.timer_edit_segment.is_some() {
+                        exit_timer_editing(hwnd, inner, true, true);
+                    }
+                    let leaving_home_subview = inner.state.is_home_subview_open();
                     if delta > 0 {
                         inner.state.next_slide(&inner.config);
                     } else {
                         inner.state.prev_slide(&inner.config);
                     }
+                    if leaving_home_subview {
+                        inner.state.shrink_leave_grace_until =
+                            Some(Instant::now() + crate::notch::state::SHRINK_LEAVE_GRACE_DURATION);
+                    }
+                    if inner.state.active_slide == NotchSlide::Home {
+                        trigger_home_qc_refresh(inner);
+                    }
                     if inner.state.active_slide == NotchSlide::Clipboard {
                         refresh_clipboard_history(inner);
                     }
                     stop_auto_collapse_timer(hwnd, inner);
-                if inner.opened_via_shortcut {
-                    reset_shortcut_auto_close_timer(hwnd, inner);
-                }
+                    if inner.opened_via_shortcut {
+                        reset_shortcut_auto_close_timer(hwnd, inner);
+                    }
+                    sync_inner_window_region(hwnd, inner);
                     sync_anim_timer(hwnd, inner);
                 });
             }
@@ -5781,10 +6590,19 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                         if inner.state.translate.editing {
                             exit_translate_editing(hwnd, inner, true);
                         }
+                        if inner.state.wifi_password_focused {
+                            exit_wifi_password_focus(hwnd, inner, true);
+                        }
+                        if inner.state.timer_edit_segment.is_some() {
+                            exit_timer_editing(hwnd, inner, true, true);
+                        }
                         if delta < 0 {
                             inner.state.next_slide(&inner.config);
                         } else {
                             inner.state.prev_slide(&inner.config);
+                        }
+                        if inner.state.active_slide == NotchSlide::Home {
+                            trigger_home_qc_refresh(inner);
                         }
                         if inner.state.active_slide == NotchSlide::Clipboard {
                             refresh_clipboard_history(inner);
@@ -5837,6 +6655,77 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                 let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
             }
             if handled_chat_scroll {
+                return LRESULT(0);
+            }
+
+            // Wheel coordinates are screen pixels. Route to the pane under the cursor.
+            let mut home_wheel_pt = POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            let home_wheel_local = unsafe { ScreenToClient(hwnd, &mut home_wheel_pt) }.as_bool();
+            // Vertical scroll inside a Home sub-view.
+            let mut handled_home_subview_scroll = false;
+            let mut hide_hwnd_home_scroll = false;
+            let _ = with_window_inner(hwnd, |rc| {
+                let Ok(mut inner_guard) = rc.try_borrow_mut() else {
+                    return;
+                };
+                let inner = &mut *inner_guard;
+                if !inner.state.faulted
+                    && inner.config.enabled
+                    && inner.state.mode == NotchMode::MediaExpanded
+                    && inner.state.active_slide == NotchSlide::Home
+                    && inner.state.home_subview != HomeSubView::Root
+                {
+                    if inner.state.home_audio_drag.is_some() {
+                        handled_home_subview_scroll = true;
+                        return;
+                    }
+                    handled_home_subview_scroll = true;
+                    let pill = home_target_pill_rect(inner.width_px, inner.dpi_scale, &inner.state);
+                    let layout = HomeSubViewLayout::compute(pill, inner.dpi_scale);
+                    let (x, y) = (home_wheel_pt.x, home_wheel_pt.y);
+                    if !home_wheel_local || !layout.body_rect.contains_px(x, y) {
+                        return;
+                    }
+                    let (max_scroll, scroll) =
+                        if inner.state.home_subview == HomeSubView::AudioOutput {
+                            let (outputs, mixer) = layout.audio_columns(&inner.state);
+                            let use_mixer = inner.state.home_mixer_open
+                                && mixer.is_some_and(|r| r.contains_px(x, y));
+                            if !use_mixer && !outputs.contains_px(x, y) {
+                                return;
+                            }
+                            let (_, max_scroll) = layout.audio_rows(&inner.state, use_mixer);
+                            (
+                                max_scroll,
+                                if use_mixer {
+                                    &mut inner.state.home_mixer_scroll_px
+                                } else {
+                                    &mut inner.state.home_subview_scroll_px
+                                },
+                            )
+                        } else {
+                            (
+                                layout.compute_rows(&inner.state).1,
+                                &mut inner.state.home_subview_scroll_px,
+                            )
+                        };
+                    let step = -(delta as f32 / (WHEEL_DELTA as f32)) * 30.0 * inner.dpi_scale;
+                    let next_s = (scroll.clamp(0.0, max_scroll) + step).clamp(0.0, max_scroll);
+                    if (next_s - *scroll).abs() > 0.1 {
+                        *scroll = next_s;
+                        if inner.timer_interval_ms.is_none() {
+                            hide_hwnd_home_scroll = render_now_or_fault(hwnd, inner);
+                        }
+                    }
+                }
+            });
+            if hide_hwnd_home_scroll {
+                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+            }
+            if handled_home_subview_scroll {
                 return LRESULT(0);
             }
 
@@ -5898,18 +6787,24 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     let layout = ClipboardPaneLayout::compute(pill, &inner.state, inner.dpi_scale);
                     let over_shelf = cursor_inside
                         && (layout.file_shelf_label_rect.contains_px(cursor.x, cursor.y)
+                            || layout.file_shelf_grid_rect.contains_px(cursor.x, cursor.y)
                             || layout
                                 .file_row_rects
                                 .iter()
                                 .any(|(_, rect)| rect.contains_px(cursor.x, cursor.y)));
                     if over_shelf && !inner.state.file_shelf.is_empty() {
-                        let max_off = inner.state.file_shelf.len().saturating_sub(2);
+                        let cols = layout.file_shelf_cols.max(1);
+                        let visible_slots = cols * layout.file_shelf_visible_rows.max(1);
+                        let max_off = inner.state.file_shelf.len().saturating_sub(visible_slots);
                         if delta < 0 {
-                            inner.state.file_shelf_scroll =
-                                inner.state.file_shelf_scroll.saturating_add(1).min(max_off);
+                            inner.state.file_shelf_scroll = inner
+                                .state
+                                .file_shelf_scroll
+                                .saturating_add(cols)
+                                .min(max_off);
                         } else {
                             inner.state.file_shelf_scroll =
-                                inner.state.file_shelf_scroll.saturating_sub(1);
+                                inner.state.file_shelf_scroll.saturating_sub(cols);
                         }
                     } else {
                         let total = inner.state.clipboard_history.len();
@@ -6101,6 +6996,8 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
             let mut capture_mouse = false;
             let mut hide_hwnd = false;
             let mut url_to_open: Option<&'static str> = None;
+            let mut launch_settings = false;
+            let mut settings_uri_to_open: Option<&'static str> = None;
 
             let _ = with_window_inner(hwnd, |rc| {
                 let Ok(mut inner_guard) = rc.try_borrow_mut() else {
@@ -6285,12 +7182,10 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     let pill = inner
                         .state
                         .current_pill_rect(inner.width_px as f32, inner.dpi_scale);
-                    if crate::notch::state::home_corner_btn_rect_for_slide(
-                        pill,
-                        inner.state.active_slide,
-                        inner.dpi_scale,
-                    )
-                    .contains_px(client_x, client_y)
+                    if inner
+                        .state
+                        .home_corner_btn_rect(pill, inner.dpi_scale)
+                        .contains_px(client_x, client_y)
                     {
                         if inner.state.is_adding_task {
                             inner.focus_manager.exit_active_mode(true);
@@ -6302,7 +7197,21 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                         if inner.state.translate.editing {
                             exit_translate_editing(hwnd, inner, true);
                         }
-                        inner.state.set_slide(NotchSlide::Home, &inner.config);
+                        if inner.state.wifi_password_focused {
+                            exit_wifi_password_focus(hwnd, inner, true);
+                        }
+                        if inner.state.timer_edit_segment.is_some() {
+                            exit_timer_editing(hwnd, inner, true, true);
+                        }
+                        if inner.state.active_slide == NotchSlide::Home
+                            && inner.state.home_subview != HomeSubView::Root
+                        {
+                            inner.state.set_home_subview(HomeSubView::Root);
+                        } else {
+                            inner.state.set_slide(NotchSlide::Home, &inner.config);
+                        }
+                        let _ = flush_pending_qc_snapshot(hwnd, inner);
+                        trigger_home_qc_refresh(inner);
                         inner.state.home_corner_hovered = false;
                         stop_auto_collapse_timer(hwnd, inner);
                         if inner.opened_via_shortcut {
@@ -6316,16 +7225,58 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                         }
                         return;
                     }
-                    if crate::notch::state::spotlight_corner_btn_rect_for_slide(
-                        pill,
-                        inner.state.active_slide,
-                        inner.dpi_scale,
-                    )
-                    .contains_px(client_x, client_y)
+                    if inner
+                        .state
+                        .settings_corner_btn_rect(pill, inner.dpi_scale)
+                        .contains_px(client_x, client_y)
                     {
+                        if inner.state.wifi_password_focused {
+                            exit_wifi_password_focus(hwnd, inner, false);
+                        }
+                        launch_settings = true;
+                        return;
+                    }
+                    if inner
+                        .state
+                        .spotlight_corner_btn_rect(pill, inner.dpi_scale)
+                        .contains_px(client_x, client_y)
+                    {
+                        if inner.state.wifi_password_focused {
+                            exit_wifi_password_focus(hwnd, inner, false);
+                        }
                         inner.state.spotlight_corner_hovered = false;
-            inner.state.home_corner_hovered = false;
+                        inner.state.settings_corner_hovered = false;
+                        inner.state.home_corner_hovered = false;
+                        inner.state.gemini_corner_hovered = false;
                         enter_spotlight_mode(hwnd, inner);
+                        return;
+                    }
+                    if inner
+                        .state
+                        .gemini_corner_btn_rect(pill, inner.dpi_scale)
+                        .contains_px(client_x, client_y)
+                    {
+                        if inner.state.is_adding_task {
+                            inner.focus_manager.exit_active_mode(false);
+                        }
+                        if inner.state.notepad_editing {
+                            inner.state.notepad_editing = false;
+                            inner.focus_manager.exit_active_mode(false);
+                        }
+                        if inner.state.translate.editing {
+                            exit_translate_editing(hwnd, inner, false);
+                        }
+                        if inner.state.wifi_password_focused {
+                            exit_wifi_password_focus(hwnd, inner, false);
+                        }
+                        if inner.state.timer_edit_segment.is_some() {
+                            exit_timer_editing(hwnd, inner, true, false);
+                        }
+                        inner.state.spotlight_corner_hovered = false;
+                        inner.state.settings_corner_hovered = false;
+                        inner.state.home_corner_hovered = false;
+                        inner.state.gemini_corner_hovered = false;
+                        enter_ask_gemini_mode(hwnd, inner);
                         return;
                     }
                     if let Some(nav_hit) =
@@ -6341,42 +7292,399 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                         if inner.state.translate.editing {
                             exit_translate_editing(hwnd, inner, true);
                         }
+                        if inner.state.wifi_password_focused {
+                            exit_wifi_password_focus(hwnd, inner, true);
+                        }
+                        if inner.state.timer_edit_segment.is_some() {
+                            exit_timer_editing(hwnd, inner, true, true);
+                        }
+                        let leaving_home_subview = inner.state.is_home_subview_open();
                         match nav_hit {
                             SlideNavHit::Prev => inner.state.prev_slide(&inner.config),
                             SlideNavHit::Next => inner.state.next_slide(&inner.config),
                             SlideNavHit::Dot(slide) => inner.state.set_slide(slide, &inner.config),
-                            SlideNavHit::AskGemini => {
-                                enter_ask_gemini_mode(hwnd, inner);
-                                return;
-                            }
+                        }
+                        if leaving_home_subview {
+                            inner.state.shrink_leave_grace_until =
+                                Some(Instant::now() + crate::notch::state::SHRINK_LEAVE_GRACE_DURATION);
+                        }
+                        if inner.state.active_slide == NotchSlide::Home {
+                            trigger_home_qc_refresh(inner);
                         }
                         if inner.state.active_slide == NotchSlide::Clipboard {
                             refresh_clipboard_history(inner);
                         }
                         stop_auto_collapse_timer(hwnd, inner);
-                if inner.opened_via_shortcut {
-                    reset_shortcut_auto_close_timer(hwnd, inner);
-                }
+                        if inner.opened_via_shortcut {
+                            reset_shortcut_auto_close_timer(hwnd, inner);
+                        }
+                        sync_inner_window_region(hwnd, inner);
                         sync_anim_timer(hwnd, inner);
                         sync_lyrics_timer(hwnd, inner);
                         return;
                     }
 
-                    // 1b. Home slide interactive quick-ask trigger.
+                    // 1b. Home slide: Root Quick Control 2-column & Wi-Fi / Bluetooth sub-views.
                     if inner.state.mode == NotchMode::MediaExpanded
                         && inner.state.active_slide == NotchSlide::Home
                     {
-                        let has_nickname = !inner.config.effective_home_nickname().is_empty();
-                        if let Some(HomeCardHit::AskQuestion) =
-                            HomePaneLayout::compute(pill, has_nickname, inner.dpi_scale)
-                                .hit_test(client_x, client_y)
-                        {
-                            inner.state.hovered_home_card = None;
+                        let home_pill =
+                            home_target_pill_rect(inner.width_px, inner.dpi_scale, &inner.state);
+                        let hit = if inner.state.home_subview == HomeSubView::Root {
+                            hit_home_root(inner, client_x, client_y)
+                        } else {
+                            HomeSubViewLayout::compute(home_pill, inner.dpi_scale).hit_test(
+                                &inner.state,
+                                client_x,
+                                client_y,
+                            )
+                        };
+                        if let Some(hit) = hit {
                             stop_auto_collapse_timer(hwnd, inner);
                             if inner.opened_via_shortcut {
                                 reset_shortcut_auto_close_timer(hwnd, inner);
                             }
-                            enter_ask_gemini_mode(hwnd, inner);
+                            match hit {
+                                HomeCardHit::AskQuestion => {
+                                    inner.state.hovered_home_card = None;
+                                    enter_ask_gemini_mode(hwnd, inner);
+                                    return;
+                                }
+                                HomeCardHit::WifiToggle => {
+                                    // Strictly toggle actual Wi-Fi radio state (never conflated with Ethernet).
+                                    let next = !inner.state.qc.wifi_radio_on;
+                                    inner.state.qc.wifi_radio_on = next;
+                                    if let Some(ref req) = inner.qc_req {
+                                        req.set_wifi_enabled(next);
+                                    }
+                                    sync_anim_timer(hwnd, inner);
+                                }
+                                HomeCardHit::WifiChevron => {
+                                    inner.state.set_home_subview(HomeSubView::Wifi);
+                                    if let Some(ref req) = inner.qc_req {
+                                        req.refresh_wifi(true);
+                                    }
+                                    sync_anim_timer(hwnd, inner);
+                                }
+                                HomeCardHit::BluetoothToggle => {
+                                    let next = !inner.state.qc.bt_radio_on;
+                                    inner.state.qc.bt_radio_on = next;
+                                    if let Some(ref req) = inner.qc_req {
+                                        req.set_bluetooth_enabled(next);
+                                    }
+                                    sync_anim_timer(hwnd, inner);
+                                }
+                                HomeCardHit::BluetoothChevron => {
+                                    inner.state.set_home_subview(HomeSubView::Bluetooth);
+                                    if let Some(ref req) = inner.qc_req {
+                                        req.refresh_bluetooth();
+                                    }
+                                    sync_anim_timer(hwnd, inner);
+                                }
+                                HomeCardHit::DndToggle => {
+                                    let next = !inner.state.qc.dnd_enabled;
+                                    inner.state.qc.dnd_enabled = next;
+                                    if let Some(ref req) = inner.qc_req {
+                                        req.set_dnd(next);
+                                    }
+                                    sync_anim_timer(hwnd, inner);
+                                }
+                                HomeCardHit::PowerModeCycle => {
+                                    let next = inner.state.qc.power_mode.next();
+                                    inner.state.qc.power_mode = next;
+                                    if let Some(ref req) = inner.qc_req {
+                                        req.set_power_mode(next);
+                                    }
+                                    sync_anim_timer(hwnd, inner);
+                                }
+                                HomeCardHit::BrightnessSlider => {
+                                    let Some(pct) = home_root_slider_percent(
+                                        inner,
+                                        HomeSliderKind::Brightness,
+                                        client_x,
+                                    ) else {
+                                        return;
+                                    };
+                                    inner.state.home_dragging_slider =
+                                        Some(HomeSliderKind::Brightness);
+                                    inner.state.qc.brightness_percent = pct;
+                                    if let Some(ref req) = inner.qc_req {
+                                        req.set_brightness(pct);
+                                    }
+                                    capture_mouse = true;
+                                }
+                                HomeCardHit::VolumeMuteToggle => {
+                                    let next = !inner.state.qc.volume_muted;
+                                    inner.state.qc.volume_muted = next;
+                                    if let Some(ref req) = inner.qc_req {
+                                        req.set_mute(next);
+                                    }
+                                }
+                                HomeCardHit::VolumeSlider => {
+                                    let Some(pct) = home_root_slider_percent(
+                                        inner,
+                                        HomeSliderKind::Volume,
+                                        client_x,
+                                    ) else {
+                                        return;
+                                    };
+                                    inner.state.home_dragging_slider = Some(HomeSliderKind::Volume);
+                                    inner.state.qc.volume_percent = pct;
+                                    if pct > 0 {
+                                        inner.state.qc.volume_muted = false;
+                                    }
+                                    if let Some(ref req) = inner.qc_req {
+                                        req.set_volume(pct);
+                                    }
+                                    capture_mouse = true;
+                                }
+                                HomeCardHit::VolumeChevron => {
+                                    inner.state.set_home_subview(HomeSubView::AudioOutput);
+                                    if let Some(ref req) = inner.qc_req {
+                                        req.refresh_audio_outputs();
+                                    }
+                                    sync_anim_timer(hwnd, inner);
+                                }
+                                HomeCardHit::Settings => {
+                                    settings_uri_to_open = Some("ms-settings:");
+                                }
+                                HomeCardHit::SubViewBack => {
+                                    return_home_subview_to_root(hwnd, inner);
+                                }
+                                HomeCardHit::SubViewToggle => {
+                                    exit_wifi_password_focus(hwnd, inner, true);
+                                    inner.state.wifi_context_menu = None;
+                                    match inner.state.home_subview {
+                                        HomeSubView::Wifi => {
+                                            let next = !inner.state.qc.wifi_radio_on;
+                                            inner.state.qc.wifi_radio_on = next;
+                                            inner.state.wifi_expanded_ssid = None;
+                                            inner.state.wifi_password_input.clear();
+                                            if let Some(ref req) = inner.qc_req {
+                                                req.set_wifi_enabled(next);
+                                            }
+                                            sync_anim_timer(hwnd, inner);
+                                        }
+                                        HomeSubView::Bluetooth => {
+                                            let next = !inner.state.qc.bt_radio_on;
+                                            inner.state.qc.bt_radio_on = next;
+                                            if let Some(ref req) = inner.qc_req {
+                                                req.set_bluetooth_enabled(next);
+                                            }
+                                            sync_anim_timer(hwnd, inner);
+                                        }
+                                        HomeSubView::AudioOutput => {
+                                            let muted = !inner.state.qc.volume_muted;
+                                            inner.state.qc.volume_muted = muted;
+                                            if let Some(req) = &inner.qc_req {
+                                                req.set_mute(muted);
+                                            }
+                                        }
+                                        HomeSubView::Root => {}
+                                    }
+                                }
+                                HomeCardHit::SubViewRefresh => {
+                                    inner.state.wifi_context_menu = None;
+                                    match inner.state.home_subview {
+                                        HomeSubView::Wifi => {
+                                            if let Some(ref req) = inner.qc_req {
+                                                req.refresh_wifi(true);
+                                            }
+                                        }
+                                        HomeSubView::Bluetooth => {
+                                            if let Some(ref req) = inner.qc_req {
+                                                req.refresh_bluetooth();
+                                            }
+                                        }
+                                        HomeSubView::AudioOutput => {
+                                            if let Some(ref req) = inner.qc_req {
+                                                req.refresh_audio_outputs();
+                                            }
+                                        }
+                                        HomeSubView::Root => {}
+                                    }
+                                }
+                                HomeCardHit::SubViewFooterSettings => {
+                                    exit_wifi_password_focus(hwnd, inner, false);
+                                    inner.state.wifi_context_menu = None;
+                                    settings_uri_to_open = match inner.state.home_subview {
+                                        HomeSubView::Wifi => Some("ms-settings:network-wifi"),
+                                        HomeSubView::Bluetooth => Some("ms-settings:bluetooth"),
+                                        HomeSubView::AudioOutput => Some("ms-settings:sound"),
+                                        HomeSubView::Root => None,
+                                    };
+                                }
+                                HomeCardHit::WifiInfo(idx) => {
+                                    exit_wifi_password_focus(hwnd, inner, true);
+                                    if let Some(net) = inner.state.qc.wifi_networks.get(idx).cloned()
+                                    {
+                                        let already_open = inner
+                                            .state
+                                            .wifi_context_menu
+                                            .as_ref()
+                                            .is_some_and(|m| m.ssid == net.ssid);
+                                        if already_open {
+                                            inner.state.wifi_context_menu = None;
+                                        } else {
+                                            let sub_layout = HomeSubViewLayout::compute(
+                                                home_pill,
+                                                inner.dpi_scale,
+                                            );
+                                            let (rows, _) = sub_layout.compute_rows(&inner.state);
+                                            let anchor_y = rows
+                                                .get(idx)
+                                                .map(|r| r.main_rect.center().1)
+                                                .unwrap_or(client_y as f32);
+                                            inner.state.wifi_context_menu =
+                                                Some(WifiContextMenuState {
+                                                    ssid: net.ssid,
+                                                    profile_name: net.profile_name,
+                                                    has_profile: net.has_profile,
+                                                    connected: net.connected,
+                                                    secured: net.secured,
+                                                    is_wpa3: net.is_wpa3,
+                                                    signal_quality: net.signal_quality,
+                                                    anchor_y,
+                                                });
+                                        }
+                                    }
+                                }
+                                HomeCardHit::WifiContextForget => {
+                                    if let Some(menu) = inner.state.wifi_context_menu.take() {
+                                        exit_wifi_password_focus(hwnd, inner, true);
+                                        inner.state.wifi_expanded_ssid = None;
+                                        inner.state.wifi_password_input.clear();
+                                        let prof = (!menu.profile_name.is_empty())
+                                            .then_some(menu.profile_name);
+                                        if let Some(ref req) = inner.qc_req {
+                                            req.forget_wifi(menu.ssid, prof);
+                                        }
+                                    }
+                                }
+                                HomeCardHit::WifiContextProperties => {
+                                    inner.state.wifi_context_menu = None;
+                                    exit_wifi_password_focus(hwnd, inner, false);
+                                    settings_uri_to_open = Some("ms-settings:network-wifi");
+                                }
+                                HomeCardHit::WifiRow(idx) => {
+                                    inner.state.wifi_context_menu = None;
+                                    if let Some(net) = inner.state.qc.wifi_networks.get(idx).cloned()
+                                    {
+                                        if net.connected {
+                                            // Already connected; user can click Disconnect or (i).
+                                        } else if !net.secured || net.has_profile {
+                                            exit_wifi_password_focus(hwnd, inner, true);
+                                            inner.state.wifi_expanded_ssid = None;
+                                            inner.state.wifi_password_input.clear();
+                                            inner.state.qc.wifi_connecting_ssid =
+                                                Some(net.ssid.clone());
+                                            inner.state.qc.wifi_error = None;
+                                            let prof = (!net.profile_name.is_empty())
+                                                .then_some(net.profile_name);
+                                            if let Some(ref req) = inner.qc_req {
+                                                req.connect_wifi(net.ssid, prof, None, net.is_wpa3);
+                                            }
+                                        } else if inner
+                                            .state
+                                            .wifi_expanded_ssid
+                                            .as_deref()
+                                            .is_some_and(|s| s == net.ssid)
+                                        {
+                                            // Clicking an already-expanded row collapses it.
+                                            exit_wifi_password_focus(hwnd, inner, true);
+                                            inner.state.wifi_expanded_ssid = None;
+                                            inner.state.wifi_password_input.clear();
+                                            inner.state.wifi_password_revealed = false;
+                                        } else {
+                                            // Expand inline password prompt and acquire focus (holds hover-collapse).
+                                            inner.state.wifi_expanded_ssid = Some(net.ssid);
+                                            inner.state.wifi_password_input.clear();
+                                            inner.state.wifi_password_revealed = false;
+                                            inner.state.qc.wifi_error = None;
+                                            enter_wifi_password_focus(hwnd, inner);
+                                        }
+                                    }
+                                }
+                                HomeCardHit::WifiDisconnect(_) => {
+                                    inner.state.wifi_context_menu = None;
+                                    exit_wifi_password_focus(hwnd, inner, true);
+                                    if let Some(ref req) = inner.qc_req {
+                                        req.disconnect_wifi();
+                                    }
+                                }
+                                HomeCardHit::WifiPasswordInput => {
+                                    inner.state.wifi_context_menu = None;
+                                    enter_wifi_password_focus(hwnd, inner);
+                                }
+                                HomeCardHit::WifiPasswordReveal => {
+                                    inner.state.wifi_password_revealed =
+                                        !inner.state.wifi_password_revealed;
+                                    if !inner.state.wifi_password_focused {
+                                        enter_wifi_password_focus(hwnd, inner);
+                                    }
+                                }
+                                HomeCardHit::WifiPasswordConnect => {
+                                    submit_wifi_password_connect(hwnd, inner);
+                                }
+                                HomeCardHit::BluetoothRow(idx) => {
+                                    if let Some(dev) = inner.state.qc.bt_devices.get(idx).cloned() {
+                                        inner.state.qc.bt_busy_addr = Some(dev.address);
+                                        if let Some(ref req) = inner.qc_req {
+                                            req.toggle_bluetooth_device(
+                                                dev.address,
+                                                !dev.connected,
+                                            );
+                                        }
+                                    }
+                                }
+                                HomeCardHit::AudioMixerToggle => {
+                                    inner.state.toggle_home_mixer();
+                                    sync_inner_window_region(hwnd, inner);
+                                    sync_anim_timer(hwnd, inner);
+                                }
+                                HomeCardHit::AudioOutputRow(idx) => {
+                                    if let Some(dev) = inner.state.qc.audio_devices.get(idx)
+                                        && !dev.is_default
+                                        && inner.state.qc.audio_busy_id.is_none()
+                                        && let Some(req) = &inner.qc_req
+                                    {
+                                        inner.state.qc.audio_busy_id = Some(dev.id.clone());
+                                        inner.state.qc.audio_switch_failed = false;
+                                        req.set_audio_output(dev.id.clone());
+                                    }
+                                }
+                                HomeCardHit::AudioAppMute(idx) => {
+                                    if let Some(session) =
+                                        inner.state.qc.audio_sessions.get_mut(idx)
+                                        && let Some(req) = &inner.qc_req
+                                    {
+                                        session.muted = !session.muted;
+                                        req.set_app_mute(session.key.clone(), session.muted);
+                                    }
+                                }
+                                HomeCardHit::AudioAppVolume(idx) => {
+                                    if let Some(session) = inner.state.qc.audio_sessions.get(idx)
+                                        && inner.qc_req.is_some()
+                                    {
+                                        inner.state.home_audio_drag = Some(session.key.clone());
+                                        update_home_app_volume(inner, client_x);
+                                        capture_mouse = true;
+                                    }
+                                }
+                            }
+                            if inner.timer_interval_ms.is_none() {
+                                hide_hwnd = render_now_or_fault(hwnd, inner);
+                            }
+                            return;
+                        } else if inner.state.wifi_context_menu.is_some()
+                            || inner.state.wifi_password_focused
+                        {
+                            // Clicking neutral background dismisses Wi-Fi context menu or releases password focus.
+                            inner.state.wifi_context_menu = None;
+                            exit_wifi_password_focus(hwnd, inner, true);
+                            if inner.timer_interval_ms.is_none() {
+                                hide_hwnd = render_now_or_fault(hwnd, inner);
+                            }
                             return;
                         }
                     }
@@ -6498,19 +7806,30 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     reset_shortcut_auto_close_timer(hwnd, inner);
                 }
                                 match hit {
+                                    TimerHit::Segment(seg) => {
+                                        stop_timer_done_alarm();
+                                        let was_editing = inner.state.timer_edit_segment.is_some();
+                                        if inner.state.timer_begin_edit(seg) && !was_editing {
+                                            inner.focus_manager.enter_active_mode();
+                                        }
+                                    }
                                     TimerHit::Preset(secs) => {
+                                        exit_timer_editing(hwnd, inner, false, true);
                                         stop_timer_done_alarm();
                                         inner.state.timer_set_preset(secs);
                                     }
                                     TimerHit::Adjust(delta) => {
+                                        exit_timer_editing(hwnd, inner, true, true);
                                         stop_timer_done_alarm();
                                         let _ = inner.state.timer_adjust_secs(delta);
                                     }
                                     TimerHit::StartPause => {
+                                        exit_timer_editing(hwnd, inner, true, true);
                                         stop_timer_done_alarm();
                                         inner.state.timer_toggle();
                                     }
                                     TimerHit::Reset => {
+                                        exit_timer_editing(hwnd, inner, false, true);
                                         stop_timer_done_alarm();
                                         inner.state.timer_reset();
                                     }
@@ -6556,16 +7875,21 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                                 ClipboardPaneLayout::compute(pill, &inner.state, inner.dpi_scale);
                             if layout.clear_rect.contains_px(client_x, client_y) {
                                 stop_auto_collapse_timer(hwnd, inner);
-                if inner.opened_via_shortcut {
-                    reset_shortcut_auto_close_timer(hwnd, inner);
-                }
+                                if inner.opened_via_shortcut {
+                                    reset_shortcut_auto_close_timer(hwnd, inner);
+                                }
+                                let was_populated = !inner.state.file_shelf.is_empty();
                                 inner.state.clipboard_history.clear();
                                 inner.state.clipboard_scroll = 0;
                                 inner.state.clipboard_copied = None;
-                                inner.state.file_shelf.clear();
-                                inner.state.file_shelf_scroll = 0;
-                                inner.state.file_shelf_hovered = None;
-                                inner.state.file_shelf_feedback = None;
+                                inner.state.clear_file_shelf();
+                                inner.renderer.clear_clip_thumbs();
+                                inner.file_shelf_drag_candidate = None;
+                                if was_populated {
+                                    inner.state.set_mode(NotchMode::MediaExpanded, &inner.config);
+                                    sync_inner_window_region(hwnd, inner);
+                                    sync_anim_timer(hwnd, inner);
+                                }
                                 if inner.timer_interval_ms.is_none() {
                                     hide_hwnd = render_now_or_fault(hwnd, inner);
                                 }
@@ -6573,10 +7897,17 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                             }
                             if let Some(idx) = layout.hit_test_file_remove(client_x, client_y) {
                                 stop_auto_collapse_timer(hwnd, inner);
-                if inner.opened_via_shortcut {
-                    reset_shortcut_auto_close_timer(hwnd, inner);
-                }
+                                if inner.opened_via_shortcut {
+                                    reset_shortcut_auto_close_timer(hwnd, inner);
+                                }
+                                inner.file_shelf_drag_candidate = None;
                                 inner.state.remove_file_shelf_item(idx);
+                                inner.renderer.sync_clip_thumbnails(&inner.state.file_shelf);
+                                if inner.state.file_shelf.is_empty() {
+                                    inner.state.set_mode(NotchMode::MediaExpanded, &inner.config);
+                                    sync_inner_window_region(hwnd, inner);
+                                    sync_anim_timer(hwnd, inner);
+                                }
                                 if inner.timer_interval_ms.is_none() {
                                     hide_hwnd = render_now_or_fault(hwnd, inner);
                                 }
@@ -6584,35 +7915,13 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                             }
                             if let Some(idx) = layout.hit_test_file_row(client_x, client_y) {
                                 stop_auto_collapse_timer(hwnd, inner);
-                if inner.opened_via_shortcut {
-                    reset_shortcut_auto_close_timer(hwnd, inner);
-                }
-                                if let Some(item) = inner.state.file_shelf.get(idx) {
-                                    if !item.path.exists() {
-                                        inner.state.file_shelf_feedback = Some((
-                                            "File is missing".to_owned(),
-                                            Instant::now(),
-                                        ));
-                                    } else {
-                                        match copy_path_to_clipboard(hwnd, &item.path) {
-                                            Ok(()) => {
-                                                inner.state.file_shelf_feedback = Some((
-                                                    "File copied".to_owned(),
-                                                    Instant::now(),
-                                                ));
-                                            }
-                                            Err(message) => {
-                                                inner.state.file_shelf_feedback = Some((
-                                                    message.to_owned(),
-                                                    Instant::now(),
-                                                ));
-                                            }
-                                        }
-                                    }
+                                if inner.opened_via_shortcut {
+                                    reset_shortcut_auto_close_timer(hwnd, inner);
                                 }
-                                if inner.timer_interval_ms.is_none() {
-                                    hide_hwnd = render_now_or_fault(hwnd, inner);
-                                }
+                                // Defer copy until `WM_LBUTTONUP`; dragging past `SM_CXDRAG`/`SM_CYDRAG`
+                                // triggers native OLE `DoDragDrop` instead.
+                                inner.file_shelf_drag_candidate = Some((idx, client_x, client_y));
+                                capture_mouse = true;
                                 return;
                             }
                             if let Some(idx) = layout.hit_test_row(client_x, client_y) {
@@ -6914,6 +8223,12 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
             if let Some(url) = url_to_open {
                 open_url_in_default_browser(url);
             }
+            if launch_settings {
+                crate::win32::tray::launch_settings_app();
+            }
+            if let Some(uri) = settings_uri_to_open {
+                crate::win32::system_status::open_windows_settings_uri(uri);
+            }
             LRESULT(0)
         }
 
@@ -6924,10 +8239,18 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     return;
                 };
                 let inner = &mut *inner_guard;
+                inner.file_shelf_drag_candidate = None;
                 if inner.notepad_dragging_selection {
                     inner.notepad_dragging_selection = false;
                     if inner.state.notes_selection_anchor == Some(inner.state.notes_cursor) {
                         inner.state.notes_selection_anchor = None;
+                    }
+                }
+                let was_dragging_audio = inner.state.home_audio_drag.take().is_some();
+                if was_dragging_audio || inner.state.home_dragging_slider.is_some() {
+                    inner.state.home_dragging_slider = None;
+                    if inner.timer_interval_ms.is_none() {
+                        hide_hwnd = render_now_or_fault(hwnd, inner);
                     }
                 }
                 if inner.state.is_seeking {
@@ -6960,6 +8283,30 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     return;
                 }
 
+                if let Some((idx, _, _)) = inner.file_shelf_drag_candidate.take() {
+                    release_capture = true;
+                    if let Some(item) = inner.state.file_shelf.get(idx) {
+                        if !item.path.exists() {
+                            inner.state.file_shelf_feedback =
+                                Some(("File is missing".to_owned(), Instant::now()));
+                        } else {
+                            match copy_path_to_clipboard(hwnd, &item.path) {
+                                Ok(()) => {
+                                    inner.state.file_shelf_feedback =
+                                        Some(("File copied".to_owned(), Instant::now()));
+                                }
+                                Err(message) => {
+                                    inner.state.file_shelf_feedback =
+                                        Some((message.to_owned(), Instant::now()));
+                                }
+                            }
+                        }
+                    }
+                    if inner.timer_interval_ms.is_none() {
+                        hide_hwnd = render_now_or_fault(hwnd, inner);
+                    }
+                    return;
+                }
                 if inner.notepad_dragging_selection {
                     inner.notepad_dragging_selection = false;
                     release_capture = true;
@@ -6967,6 +8314,38 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                         inner.state.notes_selection_anchor = None;
                     }
                     request_notepad_repaint(hwnd, inner);
+                    return;
+                }
+                if inner.state.home_audio_drag.is_some() {
+                    update_home_app_volume(inner, client_x);
+                    inner.state.home_audio_drag = None;
+                    release_capture = true;
+                    hide_hwnd = render_now_or_fault(hwnd, inner);
+                    return;
+                }
+                if let Some(slider_kind) = inner.state.home_dragging_slider.take() {
+                    release_capture = true;
+                    let Some(pct) = home_root_slider_percent(inner, slider_kind, client_x) else {
+                        return;
+                    };
+                    match slider_kind {
+                        HomeSliderKind::Brightness => {
+                            inner.state.qc.brightness_percent = pct;
+                            if let Some(ref req) = inner.qc_req {
+                                req.set_brightness(pct);
+                            }
+                        }
+                        HomeSliderKind::Volume => {
+                            inner.state.qc.volume_percent = pct;
+                            if pct > 0 {
+                                inner.state.qc.volume_muted = false;
+                            }
+                            if let Some(ref req) = inner.qc_req {
+                                req.set_volume(pct);
+                            }
+                        }
+                    }
+                    hide_hwnd = render_now_or_fault(hwnd, inner);
                     return;
                 }
                 if inner.state.is_seeking {
@@ -7016,6 +8395,9 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     if pill.contains_px(client_x, client_y)
                         && inner.state.on_compact_click(&inner.config)
                     {
+                        if inner.state.active_slide == NotchSlide::Home {
+                            trigger_home_qc_refresh(inner);
+                        }
                         stop_auto_collapse_timer(hwnd, inner);
                 if inner.opened_via_shortcut {
                     reset_shortcut_auto_close_timer(hwnd, inner);
@@ -7103,7 +8485,46 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     return;
                 };
                 let inner = &mut *inner_guard;
-                if inner.state.faulted || inner.state.mode != NotchMode::Spotlight {
+                if inner.state.faulted {
+                    return;
+                }
+                // Right-click on a Wi-Fi network row inside Home Wi-Fi sub-view opens Forget / Properties menu.
+                if inner.state.mode == NotchMode::MediaExpanded
+                    && inner.state.active_slide == NotchSlide::Home
+                    && inner.state.home_subview == HomeSubView::Wifi
+                {
+                    let home_pill =
+                        home_target_pill_rect(inner.width_px, inner.dpi_scale, &inner.state);
+                    let sub_layout = HomeSubViewLayout::compute(home_pill, inner.dpi_scale);
+                    if let Some((idx, anchor_y)) =
+                        sub_layout.hit_test_wifi_row_index(&inner.state, client_x, client_y)
+                    {
+                        if let Some(net) = inner.state.qc.wifi_networks.get(idx).cloned() {
+                            exit_wifi_password_focus(hwnd, inner, true);
+                            inner.state.wifi_context_menu = Some(WifiContextMenuState {
+                                ssid: net.ssid,
+                                profile_name: net.profile_name,
+                                has_profile: net.has_profile,
+                                connected: net.connected,
+                                secured: net.secured,
+                                is_wpa3: net.is_wpa3,
+                                signal_quality: net.signal_quality,
+                                anchor_y,
+                            });
+                            stop_auto_collapse_timer(hwnd, inner);
+                            if inner.timer_interval_ms.is_none() {
+                                hide_hwnd = render_now_or_fault(hwnd, inner);
+                            }
+                        }
+                    } else if inner.state.wifi_context_menu.is_some() {
+                        inner.state.wifi_context_menu = None;
+                        if inner.timer_interval_ms.is_none() {
+                            hide_hwnd = render_now_or_fault(hwnd, inner);
+                        }
+                    }
+                    return;
+                }
+                if inner.state.mode != NotchMode::Spotlight {
                     return;
                 }
                 if let Some(idx) = inner.state.hit_test_spotlight_row(
@@ -7615,6 +9036,51 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
             LRESULT(0)
         }
 
+        WM_APP_NOTCH_QC_EVENT => {
+            let mut hide_hwnd = false;
+            let _ = with_window_inner(hwnd, |rc| {
+                let Ok(mut inner_guard) = rc.try_borrow_mut() else {
+                    return;
+                };
+                let inner = &mut *inner_guard;
+
+                let latest = inner.qc_rx.as_ref().and_then(QuickControlReceiver::take_latest);
+                let Some(snap) = latest else {
+                    return;
+                };
+                hide_hwnd = apply_or_defer_qc_snapshot(hwnd, inner, snap);
+            });
+
+            if hide_hwnd {
+                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+            }
+            LRESULT(0)
+        }
+
+        WM_APP_NOTCH_CLIP_THUMB_READY => {
+            let mut hide_hwnd = false;
+            let _ = with_window_inner(hwnd, |rc| {
+                let Ok(mut inner_guard) = rc.try_borrow_mut() else {
+                    return;
+                };
+                let inner = &mut *inner_guard;
+                if inner.state.faulted {
+                    return;
+                }
+                if inner.renderer.drain_clip_thumbnails()
+                    && inner.state.mode == NotchMode::MediaExpanded
+                    && inner.state.active_slide == NotchSlide::Clipboard
+                    && inner.timer_interval_ms.is_none()
+                {
+                    hide_hwnd = render_now_or_fault(hwnd, inner);
+                }
+            });
+            if hide_hwnd {
+                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+            }
+            LRESULT(0)
+        }
+
         WM_APP_NOTCH_LYCODUCK_READY => {
             let mut hide_hwnd = false;
             let _ = with_window_inner(hwnd, |rc| {
@@ -7782,8 +9248,10 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     // In click-to-expand mode (`expand_on_hover == false`), clicking another
                     // foreground window collapses an open expanded tray immediately.
                     if !inner.config.expand_on_hover
+                        && !inner.state.is_home_subview_open()
                         && !inner.state.translate.editing
                         && !inner.state.notepad_editing
+                        && !inner.state.is_timer_editing()
                         && !inner.state.is_adding_task
                         && matches!(
                             inner.state.mode,
@@ -7836,11 +9304,14 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     }
 
                     // Do not let background occlusion debounces interrupt an active Spotlight,
-                    // Ask Gemini, or keyboard-focused editor session (Translate / Notepad / Add Task).
+                    // Ask Gemini, Home sub-view (or tab transition out of it), or keyboard-focused editor.
                     if inner.state.mode == NotchMode::Spotlight
                         || inner.state.mode == NotchMode::AskGemini
+                        || inner.state.is_home_subview_open()
+                        || inner.state.is_home_subview_leaving_tab()
                         || inner.state.translate.editing
                         || inner.state.notepad_editing
+                        || inner.state.is_timer_editing()
                         || inner.state.is_adding_task
                     {
                         return;
@@ -7855,6 +9326,34 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                         .state
                         .should_force_non_floating_on_maximized(occlusion, next_hidden);
                     let topbar_changed = prev_maximized_topbar != inner.state.is_maximized_topbar;
+
+                    // When a background maximized window regains focus (e.g. after releasing
+                    // Home sub-view activation while switching tabs), do NOT collapse an
+                    // actively hovered/open expanded Notch to PeekBar; only true Fullscreen
+                    // forces immediate hiding.
+                    if occlusion == WindowOcclusion::Maximized
+                        && matches!(
+                            inner.state.mode,
+                            NotchMode::MediaExpanded | NotchMode::LyricsSplit
+                        )
+                    {
+                        let mut pt = POINT::default();
+                        let cursor_inside = unsafe { GetCursorPos(&mut pt) }.is_ok()
+                            && unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool()
+                            && inner
+                                .state
+                                .hover_hit_rect(inner.width_px as f32, inner.dpi_scale)
+                                .contains_px(pt.x, pt.y);
+                        if cursor_inside || inner.opened_via_shortcut {
+                            if topbar_changed {
+                                let target_offset = inner.state.effective_floating_offset_y_dip();
+                                inner.state.offset_y.set_target(target_offset);
+                                sync_inner_window_region(hwnd, inner);
+                                sync_anim_timer(hwnd, inner);
+                            }
+                            return;
+                        }
+                    }
 
                     match next_hidden {
                         Some(behavior) => {
@@ -8093,6 +9592,14 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                         }
                     }
 
+                    if inner.state.is_home_visible()
+                        && inner.state.home_subview == HomeSubView::AudioOutput
+                        && inner.state.home_audio_drag.is_none()
+                        && let Some(req) = &inner.qc_req
+                    {
+                        req.refresh_audio_outputs();
+                    }
+
                     // 1 Hz utility upkeep: keep the countdown accurate even while the Timer
                     // page is not visible, and poll clipboard text only while its page is open.
                     if inner.state.timer_tick(now) {
@@ -8234,7 +9741,12 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                         || inner.state.drag_hover_active
                         || inner.state.translate.editing
                         || inner.state.notepad_editing
+                        || inner.state.is_timer_editing()
                         || inner.state.is_adding_task
+                        || inner.state.is_home_subview_open()
+                        || inner.state.is_home_subview_leaving_tab()
+                        || inner.state.home_dragging_slider.is_some()
+                        || inner.state.home_audio_drag.is_some()
                         || !matches!(
                             inner.state.mode,
                             NotchMode::MediaExpanded | NotchMode::LyricsSplit
@@ -8281,7 +9793,12 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                         || inner.config.shortcut_auto_close_mode != ShortcutAutoCloseMode::AutoClose5s
                         || inner.state.translate.editing
                         || inner.state.notepad_editing
+                        || inner.state.is_timer_editing()
                         || inner.state.is_adding_task
+                        || inner.state.is_home_subview_open()
+                        || inner.state.is_home_subview_leaving_tab()
+                        || inner.state.home_dragging_slider.is_some()
+                        || inner.state.home_audio_drag.is_some()
                         || !matches!(
                             inner.state.mode,
                             NotchMode::MediaExpanded | NotchMode::LyricsSplit
@@ -8289,7 +9806,7 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     {
                         return;
                     }
-                    collapse_notch_from_shortcut(hwnd, inner);
+                    collapse_notch(hwnd, inner, false);
                 });
                 return LRESULT(0);
             }
@@ -8305,6 +9822,10 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                     if inner.state.faulted
                         || !inner.config.enabled
                         || inner.state.mode != NotchMode::MediaExpanded
+                        || inner.state.is_home_subview_open()
+                        || inner.state.is_home_subview_leaving_tab()
+                        || inner.state.home_dragging_slider.is_some()
+                        || inner.state.home_audio_drag.is_some()
                     {
                         return;
                     }
@@ -8461,6 +9982,29 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                 return LRESULT(0);
             }
 
+            if wparam.0 == HOME_WIFI_CARET_TIMER_ID {
+                let mut hide_hwnd = false;
+                let _ = with_window_inner(hwnd, |rc| {
+                    let Ok(mut inner_guard) = rc.try_borrow_mut() else {
+                        return;
+                    };
+                    let inner = &mut *inner_guard;
+                    if inner.state.faulted || !inner.state.is_home_text_input_focused() {
+                        stop_home_wifi_caret_timer(hwnd, inner);
+                        return;
+                    }
+                    inner.state.wifi_password_caret_visible =
+                        !inner.state.wifi_password_caret_visible;
+                    if inner.timer_interval_ms.is_none() {
+                        hide_hwnd = render_now_or_fault(hwnd, inner);
+                    }
+                });
+                if hide_hwnd {
+                    let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+                }
+                return LRESULT(0);
+            }
+
             if wparam.0 == CHAT_CARET_TIMER_ID {
                 let mut hide_hwnd = false;
                 let _ = with_window_inner(hwnd, |rc| {
@@ -8534,9 +10078,13 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
                 sync_inner_window_region(hwnd, inner);
 
                 if should_hide_hwnd_after_settle(inner) {
+                    let _ = flush_pending_qc_snapshot(hwnd, inner);
                     stop_anim_timer(hwnd, inner);
                     hide_hwnd = true;
                 } else {
+                    if !inner.state.is_animating() {
+                        hide_hwnd = flush_pending_qc_snapshot(hwnd, inner);
+                    }
                     sync_anim_timer(hwnd, inner);
                 }
             });
@@ -8588,6 +10136,7 @@ fn handle_wnd_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
             let _ = unsafe { KillTimer(Some(hwnd), TRANSLATE_DEBOUNCE_TIMER_ID) };
             let _ = unsafe { KillTimer(Some(hwnd), TRANSLATE_CARET_TIMER_ID) };
             let _ = unsafe { KillTimer(Some(hwnd), CHAT_CARET_TIMER_ID) };
+            let _ = unsafe { KillTimer(Some(hwnd), HOME_WIFI_CARET_TIMER_ID) };
             let _ = unsafe { KillTimer(Some(hwnd), SHORTCUT_AUTO_CLOSE_TIMER_ID) };
             let _ = unsafe { KillTimer(Some(hwnd), NOTEPAD_SAVE_TIMER_ID) };
             let _ = unsafe { KillTimer(Some(hwnd), LYCODUCK_IDLE_EVICT_TIMER_ID) };
