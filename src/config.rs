@@ -204,6 +204,10 @@ pub struct AppConfig {
     pub stage_manager_enabled: bool,
     #[serde(default)]
     pub pinned_apps: Vec<PinnedApp>,
+    /// Pinned tray / background utility apps rendered in the right utility group
+    /// (`| [Recycle Bin] [Task Manager] [pinned_tray_apps...] [^]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_tray_apps: Vec<PinnedApp>,
     /// Lowercase keys (`aumid` / `exe` / `path`) of Windows Taskbar `.lnk` pins explicitly
     /// unpinned by the user from `lyco-shell`'s Dock so auto-sync does not re-add them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -294,6 +298,7 @@ impl Default for AppConfig {
                 match_exe: Some("explorer.exe".to_owned()),
                 aumid: None,
             }],
+            pinned_tray_apps: Vec::new(),
             hidden_taskbar_pins: Vec::new(),
             notch: NotchConfig::default(),
             spotlight: SpotlightConfig::default(),
@@ -438,6 +443,29 @@ impl AppConfig {
     pub fn unpin_app_at(&mut self, index: usize) -> Option<PinnedApp> {
         if index < self.pinned_apps.len() {
             Some(self.pinned_apps.remove(index))
+        } else {
+            None
+        }
+    }
+
+    /// Appends `app` to `pinned_tray_apps` (right Dock utility group) if not already pinned.
+    pub fn pin_tray_app(&mut self, app: PinnedApp) -> bool {
+        let new_key = app.dedup_key();
+        if self
+            .pinned_tray_apps
+            .iter()
+            .any(|existing| existing.dedup_key() == new_key)
+        {
+            return false;
+        }
+        self.pinned_tray_apps.push(app);
+        true
+    }
+
+    /// Removes the pinned tray utility entry at `index` if valid.
+    pub fn unpin_tray_app_at(&mut self, index: usize) -> Option<PinnedApp> {
+        if index < self.pinned_tray_apps.len() {
+            Some(self.pinned_tray_apps.remove(index))
         } else {
             None
         }

@@ -108,27 +108,73 @@ pub fn emergency_remove_tray_icon() {
     tracing::debug!("Removed lyco-shell System Tray icon (NIM_DELETE)");
 }
 
-/// Launches `lyco-settings.exe` from the same folder as `lyco-shell.exe` via `explorer.exe`
-/// so the settings UI runs at normal Medium Integrity instead of inheriting `uiAccess="true"`.
-pub fn launch_settings_app() {
-    let settings_path = match std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|dir| dir.join(SETTINGS_EXE_NAME)))
-    {
-        Some(path) => path,
-        None => {
-            tracing::warn!("Could not resolve current_exe directory to launch lyco-settings.exe");
-            return;
+/// Resolves `lyco-settings.exe` across installed release and local dev (`target/debug`,
+/// `target/release`, `lyco-settings/src-tauri/target/...`) layouts.
+fn resolve_settings_exe_path() -> Option<std::path::PathBuf> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            // 1. Same directory as `lyco-shell.exe` (installed release build).
+            candidates.push(dir.join(SETTINGS_EXE_NAME));
+            // 2. Local Cargo dev/release layout (`target/debug` or `target/release` -> repo root).
+            if let Some(repo_root) = dir.parent().and_then(|p| p.parent()) {
+                candidates.push(
+                    repo_root
+                        .join("lyco-settings")
+                        .join("src-tauri")
+                        .join("target")
+                        .join("release")
+                        .join(SETTINGS_EXE_NAME),
+                );
+                candidates.push(
+                    repo_root
+                        .join("lyco-settings")
+                        .join("src-tauri")
+                        .join("target")
+                        .join("debug")
+                        .join(SETTINGS_EXE_NAME),
+                );
+            }
         }
-    };
-
-    if !settings_path.exists() {
-        tracing::warn!(
-            path = %settings_path.display(),
-            "lyco-settings.exe not found beside lyco-shell.exe; skipping launch"
-        );
-        return;
     }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(
+            cwd.join("lyco-settings")
+                .join("src-tauri")
+                .join("target")
+                .join("release")
+                .join(SETTINGS_EXE_NAME),
+        );
+        candidates.push(
+            cwd.join("lyco-settings")
+                .join("src-tauri")
+                .join("target")
+                .join("debug")
+                .join(SETTINGS_EXE_NAME),
+        );
+    }
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        candidates.push(
+            std::path::PathBuf::from(pf)
+                .join("lyco-shell")
+                .join(SETTINGS_EXE_NAME),
+        );
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Launches `lyco-settings.exe` via `explorer.exe` so the settings UI runs at normal
+/// Medium Integrity instead of inheriting `uiAccess="true"`.
+/// Falls back to Windows Settings (`ms-settings:`) with a warning log if `lyco-settings.exe`
+/// has not been built/installed yet in a dev environment.
+pub fn launch_settings_app() {
+    let Some(settings_path) = resolve_settings_exe_path() else {
+        tracing::warn!(
+            "lyco-settings.exe not found beside lyco-shell.exe, in lyco-settings/src-tauri/target, or Program Files; opening Windows Settings fallback"
+        );
+        crate::win32::system_status::open_windows_settings_uri("ms-settings:");
+        return;
+    };
 
     // Launch through `explorer.exe "<full_path>"` so `lyco-settings.exe` drops the
     // `uiAccess="true"` token and runs in standard Medium Integrity (required for WebView2).

@@ -7,6 +7,7 @@ pub mod ics;
 pub mod lyrics;
 pub mod notif;
 pub mod providers;
+pub mod quick_control;
 pub mod renderer;
 pub mod state;
 pub mod sysmon;
@@ -36,6 +37,9 @@ pub use lyrics::{
 };
 pub use notif::{WM_APP_NOTCH_NOTIF_EVENT, WhatsAppNotification};
 pub use providers::{DecodedBitmap, MediaCommand, MediaSnapshot, NotchEvent, WM_APP_NOTCH_EVENT};
+pub use quick_control::{
+    QuickControlReceiver, QuickControlRequester, QuickControlSnapshot, WM_APP_NOTCH_QC_EVENT,
+};
 pub use state::{
     AskGeminiLayout, ExpandedMediaLayout, LyricsSplitLayout, MediaButton, NotchMode, NotchState,
     PillRect, Spring1D, TranslatePaneLayout,
@@ -53,6 +57,7 @@ use ics::IcsWorkerHandle;
 use lyrics::LyricsWorkerHandle;
 use notif::NotifWorkerHandle;
 use providers::smtc::SmtcWorkerHandle;
+use quick_control::QuickControlWorkerHandle;
 use sysmon::SysMonWorkerHandle;
 use translate::TranslateWorkerHandle;
 
@@ -79,6 +84,7 @@ pub struct NotchController {
     notif_worker: Option<NotifWorkerHandle>,
     activity_worker: Option<ActivityWorkerHandle>,
     sysmon_worker: Option<SysMonWorkerHandle>,
+    qc_worker: Option<QuickControlWorkerHandle>,
     window: Option<NotchWindow>,
     active: bool,
 }
@@ -101,6 +107,7 @@ impl NotchController {
                 notif_worker: None,
                 activity_worker: None,
                 sysmon_worker: None,
+                qc_worker: None,
                 window: None,
                 active: false,
             });
@@ -120,6 +127,7 @@ impl NotchController {
                 notif_worker: None,
                 activity_worker: None,
                 sysmon_worker: None,
+                qc_worker: None,
                 window: None,
                 active: false,
             });
@@ -138,6 +146,7 @@ impl NotchController {
         let notif_worker = attach_notif_provider(&mut win);
         let activity_worker = attach_activity_provider(&mut win);
         let sysmon_worker = attach_sysmon_provider(&mut win);
+        let qc_worker = attach_quick_control_provider(&mut win);
 
         Ok(Self {
             gpu: Some(gpu),
@@ -152,6 +161,7 @@ impl NotchController {
             notif_worker,
             activity_worker,
             sysmon_worker,
+            qc_worker,
             window: Some(win),
             active: true,
         })
@@ -220,6 +230,9 @@ impl NotchController {
             if let Some(mut worker) = self.sysmon_worker.take() {
                 worker.shutdown();
             }
+            if let Some(mut worker) = self.qc_worker.take() {
+                worker.shutdown();
+            }
             if let Some(mut win) = self.window.take() {
                 win.destroy();
             }
@@ -265,6 +278,9 @@ impl NotchController {
             if let Some(mut old_worker) = self.sysmon_worker.take() {
                 old_worker.shutdown();
             }
+            if let Some(mut old_worker) = self.qc_worker.take() {
+                old_worker.shutdown();
+            }
             if let Some(mut old_win) = self.window.take() {
                 old_win.destroy();
             }
@@ -283,6 +299,7 @@ impl NotchController {
                         self.notif_worker = attach_notif_provider(&mut win);
                         self.activity_worker = attach_activity_provider(&mut win);
                         self.sysmon_worker = attach_sysmon_provider(&mut win);
+                        self.qc_worker = attach_quick_control_provider(&mut win);
                         self.window = Some(win);
                         self.state.faulted = false;
                         self.active = true;
@@ -326,6 +343,9 @@ impl NotchController {
             worker.shutdown();
         }
         if let Some(mut worker) = self.sysmon_worker.take() {
+            worker.shutdown();
+        }
+        if let Some(mut worker) = self.qc_worker.take() {
             worker.shutdown();
         }
         if let Some(mut win) = self.window.take() {
@@ -402,6 +422,12 @@ fn attach_activity_provider(win: &mut NotchWindow) -> Option<ActivityWorkerHandl
 fn attach_sysmon_provider(win: &mut NotchWindow) -> Option<SysMonWorkerHandle> {
     let (handle, requester, sysmon_rx) = SysMonWorkerHandle::spawn(win.hwnd());
     win.attach_sysmon_channels(sysmon_rx, requester);
+    Some(handle)
+}
+
+fn attach_quick_control_provider(win: &mut NotchWindow) -> Option<QuickControlWorkerHandle> {
+    let (handle, requester, qc_rx) = QuickControlWorkerHandle::spawn(win.hwnd());
+    win.attach_quick_control_channels(qc_rx, requester);
     Some(handle)
 }
 

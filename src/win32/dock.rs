@@ -14,21 +14,25 @@ use windows::Win32::Foundation::{
     LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
+    D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
-    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1Bitmap1, ID2D1DeviceContext,
-    ID2D1Image, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1Bitmap1,
+    ID2D1DeviceContext, ID2D1Factory, ID2D1Image, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle,
 };
 use windows::Foundation::Numerics::Vector2;
 use windows::Win32::Graphics::DirectComposition::{IDCompositionTarget, IDCompositionVisual};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_MEDIUM,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
@@ -72,8 +76,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_LWIN, VK_RBUTTON,
 };
 use windows::Win32::UI::Shell::{
-    ABN_POSCHANGED, IShellItemImageFactory, SHCreateItemFromParsingName, SHFILEINFOW, SHGFI_ICON,
-    SHGFI_LARGEICON, SHGetFileInfoW, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, ShellExecuteW,
+    ABN_POSCHANGED, IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName, SHFILEINFOW,
+    SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW, SIGDN_NORMALDISPLAY, SIIGBF_BIGGERSIZEOK,
+    SIIGBF_ICONONLY, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -82,8 +87,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, GetShellWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextW, GetWindowThreadProcessId, HICON, HMENU, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST,
     ICON_BIG, ICON_SMALL2, IDC_ARROW, IDC_HAND, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    KillTimer, LoadCursorW, MA_NOACTIVATE, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    KillTimer, LoadCursorW, MA_NOACTIVATE, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassExW,
     RegisterWindowMessageW, SC_MINIMIZE, SC_TASKLIST, SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOW,
     SW_SHOWNORMAL, SW_SHOWNOACTIVATE,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
@@ -1184,10 +1189,58 @@ fn step_click_scale_spring(scale: &mut f32, velocity: &mut f32, is_pressed: bool
     }
 }
 
+/// Pinned tray / background utility item rendered in the right utility group
+/// (`| [Recycle Bin] [Task Manager] [pinned_tray_apps...] [^]`) with full magnification & click bounce.
+#[derive(Debug, Clone)]
+struct DockTrayAppItem {
+    pin: PinnedApp,
+    path_key: String,
+    aumid_key: Option<String>,
+    label_utf16: Vec<u16>,
+    scale: f32,
+    scale_target: f32,
+    hover_progress: f32,
+    hover_target: f32,
+    click_scale: f32,
+    click_velocity: f32,
+    is_pressed: bool,
+}
+
+impl DockTrayAppItem {
+    fn from_pin(pin: PinnedApp) -> Self {
+        let path_key = pin.path.trim().to_ascii_lowercase();
+        let aumid_key = pin.effective_aumid_lower();
+        let label_utf16: Vec<u16> = pin.name.encode_utf16().collect();
+        Self {
+            pin,
+            path_key,
+            aumid_key,
+            label_utf16,
+            scale: 1.0,
+            scale_target: 1.0,
+            hover_progress: 0.0,
+            hover_target: 0.0,
+            click_scale: 1.0,
+            click_velocity: 0.0,
+            is_pressed: false,
+        }
+    }
+
+    fn is_animating(&self) -> bool {
+        self.is_pressed
+            || (self.scale - self.scale_target).abs() > ICON_ANIM_SETTLE_EPS
+            || (self.hover_progress - self.hover_target).abs() > ICON_ANIM_SETTLE_EPS
+            || (self.click_scale - 1.0).abs() > ICON_ANIM_SETTLE_EPS
+            || self.click_velocity.abs() > ICON_ANIM_SETTLE_EPS
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PressedDockTarget {
     Start,
     App(String),
+    Shortcut(DockShortcut),
+    TrayApp(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1196,6 +1249,7 @@ enum DockHoverTarget {
     Start,
     App(usize),
     Shortcut(DockShortcut),
+    TrayApp(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1207,15 +1261,6 @@ enum DockShortcut {
 
 impl DockShortcut {
     const ALL: [Self; 3] = [Self::RecycleBin, Self::TaskManager, Self::HiddenIcons];
-
-    fn glyph(self, overflow_open: bool) -> PCWSTR {
-        match self {
-            Self::RecycleBin => w!("\u{E74D}"), // Delete
-            Self::TaskManager => w!("\u{E80A}"), // System
-            Self::HiddenIcons if overflow_open => w!("\u{E70D}"), // ChevronDown
-            Self::HiddenIcons => w!("\u{E70E}"), // ChevronUp
-        }
-    }
 
     fn label(self) -> PCWSTR {
         match self {
@@ -1231,6 +1276,7 @@ enum TooltipItem {
     Start,
     App(usize),
     Shortcut(DockShortcut),
+    TrayApp(usize),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1243,9 +1289,12 @@ struct DockLayout {
     pinned_divider_x: Option<f32>,
     app_rects: Vec<D2D_RECT_F>,
     app_rest_centers_x: Vec<f32>,
-    apps_zone_right: f32,
+    magnify_zone_right: f32,
     shortcuts_divider_x: Option<f32>,
     shortcut_rects: [D2D_RECT_F; DockShortcut::ALL.len()],
+    shortcut_rest_centers_x: [f32; 2],
+    tray_app_rects: Vec<D2D_RECT_F>,
+    tray_app_rest_centers_x: Vec<f32>,
 }
 
 impl DockLayout {
@@ -1267,6 +1316,11 @@ impl DockLayout {
         for (idx, &rc) in self.app_rects.iter().enumerate() {
             if rect_contains(rc, x, y) {
                 return DockHoverTarget::App(idx);
+            }
+        }
+        for (idx, &rc) in self.tray_app_rects.iter().enumerate() {
+            if x >= rc.left && x <= rc.right {
+                return DockHoverTarget::TrayApp(idx);
             }
         }
         for (shortcut, rect) in DockShortcut::ALL.into_iter().zip(self.shortcut_rects) {
@@ -1325,7 +1379,7 @@ struct DockRenderer {
     active_dot_brush: ID2D1SolidColorBrush,
     inactive_dot_brush: ID2D1SolidColorBrush,
     progress_brush: ID2D1SolidColorBrush,
-    fluent_shortcut_format: IDWriteTextFormat,
+    round_stroke_style: Option<ID2D1StrokeStyle>,
     initial_format: IDWriteTextFormat,
     tooltip_format: IDWriteTextFormat,
     dwrite_factory: IDWriteFactory,
@@ -1406,13 +1460,17 @@ impl DockRenderer {
             unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
                 .map_err(|err| format!("Dock DWriteCreateFactory failed: {err}"))?;
 
-        let fluent_shortcut_format = create_text_format_with_family(
-            &dwrite_factory,
-            w!("Segoe Fluent Icons"),
-            14.0,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-        )?;
+        let round_stroke_props = D2D1_STROKE_STYLE_PROPERTIES {
+            startCap: D2D1_CAP_STYLE_ROUND,
+            endCap: D2D1_CAP_STYLE_ROUND,
+            dashCap: D2D1_CAP_STYLE_ROUND,
+            lineJoin: D2D1_LINE_JOIN_ROUND,
+            miterLimit: 10.0,
+            ..Default::default()
+        };
+        let round_stroke_style =
+            unsafe { ID2D1Factory::CreateStrokeStyle(&gpu.d2d_factory, &round_stroke_props, None) }
+                .ok();
         let initial_format = create_text_format(
             &dwrite_factory,
             12.0,
@@ -1450,7 +1508,7 @@ impl DockRenderer {
             active_dot_brush: mk_brush(rgba_u8(0xF0, 0xF5, 0xFF, 0.98))?,
             inactive_dot_brush: mk_brush(rgba_u8(0xF0, 0xF5, 0xFF, 0.68))?,
             progress_brush: mk_brush(rgba_u8(0x22, 0xC5, 0x5E, 0.90))?,
-            fluent_shortcut_format,
+            round_stroke_style,
             initial_format,
             tooltip_format,
             dwrite_factory,
@@ -1506,7 +1564,7 @@ impl DockRenderer {
     /// Populates missing icon bitmaps in the renderer caches. Returns `true` if any item
     /// transitioned from no cached bitmap to a newly loaded `Some(ID2D1Bitmap1)` so callers
     /// can trigger an immediate redraw without waiting for pointer hover.
-    fn warm_icons(&mut self, apps: &[DockAppItem]) -> bool {
+    fn warm_icons(&mut self, apps: &[DockAppItem], tray_apps: &[DockTrayAppItem]) -> bool {
         if self.icon_cache.len() > 64 {
             self.icon_cache.retain(|&key, _| {
                 apps.iter()
@@ -1517,16 +1575,36 @@ impl DockRenderer {
             self.path_icon_cache.retain(|path_key, _| {
                 apps.iter().any(|a| {
                     matches!(&a.kind, DockSlotKind::Pinned { path_key: pk, .. } if pk == path_key)
-                })
+                }) || tray_apps.iter().any(|t| t.path_key == *path_key)
             });
         }
         if self.aumid_icon_cache.len() > 64 {
             self.aumid_icon_cache.retain(|aumid_key, _| {
                 apps.iter().any(|a| a.aumid_pair().1 == Some(aumid_key.as_str()))
+                    || tray_apps
+                        .iter()
+                        .any(|t| t.aumid_key.as_deref() == Some(aumid_key.as_str()))
             });
         }
 
         let mut loaded_any = false;
+        for tray in tray_apps {
+            if let (Some(aumid), Some(aumid_key)) = (tray.pin.aumid.as_deref(), tray.aumid_key.as_deref()) {
+                if !self.aumid_icon_cache.contains_key(aumid_key) {
+                    let bmp = load_aumid_icon_bitmap(&self.d2d_context, aumid).ok();
+                    if bmp.is_some() {
+                        loaded_any = true;
+                    }
+                    self.aumid_icon_cache.insert(aumid_key.to_owned(), bmp);
+                }
+            } else if !tray.path_key.is_empty() && !self.path_icon_cache.contains_key(&tray.path_key) {
+                let bmp = load_path_shell_icon_bitmap(&self.d2d_context, &tray.pin.path).ok();
+                if bmp.is_some() {
+                    loaded_any = true;
+                }
+                self.path_icon_cache.insert(tray.path_key.clone(), bmp);
+            }
+        }
         for app in apps {
             // Stage 1: UWP / Microsoft Store / MSIX app — ALWAYS check `aumid` FIRST (both Running
             // and Pinned-only) and cache under `aumid_key` via `shell:AppsFolder\<AUMID>`.
@@ -1607,8 +1685,12 @@ impl DockRenderer {
         start_scale: f32,
         start_click_scale: f32,
         start_hover_progress: f32,
+        shortcut_scales: [f32; 2],
+        shortcut_click_scales: [f32; 2],
+        shortcut_hover_progress: [f32; 2],
         layout: &DockLayout,
         apps: &[DockAppItem],
+        tray_apps: &[DockTrayAppItem],
         hover: DockHoverTarget,
         tooltip_item: Option<TooltipItem>,
         tooltip_alpha: f32,
@@ -2105,38 +2187,164 @@ impl DockRenderer {
                     draw_divider(&self.d2d_context, divider_x, &self.divider_brush);
                 }
                 let shortcut_labels = DockShortcut::ALL.map(DockShortcut::label);
+                let st = self.round_stroke_style.as_ref();
                 for (shortcut, rect) in DockShortcut::ALL.into_iter().zip(layout.shortcut_rects) {
                     let hovered = hover == DockHoverTarget::Shortcut(shortcut);
-                    if hovered {
-                        let highlight = D2D1_ROUNDED_RECT {
-                            rect,
-                            radiusX: 8.0,
-                            radiusY: 8.0,
-                        };
-                        self.d2d_context
-                            .FillRoundedRectangle(&highlight, &self.hover_brush);
-                    }
-                    let brush = if hovered
-                        || (shortcut == DockShortcut::HiddenIcons && is_overflow_open)
-                    {
-                        &self.text_bright_brush
-                    } else {
-                        &self.text_primary_brush
-                    };
-                    self.d2d_context.DrawText(
-                        shortcut.glyph(is_overflow_open).as_wide(),
-                        &self.fluent_shortcut_format,
-                        &rect,
-                        brush,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                        DWRITE_MEASURING_MODE_NATURAL,
-                    );
-                    if tooltip_item == Some(TooltipItem::Shortcut(shortcut)) {
-                        tooltip_anchor = Some((
-                            (rect.left + rect.right) * 0.5,
-                            rect.top,
-                            shortcut_labels[shortcut as usize].as_wide(),
-                        ));
+                    match shortcut {
+                        DockShortcut::RecycleBin | DockShortcut::TaskManager => {
+                            let idx = shortcut as usize;
+                            let eff_scale = if magnify_icons {
+                                shortcut_scales[idx].clamp(1.0, 2.0)
+                            } else {
+                                1.0
+                            };
+                            let hp = if magnify_icons {
+                                shortcut_hover_progress[idx].clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            let cx = (rect.left + rect.right) * 0.5;
+                            let base_size = icon_base_size * eff_scale;
+                            let base_top = icon_baseline_y - base_size;
+                            let click_scale = shortcut_click_scales[idx].clamp(0.78, 1.14);
+                            let bounce_y = -((click_scale - 1.0).max(0.0) * 32.0);
+                            let cy = base_top + base_size * 0.5 + bounce_y;
+                            let draw_size = base_size * click_scale;
+                            let icon_rc = D2D_RECT_F {
+                                left: cx - draw_size * 0.5,
+                                top: cy - draw_size * 0.5,
+                                right: cx + draw_size * 0.5,
+                                bottom: cy + draw_size * 0.5,
+                            };
+                            if shortcut == DockShortcut::RecycleBin {
+                                draw_recycle_bin_icon(
+                                    &self.d2d_context,
+                                    &self.gpu.d2d_factory,
+                                    icon_rc,
+                                    hp,
+                                    vis,
+                                    &self.text_primary_brush,
+                                );
+                            } else {
+                                draw_task_manager_icon(
+                                    &self.d2d_context,
+                                    &self.gpu.d2d_factory,
+                                    icon_rc,
+                                    hp,
+                                    vis,
+                                    &self.text_primary_brush,
+                                    st,
+                                );
+                            }
+                            if tooltip_item == Some(TooltipItem::Shortcut(shortcut)) {
+                                tooltip_anchor = Some((
+                                    cx,
+                                    base_top + bounce_y,
+                                    shortcut_labels[idx].as_wide(),
+                                ));
+                            }
+                            // Right utility group order: `| [Recycle Bin] [Task Manager] [pinned_tray_apps...] [^]`
+                            if shortcut == DockShortcut::TaskManager {
+                                for (t_idx, (tray, &tray_rect)) in
+                                    tray_apps.iter().zip(layout.tray_app_rects.iter()).enumerate()
+                                {
+                                    let t_scale = if magnify_icons {
+                                        tray.scale.clamp(1.0, 2.0)
+                                    } else {
+                                        1.0
+                                    };
+                                    let t_cx = (tray_rect.left + tray_rect.right) * 0.5;
+                                    let t_base_size = icon_base_size * t_scale;
+                                    let t_base_top = icon_baseline_y - t_base_size;
+                                    let t_click_scale = tray.click_scale.clamp(0.78, 1.14);
+                                    let t_bounce_y = -((t_click_scale - 1.0).max(0.0) * 32.0);
+                                    let t_cy = t_base_top + t_base_size * 0.5 + t_bounce_y;
+                                    let t_draw_size = t_base_size * t_click_scale;
+                                    let t_icon_rc = D2D_RECT_F {
+                                        left: t_cx - t_draw_size * 0.5,
+                                        top: t_cy - t_draw_size * 0.5,
+                                        right: t_cx + t_draw_size * 0.5,
+                                        bottom: t_cy + t_draw_size * 0.5,
+                                    };
+                                    let bmp = tray
+                                        .aumid_key
+                                        .as_deref()
+                                        .and_then(|ak| self.aumid_icon_cache.get(ak))
+                                        .and_then(|o| o.as_ref())
+                                        .or_else(|| {
+                                            self.path_icon_cache
+                                                .get(&tray.path_key)
+                                                .and_then(|o| o.as_ref())
+                                        });
+                                    if let Some(bmp) = bmp {
+                                        self.d2d_context.DrawBitmap(
+                                            bmp,
+                                            Some(&t_icon_rc),
+                                            vis,
+                                            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                                            None,
+                                            None,
+                                        );
+                                    } else {
+                                        let fallback_rr = D2D1_ROUNDED_RECT {
+                                            rect: t_icon_rc,
+                                            radiusX: 7.0,
+                                            radiusY: 7.0,
+                                        };
+                                        self.d2d_context.FillRoundedRectangle(
+                                            &fallback_rr,
+                                            &self.fallback_tile_brush,
+                                        );
+                                        let initial = first_initial_utf16(&tray.pin.name);
+                                        self.d2d_context.DrawText(
+                                            &initial,
+                                            &self.initial_format,
+                                            &t_icon_rc,
+                                            &self.text_bright_brush,
+                                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                                            DWRITE_MEASURING_MODE_NATURAL,
+                                        );
+                                    }
+                                    if tooltip_item == Some(TooltipItem::TrayApp(t_idx)) {
+                                        tooltip_anchor = Some((
+                                            t_cx,
+                                            t_base_top + t_bounce_y,
+                                            &tray.label_utf16,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        DockShortcut::HiddenIcons => {
+                            if hovered {
+                                let highlight = D2D1_ROUNDED_RECT {
+                                    rect,
+                                    radiusX: 8.0,
+                                    radiusY: 8.0,
+                                };
+                                self.d2d_context
+                                    .FillRoundedRectangle(&highlight, &self.hover_brush);
+                            }
+                            let brush = if hovered || is_overflow_open {
+                                &self.text_bright_brush
+                            } else {
+                                &self.text_primary_brush
+                            };
+                            draw_hidden_icons_chevron(
+                                &self.d2d_context,
+                                rect,
+                                is_overflow_open,
+                                brush,
+                                st,
+                            );
+                            if tooltip_item == Some(TooltipItem::Shortcut(shortcut)) {
+                                tooltip_anchor = Some((
+                                    (rect.left + rect.right) * 0.5,
+                                    rect.top,
+                                    shortcut_labels[shortcut as usize].as_wide(),
+                                ));
+                            }
+                        }
                     }
                 }
 
@@ -2213,6 +2421,556 @@ impl DockRenderer {
         }
 
         Ok(())
+    }
+}
+
+/// Duotone frosted-glass Recycle Bin icon with cool-slate linear gradients, soft lid highlight,
+/// and subtle recessed flutes — scales proportionally with Dock magnification to match Start.
+unsafe fn draw_recycle_bin_icon(
+    ctx: &ID2D1DeviceContext,
+    factory: &windows::Win32::Graphics::Direct2D::ID2D1Factory1,
+    icon_rc: D2D_RECT_F,
+    hover_progress: f32,
+    opacity: f32,
+    fallback_brush: &ID2D1SolidColorBrush,
+) {
+    let w = (icon_rc.right - icon_rc.left).max(4.0);
+    let h = (icon_rc.bottom - icon_rc.top).max(4.0);
+    let s = w.min(h);
+    let cx = (icon_rc.left + icon_rc.right) * 0.5;
+    let cy = (icon_rc.top + icon_rc.bottom) * 0.5;
+    let op = opacity.clamp(0.0, 1.0);
+    let boost = (hover_progress.clamp(0.0, 1.0) * 18.0).round() as u8;
+
+    let make_linear_brush = |p0: Vector2, p1: Vector2, stops: &[D2D1_GRADIENT_STOP]| {
+        unsafe {
+            ID2D1RenderTarget::CreateGradientStopCollection(
+                ctx,
+                stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            )
+            .ok()
+            .and_then(|col| {
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: p0,
+                    endPoint: p1,
+                };
+                ctx.CreateLinearGradientBrush(&props, None, &col).ok()
+            })
+        }
+    };
+
+    // Geometry proportions matching Windows 11 Start visual weight (~74% of icon_rc).
+    let top_y = cy - s * 0.36;
+    let lid_top = top_y + s * 0.085;
+    let lid_h = (s * 0.115).max(2.6);
+    let lid_bottom = lid_top + lid_h;
+    let lid_half_w = s * 0.34;
+
+    let body_top = lid_bottom + s * 0.032;
+    let body_bottom = cy + s * 0.37;
+    let body_top_half = s * 0.285;
+    let body_bot_half = s * 0.22;
+    let corner = (s * 0.065).max(1.4);
+
+    // 1. Centered rounded handle cap above the lid.
+    let handle_half_w = s * 0.125;
+    let handle_rr = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: cx - handle_half_w,
+            top: top_y,
+            right: cx + handle_half_w,
+            bottom: lid_top + lid_h * 0.45,
+        },
+        radiusX: (s * 0.055).max(1.4),
+        radiusY: (s * 0.055).max(1.4),
+    };
+    let lid_stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: rgba_u8(
+                0xE2_u8.saturating_add(boost),
+                0xE8_u8.saturating_add(boost),
+                0xF0_u8.saturating_add(boost),
+                0.96 * op,
+            ),
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: rgba_u8(
+                0x94_u8.saturating_add(boost),
+                0xA3_u8.saturating_add(boost),
+                0xB8_u8.saturating_add(boost),
+                0.94 * op,
+            ),
+        },
+    ];
+    let lid_brush = make_linear_brush(
+        Vector2 {
+            x: cx - lid_half_w,
+            y: top_y,
+        },
+        Vector2 {
+            x: cx + lid_half_w,
+            y: lid_bottom,
+        },
+        &lid_stops,
+    );
+    if let Some(ref br) = lid_brush {
+        unsafe { ctx.FillRoundedRectangle(&handle_rr, br) };
+    } else {
+        unsafe { ctx.FillRoundedRectangle(&handle_rr, fallback_brush) };
+    }
+
+    // 2. Filled rounded lid bar (slightly brighter cool silver-slate).
+    let lid_rr = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: cx - lid_half_w,
+            top: lid_top,
+            right: cx + lid_half_w,
+            bottom: lid_bottom,
+        },
+        radiusX: lid_h * 0.48,
+        radiusY: lid_h * 0.48,
+    };
+    if let Some(ref br) = lid_brush {
+        unsafe { ctx.FillRoundedRectangle(&lid_rr, br) };
+    } else {
+        unsafe { ctx.FillRoundedRectangle(&lid_rr, fallback_brush) };
+    }
+
+    // 3. Filled tapered frosted-glass bin body with soft vertical-diagonal slate gradient.
+    let body_stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: rgba_u8(
+                0xB8_u8.saturating_add(boost),
+                0xC7_u8.saturating_add(boost),
+                0xDA_u8.saturating_add(boost),
+                0.88 * op,
+            ),
+        },
+        D2D1_GRADIENT_STOP {
+            position: 0.52,
+            color: rgba_u8(
+                0x7A_u8.saturating_add(boost),
+                0x8E_u8.saturating_add(boost),
+                0xA8_u8.saturating_add(boost),
+                0.90 * op,
+            ),
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: rgba_u8(
+                0x47_u8.saturating_add(boost / 2),
+                0x58_u8.saturating_add(boost / 2),
+                0x70_u8.saturating_add(boost / 2),
+                0.95 * op,
+            ),
+        },
+    ];
+    let body_brush = make_linear_brush(
+        Vector2 {
+            x: cx - body_top_half,
+            y: body_top,
+        },
+        Vector2 {
+            x: cx + body_bot_half,
+            y: body_bottom,
+        },
+        &body_stops,
+    );
+    if let Ok(geom) = unsafe { factory.CreatePathGeometry() }
+        && let Ok(sink) = unsafe { geom.Open() }
+    {
+        unsafe {
+            sink.BeginFigure(
+                Vector2 {
+                    x: cx - body_top_half + corner * 0.5,
+                    y: body_top,
+                },
+                D2D1_FIGURE_BEGIN_FILLED,
+            );
+            sink.AddLine(Vector2 {
+                x: cx + body_top_half - corner * 0.5,
+                y: body_top,
+            });
+            sink.AddLine(Vector2 {
+                x: cx + body_top_half,
+                y: body_top + corner * 0.55,
+            });
+            sink.AddLine(Vector2 {
+                x: cx + body_bot_half,
+                y: body_bottom - corner,
+            });
+            sink.AddLine(Vector2 {
+                x: cx + body_bot_half - corner,
+                y: body_bottom,
+            });
+            sink.AddLine(Vector2 {
+                x: cx - body_bot_half + corner,
+                y: body_bottom,
+            });
+            sink.AddLine(Vector2 {
+                x: cx - body_bot_half,
+                y: body_bottom - corner,
+            });
+            sink.AddLine(Vector2 {
+                x: cx - body_top_half,
+                y: body_top + corner * 0.55,
+            });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let _ = sink.Close();
+            if let Some(ref br) = body_brush {
+                ctx.FillGeometry(&geom, br, None);
+            } else {
+                ctx.FillGeometry(&geom, fallback_brush, None);
+            }
+        }
+    }
+
+    // 4. Soft top-edge glass sheen highlight inside the bin body.
+    if let Ok(sheen_brush) = unsafe {
+        ctx.CreateSolidColorBrush(
+            &D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: (0.24 + hover_progress.clamp(0.0, 1.0) * 0.08) * op,
+            },
+            None,
+        )
+    } {
+        let sheen_h = (s * 0.042).max(1.0);
+        let sheen_rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: cx - body_top_half * 0.84,
+                top: body_top + s * 0.025,
+                right: cx + body_top_half * 0.84,
+                bottom: body_top + s * 0.025 + sheen_h,
+            },
+            radiusX: sheen_h * 0.5,
+            radiusY: sheen_h * 0.5,
+        };
+        unsafe { ctx.FillRoundedRectangle(&sheen_rr, &sheen_brush) };
+    }
+
+    // 5. Three soft recessed vertical flutes inside the bin body (duotone depth, no wireframe).
+    let flute_top = body_top + (body_bottom - body_top) * 0.22;
+    let flute_bottom = body_bottom - (body_bottom - body_top) * 0.18;
+    let flute_w = (s * 0.052).max(1.3);
+    if let Ok(groove_brush) = unsafe {
+        ctx.CreateSolidColorBrush(&rgba_u8(0x0F, 0x17, 0x2A, 0.28 * op), None)
+    } {
+        for offset in [-1.0_f32, 0.0, 1.0] {
+            let fx = cx + offset * (s * 0.12);
+            let flute_rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: fx - flute_w * 0.5,
+                    top: flute_top,
+                    right: fx + flute_w * 0.5,
+                    bottom: flute_bottom,
+                },
+                radiusX: flute_w * 0.5,
+                radiusY: flute_w * 0.5,
+            };
+            unsafe { ctx.FillRoundedRectangle(&flute_rr, &groove_brush) };
+        }
+    }
+}
+
+/// Filled dark-slate Task Manager tile with diagonal gradient surface, subtle monitor grid,
+/// luminous cyan-to-teal CPU activity waveform, and translucent gradient area fill beneath.
+unsafe fn draw_task_manager_icon(
+    ctx: &ID2D1DeviceContext,
+    factory: &windows::Win32::Graphics::Direct2D::ID2D1Factory1,
+    icon_rc: D2D_RECT_F,
+    hover_progress: f32,
+    opacity: f32,
+    fallback_brush: &ID2D1SolidColorBrush,
+    stroke_style: Option<&ID2D1StrokeStyle>,
+) {
+    let w = (icon_rc.right - icon_rc.left).max(4.0);
+    let h = (icon_rc.bottom - icon_rc.top).max(4.0);
+    let s = w.min(h);
+    let cx = (icon_rc.left + icon_rc.right) * 0.5;
+    let cy = (icon_rc.top + icon_rc.bottom) * 0.5;
+    let op = opacity.clamp(0.0, 1.0);
+    let hp = hover_progress.clamp(0.0, 1.0);
+    let boost = (hp * 18.0).round() as u8;
+
+    let make_linear_brush = |p0: Vector2, p1: Vector2, stops: &[D2D1_GRADIENT_STOP]| {
+        unsafe {
+            ID2D1RenderTarget::CreateGradientStopCollection(
+                ctx,
+                stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            )
+            .ok()
+            .and_then(|col| {
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: p0,
+                    endPoint: p1,
+                };
+                ctx.CreateLinearGradientBrush(&props, None, &col).ok()
+            })
+        }
+    };
+
+    // 1. Rounded dark-slate monitor container matching Start icon visual footprint.
+    let half_w = s * 0.38;
+    let half_h = s * 0.325;
+    let tile_rc = D2D_RECT_F {
+        left: cx - half_w,
+        top: cy - half_h,
+        right: cx + half_w,
+        bottom: cy + half_h,
+    };
+    let radius = (s * 0.145).max(3.2);
+    let tile_rr = D2D1_ROUNDED_RECT {
+        rect: tile_rc,
+        radiusX: radius,
+        radiusY: radius,
+    };
+
+    let bg_stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: rgba_u8(
+                0x2B_u8.saturating_add(boost),
+                0x3B_u8.saturating_add(boost),
+                0x52_u8.saturating_add(boost),
+                0.96 * op,
+            ),
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: rgba_u8(
+                0x0F_u8.saturating_add(boost / 2),
+                0x17_u8.saturating_add(boost / 2),
+                0x2A_u8.saturating_add(boost / 2),
+                0.98 * op,
+            ),
+        },
+    ];
+    if let Some(bg_brush) = make_linear_brush(
+        Vector2 {
+            x: tile_rc.left,
+            y: tile_rc.top,
+        },
+        Vector2 {
+            x: tile_rc.right,
+            y: tile_rc.bottom,
+        },
+        &bg_stops,
+    ) {
+        unsafe { ctx.FillRoundedRectangle(&tile_rr, &bg_brush) };
+    } else {
+        unsafe { ctx.FillRoundedRectangle(&tile_rr, fallback_brush) };
+    }
+
+    // Subtle glass rim border around the tile.
+    if let Ok(rim_brush) = unsafe {
+        ctx.CreateSolidColorBrush(
+            &rgba_u8(0xCB, 0xD5, 0xE1, (0.22 + hp * 0.12) * op),
+            None,
+        )
+    } {
+        unsafe {
+            ctx.DrawRoundedRectangle(&tile_rr, &rim_brush, (s * 0.032).max(0.85), None);
+        }
+    }
+
+    // 2. Subtle interior horizontal monitor guide line.
+    let inner_l = tile_rc.left + s * 0.075;
+    let inner_r = tile_rc.right - s * 0.075;
+    let inner_b = tile_rc.bottom - s * 0.085;
+    if let Ok(grid_brush) = unsafe {
+        ctx.CreateSolidColorBrush(&rgba_u8(0x94, 0xA3, 0xB8, 0.16 * op), None)
+    } {
+        let mid_y = cy + s * 0.02;
+        unsafe {
+            ctx.DrawLine(
+                Vector2 { x: inner_l, y: mid_y },
+                Vector2 { x: inner_r, y: mid_y },
+                &grid_brush,
+                (s * 0.024).max(0.75),
+                None,
+            );
+        }
+    }
+
+    // 3. Performance / CPU waveform points inside the screen.
+    let span_w = (inner_r - inner_l).max(4.0);
+    let pts = [
+        Vector2 {
+            x: inner_l,
+            y: cy + s * 0.08,
+        },
+        Vector2 {
+            x: inner_l + span_w * 0.22,
+            y: cy + s * 0.08,
+        },
+        Vector2 {
+            x: inner_l + span_w * 0.39,
+            y: cy - s * 0.16,
+        },
+        Vector2 {
+            x: inner_l + span_w * 0.57,
+            y: cy + s * 0.14,
+        },
+        Vector2 {
+            x: inner_l + span_w * 0.75,
+            y: cy - s * 0.06,
+        },
+        Vector2 {
+            x: inner_r,
+            y: cy + s * 0.03,
+        },
+    ];
+
+    // 4. Translucent cyan-to-transparent gradient area fill under the waveform.
+    let area_stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: rgba_u8(0x38, 0xBD, 0xF8, (0.44 + hp * 0.10) * op),
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: rgba_u8(0x0E, 0xA5, 0xE9, 0.02 * op),
+        },
+    ];
+    if let Some(area_brush) = make_linear_brush(
+        Vector2 {
+            x: cx,
+            y: cy - s * 0.18,
+        },
+        Vector2 { x: cx, y: inner_b },
+        &area_stops,
+    ) && let Ok(area_geom) = unsafe { factory.CreatePathGeometry() }
+        && let Ok(sink) = unsafe { area_geom.Open() }
+    {
+        unsafe {
+            sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
+            for pt in &pts[1..] {
+                sink.AddLine(*pt);
+            }
+            sink.AddLine(Vector2 {
+                x: inner_r,
+                y: inner_b,
+            });
+            sink.AddLine(Vector2 {
+                x: inner_l,
+                y: inner_b,
+            });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let _ = sink.Close();
+            ctx.FillGeometry(&area_geom, &area_brush, None);
+        }
+    }
+
+    // 5. Crisp luminous cyan-to-teal waveform line on top.
+    let line_stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: rgba_u8(
+                0x38_u8.saturating_add(boost),
+                0xBD_u8.saturating_add(boost),
+                0xF8,
+                0.98 * op,
+            ),
+        },
+        D2D1_GRADIENT_STOP {
+            position: 0.55,
+            color: rgba_u8(
+                0x67_u8.saturating_add(boost),
+                0xE8_u8.saturating_add(boost),
+                0xF9,
+                op,
+            ),
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: rgba_u8(
+                0x2D_u8.saturating_add(boost),
+                0xD4_u8.saturating_add(boost),
+                0xBF_u8.saturating_add(boost),
+                0.98 * op,
+            ),
+        },
+    ];
+    let stroke_w = (s * 0.072).max(1.55);
+    if let Ok(line_geom) = unsafe { factory.CreatePathGeometry() }
+        && let Ok(sink) = unsafe { line_geom.Open() }
+    {
+        unsafe {
+            sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_HOLLOW);
+            for pt in &pts[1..] {
+                sink.AddLine(*pt);
+            }
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            let _ = sink.Close();
+            if let Some(line_brush) = make_linear_brush(
+                Vector2 { x: inner_l, y: cy },
+                Vector2 { x: inner_r, y: cy },
+                &line_stops,
+            ) {
+                ctx.DrawGeometry(&line_geom, &line_brush, stroke_w, stroke_style);
+            } else {
+                ctx.DrawGeometry(&line_geom, fallback_brush, stroke_w, stroke_style);
+            }
+        }
+    }
+
+    // 6. Subtle live indicator dot at the right end of the waveform.
+    if let Ok(dot_brush) = unsafe {
+        ctx.CreateSolidColorBrush(&rgba_u8(0xE0, 0xF2, 0xFE, 0.96 * op), None)
+    } {
+        let dot_r = (s * 0.044).max(1.05);
+        let last = pts[pts.len() - 1];
+        unsafe {
+            ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: last,
+                    radiusX: dot_r,
+                    radiusY: dot_r,
+                },
+                &dot_brush,
+            );
+        }
+    }
+}
+
+/// Crisp minimalist Hidden Icons chevron (`^` / `v`), kept optically balanced and unmagnified.
+unsafe fn draw_hidden_icons_chevron(
+    ctx: &ID2D1DeviceContext,
+    rect: D2D_RECT_F,
+    overflow_open: bool,
+    brush: &ID2D1SolidColorBrush,
+    stroke_style: Option<&ID2D1StrokeStyle>,
+) {
+    let cx = (rect.left + rect.right) * 0.5;
+    let cy = (rect.top + rect.bottom) * 0.5;
+    let half_w = 4.6_f32;
+    let dy = if overflow_open { 2.5_f32 } else { -2.5_f32 };
+    let stroke = 1.65_f32;
+    unsafe {
+        ctx.DrawLine(
+            Vector2 { x: cx - half_w, y: cy - dy },
+            Vector2 { x: cx, y: cy + dy },
+            brush,
+            stroke,
+            stroke_style,
+        );
+        ctx.DrawLine(
+            Vector2 { x: cx, y: cy + dy },
+            Vector2 { x: cx + half_w, y: cy - dy },
+            brush,
+            stroke,
+            stroke_style,
+        );
     }
 }
 
@@ -2335,6 +3093,7 @@ pub struct FloatingDock {
     taskbar_pins: Vec<PinnedApp>,
     taskbar_pins_sig: Option<TaskbarPinsSignature>,
     apps: Vec<DockAppItem>,
+    tray_apps: Vec<DockTrayAppItem>,
     /// Sticky `HWND -> AUMID` cache so minimizing an `ApplicationFrameHost.exe` UWP window
     /// (which temporarily detaches its `CoreWindow` child) never downgrades its AUMID/icon to `None`.
     hwnd_aumid_cache: HashMap<isize, String>,
@@ -2356,6 +3115,13 @@ pub struct FloatingDock {
     start_click_scale: f32,
     start_click_velocity: f32,
     start_is_pressed: bool,
+    shortcut_scales: [f32; 2],
+    shortcut_scale_targets: [f32; 2],
+    shortcut_hover_progress: [f32; 2],
+    shortcut_hover_targets: [f32; 2],
+    shortcut_click_scales: [f32; 2],
+    shortcut_click_velocities: [f32; 2],
+    shortcut_is_pressed: [bool; 2],
     tooltip_item: Option<TooltipItem>,
     tooltip_alpha: f32,
     tooltip_target: f32,
@@ -2562,6 +3328,12 @@ impl FloatingDock {
             }
         }
 
+        let initial_tray_apps: Vec<DockTrayAppItem> = config
+            .pinned_tray_apps
+            .iter()
+            .cloned()
+            .map(DockTrayAppItem::from_pin)
+            .collect();
         let mut dock = Self {
             renderer,
             config,
@@ -2570,6 +3342,7 @@ impl FloatingDock {
             taskbar_pins,
             taskbar_pins_sig,
             apps: Vec::new(),
+            tray_apps: initial_tray_apps,
             hwnd_aumid_cache: HashMap::new(),
             last_active_group_hwnd: HashMap::new(),
             rounded_hwnds: HashSet::new(),
@@ -2585,6 +3358,13 @@ impl FloatingDock {
             start_click_scale: 1.0,
             start_click_velocity: 0.0,
             start_is_pressed: false,
+            shortcut_scales: [1.0; 2],
+            shortcut_scale_targets: [1.0; 2],
+            shortcut_hover_progress: [0.0; 2],
+            shortcut_hover_targets: [0.0; 2],
+            shortcut_click_scales: [1.0; 2],
+            shortcut_click_velocities: [0.0; 2],
+            shortcut_is_pressed: [false; 2],
             tooltip_item: None,
             tooltip_alpha: 0.0,
             tooltip_target: 0.0,
@@ -2806,6 +3586,7 @@ impl FloatingDock {
         let switcher_scrim_changed =
             new_cfg.switcher_scrim_enabled != self.config.switcher_scrim_enabled;
         let pins_changed = new_cfg.pinned_apps != self.config.pinned_apps
+            || new_cfg.pinned_tray_apps != self.config.pinned_tray_apps
             || new_cfg.hidden_taskbar_pins != self.config.hidden_taskbar_pins;
 
         if !dock_enabled_changed
@@ -2847,13 +3628,18 @@ impl FloatingDock {
         }
         if dock_mag_changed && normalize_dock_magnification(self.config.dock_magnification) == 0 {
             self.start_scale_target = 1.0;
+            self.shortcut_scale_targets = [1.0; 2];
+            for tray in &mut self.tray_apps {
+                tray.scale_target = 1.0;
+            }
             for app in &mut self.apps {
                 app.scale_target = 1.0;
             }
         }
         if pins_changed {
+            self.sync_tray_apps_from_config();
             let apps_changed = self.refresh_running_apps(overlay_hwnd, true);
-            if apps_changed && self.dock_enabled && !self.has_active_animation() {
+            if (apps_changed || !self.tray_apps.is_empty()) && self.dock_enabled && !self.has_active_animation() {
                 self.recompute_layout_and_hit_rect();
                 let _ = self.render_current(false);
             }
@@ -2952,6 +3738,25 @@ impl FloatingDock {
             .is_settled(DOCK_SPRING_POS_EPS, DOCK_SPRING_VEL_EPS)
             || (self.start_scale - self.start_scale_target).abs() > ICON_ANIM_SETTLE_EPS
             || (self.start_hover_progress - self.start_hover_target).abs() > ICON_ANIM_SETTLE_EPS
+            || self
+                .shortcut_scales
+                .iter()
+                .zip(self.shortcut_scale_targets.iter())
+                .any(|(s, t)| (s - t).abs() > ICON_ANIM_SETTLE_EPS)
+            || self
+                .shortcut_hover_progress
+                .iter()
+                .zip(self.shortcut_hover_targets.iter())
+                .any(|(h, t)| (h - t).abs() > ICON_ANIM_SETTLE_EPS)
+            || self.shortcut_is_pressed.iter().any(|&p| p)
+            || self
+                .shortcut_click_scales
+                .iter()
+                .any(|&s| (s - 1.0).abs() > ICON_ANIM_SETTLE_EPS)
+            || self
+                .shortcut_click_velocities
+                .iter()
+                .any(|&v| v.abs() > ICON_ANIM_SETTLE_EPS)
             || self.start_is_pressed
             || (self.start_click_scale - 1.0).abs() > ICON_ANIM_SETTLE_EPS
             || self.start_click_velocity.abs() > ICON_ANIM_SETTLE_EPS
@@ -2968,6 +3773,7 @@ impl FloatingDock {
                 (self.explorer_progress_value - snap.fraction).abs() > ICON_ANIM_SETTLE_EPS
             })
             || self.apps.iter().any(DockAppItem::is_animating)
+            || self.tray_apps.iter().any(DockTrayAppItem::is_animating)
             || self.secondary_docks.iter().any(|sec| {
                 !sec.visibility_spring
                     .is_settled(DOCK_SPRING_POS_EPS, DOCK_SPRING_VEL_EPS)
@@ -3178,6 +3984,57 @@ impl FloatingDock {
                 self.start_is_pressed,
                 dt,
             );
+            for i in 0..2 {
+                if (self.shortcut_scales[i] - self.shortcut_scale_targets[i]).abs()
+                    > ICON_ANIM_SETTLE_EPS
+                {
+                    self.shortcut_scales[i] +=
+                        (self.shortcut_scale_targets[i] - self.shortcut_scales[i]) * lerp_alpha;
+                    if (self.shortcut_scales[i] - self.shortcut_scale_targets[i]).abs()
+                        <= ICON_ANIM_SETTLE_EPS
+                    {
+                        self.shortcut_scales[i] = self.shortcut_scale_targets[i];
+                    }
+                }
+                if (self.shortcut_hover_progress[i] - self.shortcut_hover_targets[i]).abs()
+                    > ICON_ANIM_SETTLE_EPS
+                {
+                    self.shortcut_hover_progress[i] += (self.shortcut_hover_targets[i]
+                        - self.shortcut_hover_progress[i])
+                        * lerp_alpha;
+                    if (self.shortcut_hover_progress[i] - self.shortcut_hover_targets[i]).abs()
+                        <= ICON_ANIM_SETTLE_EPS
+                    {
+                        self.shortcut_hover_progress[i] = self.shortcut_hover_targets[i];
+                    }
+                }
+                step_click_scale_spring(
+                    &mut self.shortcut_click_scales[i],
+                    &mut self.shortcut_click_velocities[i],
+                    self.shortcut_is_pressed[i],
+                    dt,
+                );
+            }
+            for tray in &mut self.tray_apps {
+                if (tray.scale - tray.scale_target).abs() > ICON_ANIM_SETTLE_EPS {
+                    tray.scale += (tray.scale_target - tray.scale) * lerp_alpha;
+                    if (tray.scale - tray.scale_target).abs() <= ICON_ANIM_SETTLE_EPS {
+                        tray.scale = tray.scale_target;
+                    }
+                }
+                if (tray.hover_progress - tray.hover_target).abs() > ICON_ANIM_SETTLE_EPS {
+                    tray.hover_progress += (tray.hover_target - tray.hover_progress) * lerp_alpha;
+                    if (tray.hover_progress - tray.hover_target).abs() <= ICON_ANIM_SETTLE_EPS {
+                        tray.hover_progress = tray.hover_target;
+                    }
+                }
+                step_click_scale_spring(
+                    &mut tray.click_scale,
+                    &mut tray.click_velocity,
+                    tray.is_pressed,
+                    dt,
+                );
+            }
             for app in &mut self.apps {
                 if app.is_animating() {
                     app.step_animation(dt, lerp_alpha);
@@ -3551,9 +4408,10 @@ impl FloatingDock {
                     other => other,
                 };
                 let in_icons_zone = x >= active_layout.start_rect.left - 8.0
-                    && x <= active_layout.apps_zone_right + 8.0
+                    && x <= active_layout.magnify_zone_right + 4.0
                     && y >= active_layout.pill_rect.top - 12.0
-                    && y <= active_layout.pill_rect.bottom + 4.0;
+                    && y <= active_layout.pill_rect.bottom + 4.0
+                    && hit != DockHoverTarget::Shortcut(DockShortcut::HiddenIcons);
                 let mag_cursor_x = if in_icons_zone { Some(x) } else { None };
                 let hover_changed = hit != self.hover;
                 // Visually release tactile press highlight if cursor drags outside the pressed icon,
@@ -3565,6 +4423,8 @@ impl FloatingDock {
                             .apps
                             .get(idx)
                             .is_some_and(|a| a.stable_key == *key && a.lifecycle != DockItemLifecycle::Exiting),
+                        (PressedDockTarget::Shortcut(a), DockHoverTarget::Shortcut(b)) => *a == b,
+                        (PressedDockTarget::TrayApp(a), DockHoverTarget::TrayApp(b)) => *a == b,
                         _ => false,
                     };
                     if !still_over_pressed {
@@ -3649,12 +4509,23 @@ impl FloatingDock {
                         }
                         DockAction::None
                     }
-                    DockHoverTarget::Shortcut(DockShortcut::RecycleBin) => {
-                        launch_app_shell_execute("explorer.exe", Some("shell:RecycleBinFolder"));
+                    DockHoverTarget::TrayApp(idx) => {
+                        if let Some(tray) = self.tray_apps.get_mut(idx) {
+                            tray.is_pressed = true;
+                            let target = PressedDockTarget::TrayApp(idx);
+                            self.pressed_target = Some(target.clone());
+                            self.last_left_down =
+                                Some((Instant::now(), ev_hwnd.0 as isize, target));
+                        }
                         DockAction::None
                     }
-                    DockHoverTarget::Shortcut(DockShortcut::TaskManager) => {
-                        launch_app_shell_execute("taskmgr.exe", None);
+                    DockHoverTarget::Shortcut(
+                        shortcut @ (DockShortcut::RecycleBin | DockShortcut::TaskManager),
+                    ) => {
+                        self.shortcut_is_pressed[shortcut as usize] = true;
+                        let target = PressedDockTarget::Shortcut(shortcut);
+                        self.pressed_target = Some(target.clone());
+                        self.last_left_down = Some((Instant::now(), ev_hwnd.0 as isize, target));
                         DockAction::None
                     }
                     DockHoverTarget::Shortcut(DockShortcut::HiddenIcons) => {
@@ -3754,6 +4625,28 @@ impl FloatingDock {
                                 })
                             })
                             .map_or(DockHoverTarget::None, DockHoverTarget::App),
+                        PressedDockTarget::Shortcut(shortcut)
+                            if y_ok
+                                && matches!(
+                                    shortcut,
+                                    DockShortcut::RecycleBin | DockShortcut::TaskManager
+                                )
+                                && ev_layout
+                                    .shortcut_rects
+                                    .get(*shortcut as usize)
+                                    .is_some_and(|rc| x >= rc.left - 8.0 && x <= rc.right + 8.0) =>
+                        {
+                            DockHoverTarget::Shortcut(*shortcut)
+                        }
+                        PressedDockTarget::TrayApp(idx)
+                            if y_ok
+                                && ev_layout
+                                    .tray_app_rects
+                                    .get(*idx)
+                                    .is_some_and(|rc| x >= rc.left - 8.0 && x <= rc.right + 8.0) =>
+                        {
+                            DockHoverTarget::TrayApp(*idx)
+                        }
                         _ => DockHoverTarget::None,
                     }
                 } else {
@@ -3765,6 +4658,39 @@ impl FloatingDock {
                         self.start_is_pressed = false;
                         self.start_click_velocity = CLICK_BOUNCE_IMPULSE;
                         DockAction::OpenStartMenu
+                    }
+                    (PressedDockTarget::TrayApp(a), DockHoverTarget::TrayApp(b)) if a == b => {
+                        if let Some(tray) = self.tray_apps.get_mut(a) {
+                            tray.is_pressed = false;
+                            tray.click_velocity = CLICK_BOUNCE_IMPULSE;
+                            let pin = tray.pin.clone();
+                            launch_pinned_target(
+                                &pin.path,
+                                pin.args.as_deref(),
+                                pin.aumid.as_deref(),
+                            );
+                        }
+                        DockAction::None
+                    }
+                    (PressedDockTarget::Shortcut(a), DockHoverTarget::Shortcut(b)) if a == b => {
+                        if matches!(a, DockShortcut::RecycleBin | DockShortcut::TaskManager) {
+                            let idx = a as usize;
+                            self.shortcut_is_pressed[idx] = false;
+                            self.shortcut_click_velocities[idx] = CLICK_BOUNCE_IMPULSE;
+                            match a {
+                                DockShortcut::RecycleBin => {
+                                    launch_app_shell_execute(
+                                        "explorer.exe",
+                                        Some("shell:RecycleBinFolder"),
+                                    );
+                                }
+                                DockShortcut::TaskManager => {
+                                    launch_app_shell_execute("taskmgr.exe", None);
+                                }
+                                DockShortcut::HiddenIcons => {}
+                            }
+                        }
+                        DockAction::None
                     }
                     (PressedDockTarget::App(key), DockHoverTarget::App(idx)) => {
                         let valid_match = self.apps.get(idx).is_some_and(|a| {
@@ -3893,6 +4819,12 @@ impl FloatingDock {
                         }
                         DockAction::None
                     }
+                    DockHoverTarget::TrayApp(idx) => {
+                        if idx < self.tray_apps.len() {
+                            self.handle_tray_app_context_menu(idx);
+                        }
+                        DockAction::None
+                    }
                     DockHoverTarget::None => {
                         // Also allow right-click on empty pill background / dividers inside the pill.
                         let pill = ev_layout.pill_rect;
@@ -3902,13 +4834,13 @@ impl FloatingDock {
                             && y >= pill.top - 2.0
                             && y <= hit_bottom + 2.0
                         {
-                            self.handle_dock_context_menu()
+                            self.handle_dock_context_menu(overlay_hwnd)
                         } else {
                             DockAction::None
                         }
                     }
                     // Start and shortcuts share the Dock context menu.
-                    _ => self.handle_dock_context_menu(),
+                    _ => self.handle_dock_context_menu(overlay_hwnd),
                 }
             }
             DockEvent::EdgePollTick => {
@@ -4031,11 +4963,13 @@ impl FloatingDock {
                 .store(target != DockHoverTarget::None, Ordering::Relaxed);
         }
 
-        let (start_rest_cx, app_rest_cxs) = {
+        let (start_rest_cx, app_rest_cxs, shortcut_rest_cxs, tray_rest_cxs) = {
             let (_, active_layout) = self.active_mon_and_layout();
             (
                 active_layout.start_rest_center_x,
                 active_layout.app_rest_centers_x.clone(),
+                active_layout.shortcut_rest_centers_x,
+                active_layout.tray_app_rest_centers_x.clone(),
             )
         };
 
@@ -4049,6 +4983,31 @@ impl FloatingDock {
         } else {
             0.0
         };
+        for (i, shortcut) in [DockShortcut::RecycleBin, DockShortcut::TaskManager]
+            .into_iter()
+            .enumerate()
+        {
+            self.shortcut_scale_targets[i] = match mag_cursor_x {
+                Some(cx) => compute_cosine_mag_target(cx, shortcut_rest_cxs[i], mag_pct),
+                None => 1.0,
+            };
+            self.shortcut_hover_targets[i] = if target == DockHoverTarget::Shortcut(shortcut) {
+                1.0
+            } else {
+                0.0
+            };
+        }
+        for (idx, tray) in self.tray_apps.iter_mut().enumerate() {
+            tray.scale_target = match (mag_cursor_x, tray_rest_cxs.get(idx)) {
+                (Some(cx), Some(&rest_cx)) => compute_cosine_mag_target(cx, rest_cx, mag_pct),
+                _ => 1.0,
+            };
+            tray.hover_target = if target == DockHoverTarget::TrayApp(idx) {
+                1.0
+            } else {
+                0.0
+            };
+        }
 
         let hovered_app = match target {
             DockHoverTarget::App(idx) if idx < self.apps.len() => Some(idx),
@@ -4079,6 +5038,10 @@ impl FloatingDock {
             }
             DockHoverTarget::Shortcut(shortcut) => {
                 self.tooltip_item = Some(TooltipItem::Shortcut(shortcut));
+                self.tooltip_target = 1.0;
+            }
+            DockHoverTarget::TrayApp(idx) if idx < self.tray_apps.len() => {
+                self.tooltip_item = Some(TooltipItem::TrayApp(idx));
                 self.tooltip_target = 1.0;
             }
             DockHoverTarget::App(h) if h < self.apps.len() => {
@@ -4513,76 +5476,8 @@ impl FloatingDock {
                 }
             }
             CMD_PIN_TO_DOCK => {
-                if let DockSlotKind::Unpinned {
-                    exe_path,
-                    exe_name_lower,
-                    aumid,
-                    ..
-                } = app.kind
-                {
-                    let resolved_path = exe_path
-                        .or_else(|| app.hwnd.and_then(query_process_exe_path_string));
-                    let resolved_aumid = aumid
-                        .or_else(|| {
-                            app.hwnd
-                                .and_then(|h| self.hwnd_aumid_cache.get(&(h.0 as isize)).cloned())
-                        })
-                        .or_else(|| app.hwnd.and_then(query_window_aumid));
-                    let new_pin = if let Some(aumid_val) = resolved_aumid {
-                        let clean_title = String::from_utf16_lossy(&app.title_utf16)
-                            .trim()
-                            .to_owned();
-                        let name = if !clean_title.is_empty() {
-                            clean_title
-                        } else {
-                            resolved_path
-                                .as_deref()
-                                .map(derive_pinned_display_name)
-                                .unwrap_or_else(|| "App".to_owned())
-                        };
-                        let filtered_match_exe = exe_name_lower
-                            .filter(|e| e != "applicationframehost.exe");
-                        let stored_path = resolved_path
-                            .filter(|p| extract_exe_filename_lower(p) != "applicationframehost.exe")
-                            .unwrap_or_default();
-                        Some(PinnedApp {
-                            name,
-                            path: stored_path,
-                            args: None,
-                            match_exe: filtered_match_exe,
-                            aumid: Some(aumid_val),
-                        })
-                    } else if let Some(path) = resolved_path {
-                        let match_exe = exe_name_lower
-                            .or_else(|| Some(extract_exe_filename_lower(&path)));
-                        let name = derive_pinned_display_name(&path);
-                        Some(PinnedApp {
-                            name,
-                            path,
-                            args: None,
-                            match_exe,
-                            aumid: None,
-                        })
-                    } else {
-                        None
-                    };
-
-                    if let Some(pin_entry) = new_pin {
-                        let pin_name = pin_entry.name.clone();
-                        if self.config.pin_app(pin_entry) {
-                            if let Err(err) = self.save_config() {
-                                tracing::warn!(error = %err, "Failed to save config.toml after Pin");
-                            } else {
-                                tracing::info!(name = %pin_name, "Pinned app to Bottom Dock");
-                            }
-                            self.set_hover_target(DockHoverTarget::None);
-                            self.refresh_running_apps(overlay_hwnd, true);
-                            if !self.has_active_animation() {
-                                self.recompute_layout_and_hit_rect();
-                                let _ = self.render_current(false);
-                            }
-                        }
-                    }
+                if let Some(pin_entry) = self.build_pinned_app_from_unpinned_item(&app, true) {
+                    self.pin_entry_and_refresh(pin_entry, overlay_hwnd);
                 }
             }
             _ => {}
@@ -4592,9 +5487,328 @@ impl FloatingDock {
         self.sync_click_through_with_cursor();
     }
 
+    fn build_pinned_app_from_unpinned_item(
+        &self,
+        app: &DockAppItem,
+        allow_live_query: bool,
+    ) -> Option<PinnedApp> {
+        let DockSlotKind::Unpinned {
+            exe_path,
+            exe_name_lower,
+            aumid,
+            ..
+        } = &app.kind
+        else {
+            return None;
+        };
+        let resolved_path = exe_path.clone().or_else(|| {
+            allow_live_query
+                .then(|| app.hwnd.and_then(query_process_exe_path_string))
+                .flatten()
+        });
+        let resolved_aumid = aumid
+            .clone()
+            .or_else(|| {
+                app.hwnd
+                    .and_then(|h| self.hwnd_aumid_cache.get(&(h.0 as isize)).cloned())
+            })
+            .or_else(|| {
+                allow_live_query
+                    .then(|| app.hwnd.and_then(query_window_aumid))
+                    .flatten()
+            });
+
+        if let Some(aumid_val) = resolved_aumid {
+            let clean_title = String::from_utf16_lossy(&app.title_utf16)
+                .trim()
+                .to_owned();
+            let name = if !clean_title.is_empty() {
+                clean_title
+            } else {
+                resolved_path
+                    .as_deref()
+                    .map(derive_pinned_display_name)
+                    .unwrap_or_else(|| "App".to_owned())
+            };
+            let filtered_match_exe = exe_name_lower
+                .clone()
+                .filter(|e| e != "applicationframehost.exe");
+            let stored_path = format!("shell:AppsFolder\\{aumid_val}");
+            Some(PinnedApp {
+                name,
+                path: stored_path,
+                args: None,
+                match_exe: filtered_match_exe,
+                aumid: Some(aumid_val),
+            })
+        } else if let Some(path) = resolved_path {
+            let match_exe = exe_name_lower
+                .clone()
+                .or_else(|| Some(extract_exe_filename_lower(&path)));
+            let name = derive_pinned_display_name(&path);
+            Some(PinnedApp {
+                name,
+                path,
+                args: None,
+                match_exe,
+                aumid: None,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn sync_tray_apps_from_config(&mut self) {
+        let mut prev_by_key: HashMap<String, DockTrayAppItem> = self
+            .tray_apps
+            .drain(..)
+            .map(|item| (item.pin.dedup_key(), item))
+            .collect();
+        self.tray_apps = self
+            .config
+            .pinned_tray_apps
+            .iter()
+            .cloned()
+            .map(|pin| {
+                let key = pin.dedup_key();
+                if let Some(mut existing) = prev_by_key.remove(&key) {
+                    existing.pin = pin;
+                    existing.path_key = existing.pin.path.trim().to_ascii_lowercase();
+                    existing.aumid_key = existing.pin.effective_aumid_lower();
+                    existing.label_utf16 = existing.pin.name.encode_utf16().collect();
+                    existing
+                } else {
+                    DockTrayAppItem::from_pin(pin)
+                }
+            })
+            .collect();
+        let _ = self.renderer.warm_icons(&self.apps, &self.tray_apps);
+        for sec in &mut self.secondary_docks {
+            let _ = sec.renderer.warm_icons(&self.apps, &self.tray_apps);
+        }
+    }
+
+    fn pin_tray_entry_and_refresh(&mut self, pin_entry: PinnedApp) {
+        let pin_name = pin_entry.name.clone();
+        if self.config.pin_tray_app(pin_entry) {
+            if let Err(err) = self.save_config() {
+                tracing::warn!(error = %err, "Failed to save config.toml after Tray Pin");
+            } else {
+                tracing::info!(name = %pin_name, "Pinned tray utility to Bottom Dock");
+            }
+            self.set_hover_target(DockHoverTarget::None);
+            self.sync_tray_apps_from_config();
+            self.recompute_layout_and_hit_rect();
+            let _ = self.render_current(false);
+        }
+    }
+
+    fn handle_tray_app_context_menu(&mut self, idx: usize) {
+        const CMD_OPEN: usize = 1;
+        const CMD_UNPIN: usize = 2;
+
+        let Some(tray) = self.tray_apps.get(idx).cloned() else {
+            return;
+        };
+        let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
+            return;
+        };
+        let _menu_guard = MenuGuard(hmenu);
+
+        unsafe {
+            let _ = AppendMenuW(hmenu, MF_STRING, CMD_OPEN, w!("Open"));
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(hmenu, MF_STRING, CMD_UNPIN, w!("Unpin"));
+        }
+
+        let mut pt = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut pt) };
+
+        self.context_menu_open = true;
+        let hwnd = if self.active_dock_hwnd.is_invalid() {
+            self.hwnd()
+        } else {
+            self.active_dock_hwnd
+        };
+        self.set_click_through_for_hwnd(hwnd, false);
+        unsafe {
+            let _ = SetForegroundWindow(hwnd);
+        }
+        let flags = (TPM_RETURNCMD | TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_NONOTIFY).0;
+        let cmd = unsafe { TrackPopupMenuEx(hmenu, flags, pt.x, pt.y, hwnd, None) }.0 as usize;
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        }
+        self.context_menu_open = false;
+
+        match cmd {
+            CMD_OPEN => {
+                launch_pinned_target(
+                    &tray.pin.path,
+                    tray.pin.args.as_deref(),
+                    tray.pin.aumid.as_deref(),
+                );
+            }
+            CMD_UNPIN => {
+                if let Some(removed) = self.config.unpin_tray_app_at(idx) {
+                    if let Err(err) = self.save_config() {
+                        tracing::warn!(error = %err, "Failed to save config.toml after Tray Unpin");
+                    } else {
+                        tracing::info!(name = %removed.name, "Unpinned tray utility from Bottom Dock");
+                    }
+                    self.set_hover_target(DockHoverTarget::None);
+                    self.sync_tray_apps_from_config();
+                    self.recompute_layout_and_hit_rect();
+                    let _ = self.render_current(false);
+                }
+            }
+            _ => {}
+        }
+
+        self.sync_click_through_with_cursor();
+    }
+
+    fn pin_entry_and_refresh(&mut self, pin_entry: PinnedApp, overlay_hwnd: HWND) {
+        let pin_name = pin_entry.name.clone();
+        if self.config.pin_app(pin_entry) {
+            if let Err(err) = self.save_config() {
+                tracing::warn!(error = %err, "Failed to save config.toml after Pin");
+            } else {
+                tracing::info!(name = %pin_name, "Pinned app to Bottom Dock");
+            }
+            self.set_hover_target(DockHoverTarget::None);
+            self.refresh_running_apps(overlay_hwnd, true);
+            if !self.has_active_animation() {
+                self.recompute_layout_and_hit_rect();
+                let _ = self.render_current(false);
+            }
+        }
+    }
+
+    /// Collects unpinned running desktop + tray-only user apps (combining live visible windows
+    /// from `self.apps` with a fast current-session `CreateToolhelp32Snapshot` scan so tray-only
+    /// apps like EarTrumpet, Discord, Steam, and AutoHotkey are also pinnable).
+    fn collect_pinnable_running_apps(&self) -> Vec<(PinnedApp, bool)> {
+        const MAX_PIN_RUNNING_MENU_ITEMS: usize = 28;
+        let mut pinned_keys: HashSet<String> = self
+            .config
+            .pinned_apps
+            .iter()
+            .chain(self.config.pinned_tray_apps.iter())
+            .map(PinnedApp::dedup_key)
+            .collect();
+        let mut pinned_exes: HashSet<String> = self
+            .config
+            .pinned_apps
+            .iter()
+            .chain(self.config.pinned_tray_apps.iter())
+            .filter_map(PinnedApp::effective_match_exe_lower)
+            .collect();
+        let mut pinned_paths: HashSet<String> = self
+            .config
+            .pinned_apps
+            .iter()
+            .chain(self.config.pinned_tray_apps.iter())
+            .map(|p| normalize_exe_path_key(&p.path))
+            .filter(|p| !p.is_empty())
+            .collect();
+        for app in &self.apps {
+            if app.lifecycle == DockItemLifecycle::Exiting {
+                continue;
+            }
+            if let DockSlotKind::Pinned {
+                path,
+                aumid_key,
+                ..
+            } = &app.kind
+            {
+                let norm_path = normalize_exe_path_key(path);
+                if !norm_path.is_empty() {
+                    pinned_paths.insert(norm_path);
+                    let exe = extract_exe_filename_lower(path);
+                    if !exe.is_empty() && !exe.ends_with(".lnk") && !exe.starts_with("shell:") {
+                        pinned_keys.insert(format!("exe:{exe}"));
+                        pinned_exes.insert(exe);
+                    }
+                }
+                if let Some(aumid) = aumid_key {
+                    pinned_keys.insert(format!("aumid:{aumid}"));
+                }
+            }
+        }
+
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        let mut seen_exes: HashSet<String> = HashSet::new();
+        let mut seen_paths: HashSet<String> = HashSet::new();
+        let mut candidates: Vec<(PinnedApp, bool)> = Vec::new();
+
+        let mut try_push = |pin: PinnedApp,
+                            is_tray_utility: bool,
+                            seen_keys: &mut HashSet<String>,
+                            seen_exes: &mut HashSet<String>,
+                            seen_paths: &mut HashSet<String>| {
+            let exe_lower = pin.effective_match_exe_lower();
+            if let Some(ref exe) = exe_lower
+                && (is_ignored_pinnable_system_exe(exe) || pinned_exes.contains(exe))
+            {
+                return;
+            }
+            if let Some(ref aumid) = pin.effective_aumid_lower()
+                && is_ignored_pinnable_system_aumid(aumid)
+            {
+                return;
+            }
+            let dedup_key = pin.dedup_key();
+            if pinned_keys.contains(&dedup_key) || !seen_keys.insert(dedup_key) {
+                return;
+            }
+            if let Some(exe) = exe_lower
+                && !seen_exes.insert(exe)
+            {
+                return;
+            }
+            let norm_path = normalize_exe_path_key(&pin.path);
+            if !norm_path.is_empty()
+                && (pinned_paths.contains(&norm_path) || !seen_paths.insert(norm_path))
+            {
+                return;
+            }
+            candidates.push((pin, is_tray_utility));
+        };
+
+        // 1. Visible top-level unpinned windows already tracked by the Dock.
+        for app in &self.apps {
+            if app.lifecycle == DockItemLifecycle::Exiting {
+                continue;
+            }
+            if !matches!(app.kind, DockSlotKind::Unpinned { .. }) {
+                continue;
+            }
+            if let Some(pin) = self.build_pinned_app_from_unpinned_item(app, false) {
+                try_push(pin, false, &mut seen_keys, &mut seen_exes, &mut seen_paths);
+            }
+        }
+
+        // 2. Active interactive / tray-only user processes in the current session
+        //    (catches EarTrumpet, Discord in tray, Steam, AutoHotkey, etc. -> right utility group).
+        let proc_candidates = enumerate_pinnable_user_processes(&pinned_exes, &seen_exes);
+        for pin in proc_candidates {
+            try_push(pin, true, &mut seen_keys, &mut seen_exes, &mut seen_paths);
+        }
+
+        candidates.sort_by(|(a, _), (b, _)| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| a.path.to_ascii_lowercase().cmp(&b.path.to_ascii_lowercase()))
+        });
+        candidates.truncate(MAX_PIN_RUNNING_MENU_ITEMS);
+        candidates
+    }
+
     /// Displays a Taskbar-style native Win32 popup context menu when right-clicking on
     /// empty Dock pill space, dividers, Start, or the Tray area.
-    fn handle_dock_context_menu(&mut self) -> DockAction {
+    fn handle_dock_context_menu(&mut self, overlay_hwnd: HWND) -> DockAction {
         const CMD_TASK_MANAGER: usize = 1;
         const CMD_TASKBAR_SETTINGS: usize = 2;
         const CMD_STAGE_MANAGER: usize = 3;
@@ -4606,11 +5820,14 @@ impl FloatingDock {
         const CMD_THEME_LIGHT: usize = 21;
         const CMD_THEME_ACRYLIC: usize = 22;
         const CMD_THEME_TRANSLUCENT: usize = 23;
+        const CMD_PIN_RUNNING_BASE: usize = 1000;
 
         let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
             return DockAction::None;
         };
         let _menu_guard = MenuGuard(hmenu);
+
+        let pinnable_apps = self.collect_pinnable_running_apps();
 
         let stage_flags = MF_STRING
             | if self.stage_manager_active {
@@ -4629,6 +5846,37 @@ impl FloatingDock {
         };
 
         unsafe {
+            // Cascading "Pin running app" submenu populated from live unpinned visible apps.
+            if let Ok(pin_menu) = CreatePopupMenu() {
+                if pinnable_apps.is_empty() {
+                    let _ = AppendMenuW(
+                        pin_menu,
+                        MF_STRING | MF_GRAYED,
+                        0,
+                        w!("(No unpinned running apps)"),
+                    );
+                } else {
+                    for (idx, (candidate, _)) in pinnable_apps.iter().enumerate() {
+                        let escaped = candidate.name.replace('&', "&&");
+                        let label_w: Vec<u16> =
+                            escaped.encode_utf16().chain(std::iter::once(0)).collect();
+                        let _ = AppendMenuW(
+                            pin_menu,
+                            MF_STRING,
+                            CMD_PIN_RUNNING_BASE + idx,
+                            PCWSTR(label_w.as_ptr()),
+                        );
+                    }
+                }
+                let _ = AppendMenuW(
+                    hmenu,
+                    MF_POPUP,
+                    pin_menu.0 as usize,
+                    w!("Pin running app"),
+                );
+            }
+
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_TASK_MANAGER, w!("Task Manager"));
             let _ = AppendMenuW(
                 hmenu,
@@ -4716,44 +5964,57 @@ impl FloatingDock {
         }
         self.context_menu_open = false;
 
-        let action = match cmd {
-            CMD_TASK_MANAGER => {
-                launch_app_shell_execute("taskmgr.exe", None);
-                DockAction::None
+        let action = if cmd >= CMD_PIN_RUNNING_BASE {
+            if let Some((pin_entry, is_tray_utility)) =
+                pinnable_apps.get(cmd - CMD_PIN_RUNNING_BASE).cloned()
+            {
+                if is_tray_utility {
+                    self.pin_tray_entry_and_refresh(pin_entry);
+                } else {
+                    self.pin_entry_and_refresh(pin_entry, overlay_hwnd);
+                }
             }
-            CMD_TASKBAR_SETTINGS => {
-                launch_app_shell_execute("ms-settings:taskbar", None);
-                DockAction::None
+            DockAction::None
+        } else {
+            match cmd {
+                CMD_TASK_MANAGER => {
+                    launch_app_shell_execute("taskmgr.exe", None);
+                    DockAction::None
+                }
+                CMD_TASKBAR_SETTINGS => {
+                    launch_app_shell_execute("ms-settings:taskbar", None);
+                    DockAction::None
+                }
+                CMD_STAGE_MANAGER => DockAction::ToggleStageManager,
+                CMD_UNSTUCK_WINDOWS => DockAction::UnstuckWindows,
+                CMD_HIDE_TASKBAR => DockAction::ToggleHideWindowsTaskbar,
+                CMD_THEME_DARK => {
+                    self.set_theme(DockTheme::Dark);
+                    DockAction::None
+                }
+                CMD_THEME_LIGHT => {
+                    self.set_theme(DockTheme::Light);
+                    DockAction::None
+                }
+                CMD_THEME_ACRYLIC => {
+                    self.set_theme(DockTheme::Acrylic);
+                    DockAction::None
+                }
+                CMD_THEME_TRANSLUCENT => {
+                    self.set_theme(DockTheme::Translucent);
+                    DockAction::None
+                }
+                CMD_OPEN_CONFIG => {
+                    let path_str = self.config_path.to_string_lossy().into_owned();
+                    launch_app_shell_execute(&path_str, None);
+                    DockAction::None
+                }
+                CMD_QUIT_SHELL => {
+                    emergency_restore_windows_taskbar();
+                    DockAction::QuitShell
+                }
+                _ => DockAction::None,
             }
-            CMD_STAGE_MANAGER => DockAction::ToggleStageManager,
-            CMD_UNSTUCK_WINDOWS => DockAction::UnstuckWindows,
-            CMD_HIDE_TASKBAR => DockAction::ToggleHideWindowsTaskbar,
-            CMD_THEME_DARK => {
-                self.set_theme(DockTheme::Dark);
-                DockAction::None
-            }
-            CMD_THEME_LIGHT => {
-                self.set_theme(DockTheme::Light);
-                DockAction::None
-            }
-            CMD_THEME_ACRYLIC => {
-                self.set_theme(DockTheme::Acrylic);
-                DockAction::None
-            }
-            CMD_THEME_TRANSLUCENT => {
-                self.set_theme(DockTheme::Translucent);
-                DockAction::None
-            }
-            CMD_OPEN_CONFIG => {
-                let path_str = self.config_path.to_string_lossy().into_owned();
-                launch_app_shell_execute(&path_str, None);
-                DockAction::None
-            }
-            CMD_QUIT_SHELL => {
-                emergency_restore_windows_taskbar();
-                DockAction::QuitShell
-            }
-            _ => DockAction::None,
         };
 
         self.sync_click_through_with_cursor();
@@ -5233,9 +6494,9 @@ impl FloatingDock {
                 }
             }
         }
-        let mut icons_loaded = self.renderer.warm_icons(&self.apps);
+        let mut icons_loaded = self.renderer.warm_icons(&self.apps, &self.tray_apps);
         for sec in &mut self.secondary_docks {
-            if sec.renderer.warm_icons(&self.apps) {
+            if sec.renderer.warm_icons(&self.apps, &self.tray_apps) {
                 icons_loaded = true;
             }
         }
@@ -5568,9 +6829,9 @@ impl FloatingDock {
         }
 
         if needs_warm_and_render {
-            let mut icons_loaded = self.renderer.warm_icons(&self.apps);
+            let mut icons_loaded = self.renderer.warm_icons(&self.apps, &self.tray_apps);
             for sec in &mut self.secondary_docks {
-                if sec.renderer.warm_icons(&self.apps) {
+                if sec.renderer.warm_icons(&self.apps, &self.tray_apps) {
                     icons_loaded = true;
                 }
             }
@@ -5775,7 +7036,7 @@ impl FloatingDock {
                     self.dock_enabled,
                 ) {
                     Ok(mut sec) => {
-                        let _ = sec.renderer.warm_icons(&self.apps);
+                        let _ = sec.renderer.warm_icons(&self.apps, &self.tray_apps);
                         self.secondary_docks.push(sec);
                     }
                     Err(err) => {
@@ -5899,13 +7160,14 @@ impl FloatingDock {
 
         let apps_div_weight = pinned_max_w.max(unpinned_max_w);
         let shortcuts_div_w = DIVIDER_SECTION_W * apps_div_weight;
-        let shortcut_count = DockShortcut::ALL.len() as f32;
-        let shortcuts_w = shortcut_count * SHORTCUT_W + (shortcut_count - 1.0) * SHORTCUT_GAP;
+        // Hidden Icons (`^`) stays fixed-width & unmagnified at the right end of the Dock;
+        // Recycle Bin & Task Manager join Start + Apps in the magnifiable icon row.
+        let fixed_hidden_w = SHORTCUT_GAP + SHORTCUT_W;
         let chrome_w = 2.0 * pill_pad_x
             + DIVIDER_SECTION_W // Start | Apps (or Start | Shortcuts when there are no apps)
             + pinned_div_extra
             + shortcuts_div_w
-            + shortcuts_w;
+            + fixed_hidden_w;
         let max_icons_w = (win_w - 24.0 - chrome_w).max(60.0);
 
         let total_app_weights: f32 = self
@@ -5913,17 +7175,24 @@ impl FloatingDock {
             .iter()
             .map(|a| a.slot_weight.clamp(0.0, 1.0))
             .sum();
+        let tray_count = self.tray_apps.len();
+        let tray_count_f = tray_count as f32;
+        // +1 gap between Recycle Bin & Task Manager, plus +1 gap before each pinned tray utility.
+        let total_mag_gap_units = total_gap_units + 1.0 + tray_count_f;
 
-        // Compute resting (unmagnified) centers for Start + Pinned + Unpinned so cosine magnification is rock-steady.
+        // Compute resting (unmagnified) centers for Start + Pinned + Unpinned + Recycle Bin + Task Manager + Tray Apps
+        // so cosine magnification is rock-steady across the entire magnifiable row.
         let rest_raw_w = icon_base
             + total_app_weights * icon_base
-            + total_gap_units * icon_gap;
+            + (2.0 + tray_count_f) * icon_base
+            + total_mag_gap_units * icon_gap;
         let rest_shrink = (max_icons_w / rest_raw_w).min(1.0);
         let rest_unit_icon_w = (icon_base * rest_shrink).max(18.0);
         let rest_gap = (icon_gap * rest_shrink).max(4.0);
         let rest_icons_w = rest_unit_icon_w
             + total_app_weights * rest_unit_icon_w
-            + total_gap_units * rest_gap;
+            + (2.0 + tray_count_f) * rest_unit_icon_w
+            + total_mag_gap_units * rest_gap;
         let rest_pill_left = ((win_w - (rest_icons_w + chrome_w)) * 0.5).max(12.0);
         let start_rest_center_x = rest_pill_left + pill_pad_x + rest_unit_icon_w * 0.5;
         let mut rx = rest_pill_left + pill_pad_x + rest_unit_icon_w + DIVIDER_SECTION_W;
@@ -5943,15 +7212,42 @@ impl FloatingDock {
             rx += item_w;
             prev_max_rest_w = prev_max_rest_w.max(w);
         }
+        rx += shortcuts_div_w;
+        let rb_rest_cx = rx + rest_unit_icon_w * 0.5;
+        let tm_rest_cx = rx + rest_unit_icon_w + rest_gap + rest_unit_icon_w * 0.5;
+        let shortcut_rest_centers_x = [rb_rest_cx, tm_rest_cx];
+        let mut tray_app_rest_centers_x = Vec::with_capacity(tray_count);
+        let mut tray_rx = rx + 2.0 * rest_unit_icon_w + rest_gap;
+        for _ in 0..tray_count {
+            tray_rx += rest_gap;
+            tray_app_rest_centers_x.push(tray_rx + rest_unit_icon_w * 0.5);
+            tray_rx += rest_unit_icon_w;
+        }
 
-        // Dynamic spacing: Start + every Pinned & Unpinned app icon occupies `icon_base * scale * slot_weight`
-        // so entering/exiting apps and hover magnification both grow/shrink the Dock pill seamlessly.
+        // Dynamic spacing: Start + Pinned/Unpinned Apps + Recycle Bin + Task Manager + Tray Apps
+        // occupy `icon_base * scale * slot_weight` so hover magnification grows/shifts seamlessly.
         let safe_start_s = if apply_magnification && self.start_scale.is_finite() {
             self.start_scale.clamp(1.0, 2.0)
         } else {
             1.0
         };
-        let mut raw_scaled_sum = icon_base * safe_start_s;
+        let safe_shortcut_s = [0usize, 1usize].map(|i| {
+            if apply_magnification && self.shortcut_scales[i].is_finite() {
+                self.shortcut_scales[i].clamp(1.0, 2.0)
+            } else {
+                1.0
+            }
+        });
+        let mut raw_scaled_sum =
+            icon_base * safe_start_s + icon_base * (safe_shortcut_s[0] + safe_shortcut_s[1]);
+        for tray in &self.tray_apps {
+            let s = if apply_magnification && tray.scale.is_finite() {
+                tray.scale.clamp(1.0, 2.0)
+            } else {
+                1.0
+            };
+            raw_scaled_sum += icon_base * s;
+        }
         for app in &self.apps {
             let s = if apply_magnification && app.scale.is_finite() {
                 app.scale.clamp(1.0, 2.0)
@@ -5961,11 +7257,27 @@ impl FloatingDock {
             let w = app.slot_weight.clamp(0.0, 1.0);
             raw_scaled_sum += icon_base * s * w;
         }
-        let raw_total_icons_w = raw_scaled_sum + total_gap_units * icon_gap;
+        let raw_total_icons_w = raw_scaled_sum + total_mag_gap_units * icon_gap;
         let shrink = (max_icons_w / raw_total_icons_w.max(1.0)).min(1.0);
-        let min_slot_w = ((max_icons_w / (1.0 + total_app_weights).max(1.0)) * 0.65).clamp(8.0, 18.0);
+        let min_slot_w =
+            ((max_icons_w / (3.0 + tray_count_f + total_app_weights).max(1.0)) * 0.65)
+                .clamp(8.0, 18.0);
         let gap = (icon_gap * shrink).clamp(2.0, icon_gap);
         let start_w = (icon_base * safe_start_s * shrink).max(min_slot_w);
+        let rb_w = (icon_base * safe_shortcut_s[0] * shrink).max(min_slot_w);
+        let tm_w = (icon_base * safe_shortcut_s[1] * shrink).max(min_slot_w);
+        let mut tray_widths = Vec::with_capacity(tray_count);
+        let mut actual_tray_w = 0.0_f32;
+        for tray in &self.tray_apps {
+            let s = if apply_magnification && tray.scale.is_finite() {
+                tray.scale.clamp(1.0, 2.0)
+            } else {
+                1.0
+            };
+            let w = (icon_base * s * shrink).max(min_slot_w);
+            tray_widths.push(w);
+            actual_tray_w += w;
+        }
         let mut actual_apps_w = 0.0_f32;
         for app in &self.apps {
             let s = if apply_magnification && app.scale.is_finite() {
@@ -5976,7 +7288,8 @@ impl FloatingDock {
             let w = app.slot_weight.clamp(0.0, 1.0);
             actual_apps_w += (icon_base * s * shrink).max(min_slot_w) * w;
         }
-        let icons_w = start_w + actual_apps_w + total_gap_units * gap;
+        let icons_w =
+            start_w + actual_apps_w + rb_w + tm_w + actual_tray_w + total_mag_gap_units * gap;
 
         let total_pill_w = icons_w + chrome_w;
         let pill_left = ((win_w - total_pill_w) * 0.5).max(8.0);
@@ -6034,20 +7347,53 @@ impl FloatingDock {
             x += icon_w;
             prev_max_w = prev_max_w.max(w);
         }
-        let apps_zone_right = x;
-
+        // 2. Right utility group: `| [Recycle Bin] [Task Manager] [pinned_tray_apps...] [^]`
         let shortcuts_divider_x =
             (apps_div_weight > 0.25).then(|| (x + shortcuts_div_w * 0.45).floor());
-        let shortcuts_left = pill_right - pill_pad_x - shortcuts_w;
-        let shortcut_rects = std::array::from_fn(|idx| {
-            let left = shortcuts_left + idx as f32 * (SHORTCUT_W + SHORTCUT_GAP);
-            D2D_RECT_F {
-                left,
-                top: pill_top + 6.0,
-                right: left + SHORTCUT_W,
-                bottom: pill_bottom - 6.0,
-            }
-        });
+        let rb_left = x + shortcuts_div_w;
+        let rb_cx = rb_left + rb_w * 0.5;
+        let rb_half_hit = rb_w * 0.5 + half_pad_max;
+        let rb_rect = D2D_RECT_F {
+            left: rb_cx - rb_half_hit,
+            top: pill_top,
+            right: rb_cx + rb_half_hit,
+            bottom: pill_bottom,
+        };
+
+        let tm_left = rb_left + rb_w + gap;
+        let tm_cx = tm_left + tm_w * 0.5;
+        let tm_half_hit = tm_w * 0.5 + half_pad_max;
+        let tm_rect = D2D_RECT_F {
+            left: tm_cx - tm_half_hit,
+            top: pill_top,
+            right: tm_cx + tm_half_hit,
+            bottom: pill_bottom,
+        };
+
+        let mut tray_app_rects = Vec::with_capacity(tray_count);
+        let mut tray_x = tm_left + tm_w;
+        for tw in tray_widths {
+            tray_x += gap;
+            let t_cx = tray_x + tw * 0.5;
+            let t_half_hit = tw * 0.5 + half_pad_max;
+            tray_app_rects.push(D2D_RECT_F {
+                left: t_cx - t_half_hit,
+                top: pill_top,
+                right: t_cx + t_half_hit,
+                bottom: pill_bottom,
+            });
+            tray_x += tw;
+        }
+        let magnify_zone_right = tray_x;
+
+        let hidden_left = pill_right - pill_pad_x - SHORTCUT_W;
+        let hidden_rect = D2D_RECT_F {
+            left: hidden_left,
+            top: pill_top + 6.0,
+            right: hidden_left + SHORTCUT_W,
+            bottom: pill_bottom - 6.0,
+        };
+        let shortcut_rects = [rb_rect, tm_rect, hidden_rect];
 
         DockLayout {
             metrics,
@@ -6058,14 +7404,21 @@ impl FloatingDock {
             pinned_divider_x,
             app_rects,
             app_rest_centers_x,
-            apps_zone_right,
+            magnify_zone_right,
             shortcuts_divider_x,
             shortcut_rects,
+            shortcut_rest_centers_x,
+            tray_app_rects,
+            tray_app_rest_centers_x,
         }
     }
 
     fn release_all_pressed_flags(&mut self) {
         self.start_is_pressed = false;
+        self.shortcut_is_pressed = [false; 2];
+        for tray in &mut self.tray_apps {
+            tray.is_pressed = false;
+        }
         for app in &mut self.apps {
             app.is_pressed = false;
         }
@@ -6093,8 +7446,20 @@ impl FloatingDock {
                 } else {
                     0.0
                 },
+                if primary_active {
+                    self.shortcut_scales
+                } else {
+                    [1.0; 2]
+                },
+                self.shortcut_click_scales,
+                if primary_active {
+                    self.shortcut_hover_progress
+                } else {
+                    [0.0; 2]
+                },
                 &self.layout,
                 &self.apps,
+                &self.tray_apps,
                 if primary_active {
                     self.hover
                 } else {
@@ -6141,8 +7506,20 @@ impl FloatingDock {
                 } else {
                     0.0
                 },
+                if sec_active {
+                    self.shortcut_scales
+                } else {
+                    [1.0; 2]
+                },
+                self.shortcut_click_scales,
+                if sec_active {
+                    self.shortcut_hover_progress
+                } else {
+                    [0.0; 2]
+                },
                 &sec.layout,
                 &self.apps,
+                &self.tray_apps,
                 if sec_active {
                     self.hover
                 } else {
@@ -6213,11 +7590,18 @@ impl Drop for MenuGuard {
 }
 
 /// Launches a pinned application: uses `explorer.exe shell:AppsFolder\<AUMID>` for Store/UWP
-/// apps when `aumid` is present, otherwise falls back to direct `ShellExecuteW("open", path, args)`.
+/// apps when `aumid` is present (or when `path` is `shell:AppsFolder\...`), otherwise falls back
+/// to direct `ShellExecuteW("open", path, args)`.
 fn launch_pinned_target(path: &str, args: Option<&str>, aumid: Option<&str>) {
     if let Some(aumid_str) = aumid.map(str::trim).filter(|s| !s.is_empty()) {
         let arg = format!("shell:AppsFolder\\{aumid_str}");
         launch_app_shell_execute("explorer.exe", Some(&arg));
+    } else if path
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("shell:appsfolder\\")
+    {
+        launch_app_shell_execute("explorer.exe", Some(path.trim()));
     } else {
         launch_app_shell_execute(path, args);
     }
@@ -6259,6 +7643,339 @@ fn launch_app_shell_execute(path: &str, args: Option<&str>) {
     } else {
         tracing::info!(path = trimmed, "Launched application via ShellExecuteW from Dock");
     }
+}
+
+fn normalize_exe_path_key(path: &str) -> String {
+    path.trim()
+        .trim_matches('"')
+        .replace('/', "\\")
+        .to_ascii_lowercase()
+}
+
+fn is_ignored_pinnable_system_exe(exe_lower: &str) -> bool {
+    matches!(
+        exe_lower,
+        "system"
+            | "registry"
+            | "smss.exe"
+            | "csrss.exe"
+            | "wininit.exe"
+            | "winlogon.exe"
+            | "services.exe"
+            | "lsass.exe"
+            | "svchost.exe"
+            | "dwm.exe"
+            | "fontdrvhost.exe"
+            | "sihost.exe"
+            | "ctfmon.exe"
+            | "conhost.exe"
+            | "dllhost.exe"
+            | "taskhostw.exe"
+            | "explorer.exe"
+            | "shellexperiencehost.exe"
+            | "startmenuexperiencehost.exe"
+            | "shellhost.exe"
+            | "searchhost.exe"
+            | "searchapp.exe"
+            | "searchindexer.exe"
+            | "searchprotocolhost.exe"
+            | "searchfilterhost.exe"
+            | "textinputhost.exe"
+            | "lockapp.exe"
+            | "systemsettingsbroker.exe"
+            | "runtimebroker.exe"
+            | "backgroundtaskhost.exe"
+            | "applicationframehost.exe"
+            | "wmiprvse.exe"
+            | "audiodg.exe"
+            | "spoolsv.exe"
+            | "smartscreen.exe"
+            | "securityhealthsystray.exe"
+            | "securityhealthservice.exe"
+            | "msmpeng.exe"
+            | "nissrv.exe"
+            | "compkgsrv.exe"
+            | "wudfhost.exe"
+            | "dashost.exe"
+            | "unsecapp.exe"
+            | "trustedinstaller.exe"
+            | "tiworker.exe"
+            | "usocoreworker.exe"
+            | "mousocoreworker.exe"
+            | "musnotifyicon.exe"
+            | "aggregatorhost.exe"
+            | "crossdeviceresume.exe"
+            | "phoneexperiencehost.exe"
+            | "widgets.exe"
+            | "widgetservice.exe"
+            | "webviewhost.exe"
+            | "msedgewebview2.exe"
+            | "useroobebroker.exe"
+            | "credentialuibroker.exe"
+            | "consent.exe"
+            | "openconsole.exe"
+            | "rtkauduservice64.exe"
+            | "nvcontainer.exe"
+            | "nvdisplay.container.exe"
+            | "nvidia web helper.exe"
+            | "igfxcuiservice.exe"
+            | "igfxem.exe"
+            | "igfxhk.exe"
+            | "igfxtray.exe"
+            | "crashpad_handler.exe"
+            | "googlecrashhandler.exe"
+            | "googlecrashhandler64.exe"
+            | "elevation_service.exe"
+            | "lyco-shell.exe"
+            | "lyco-settings.exe"
+    )
+}
+
+fn is_ignored_pinnable_system_aumid(aumid_lower: &str) -> bool {
+    const SYSTEM_PREFIXES: &[&str] = &[
+        "microsoft.windows.",
+        "microsoftwindows.",
+        "windows.",
+        "microsoft.aad.",
+        "microsoft.accountscontrol",
+        "microsoft.asynctextservice",
+        "microsoft.bioenrollment",
+        "microsoft.creddialoghost",
+        "microsoft.ecapp",
+        "microsoft.lockapp",
+        "microsoft.win32webviewhost",
+        "microsoft.sechealthui",
+        "microsoft.ui.xaml",
+        "microsoft.storepurchaseapp",
+        "microsoft.services.store",
+        "microsoft.xboxgamingoverlay",
+        "microsoft.gamingservices",
+        "microsoft.desktopappinstaller",
+        "microsoft.startexperiencesapp",
+    ];
+    SYSTEM_PREFIXES
+        .iter()
+        .any(|prefix| aumid_lower.starts_with(prefix))
+}
+
+fn is_background_helper_exe_name(exe_lower: &str) -> bool {
+    const HELPER_SUBSTRINGS: &[&str] = &[
+        "crashpad",
+        "crashhandler",
+        "updater",
+        "webview2",
+        "broker",
+        "elevation_service",
+        "watchdog",
+    ];
+    HELPER_SUBSTRINGS
+        .iter()
+        .any(|needle| exe_lower.contains(needle))
+}
+
+fn is_windows_internal_dir_path(path_lower: &str) -> bool {
+    path_lower.contains("\\windows\\system32\\")
+        || path_lower.contains("\\windows\\syswow64\\")
+        || path_lower.contains("\\windows\\systemapps\\")
+        || path_lower.contains("\\windows\\winsxs\\")
+        || path_lower.contains("\\windows\\immersivecontrolpanel\\")
+}
+
+/// Resolves the friendly display name for a Store/UWP AUMID via `shell:AppsFolder\<AUMID>`.
+fn query_aumid_display_name(aumid: &str) -> Option<String> {
+    let trimmed = aumid.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsing: Vec<u16> = format!("shell:AppsFolder\\{trimmed}")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let item: IShellItem =
+        unsafe { SHCreateItemFromParsingName(PCWSTR(parsing.as_ptr()), None) }.ok()?;
+    let pwstr = unsafe { item.GetDisplayName(SIGDN_NORMALDISPLAY) }.ok()?;
+    let name = unsafe { pwstr.to_string() }.ok();
+    unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(pwstr.0.cast())) };
+    name.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+/// Enumerates active user-session processes via `CreateToolhelp32Snapshot`, picking up tray-only /
+/// Hidden Icons apps (e.g. EarTrumpet, Discord in tray, Steam, AutoHotkey) that have no visible
+/// top-level window while skipping Session 0 services and core Windows system processes.
+fn enumerate_pinnable_user_processes(
+    already_pinned_exes: &HashSet<String>,
+    already_seen_exes: &HashSet<String>,
+) -> Vec<PinnedApp> {
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    windows::core::link!("kernel32.dll" "system" fn CreateToolhelp32Snapshot(dwflags: u32, th32processid: u32) -> HANDLE);
+    windows::core::link!("kernel32.dll" "system" fn Process32FirstW(hsnapshot: HANDLE, lppe: *mut ProcessEntry32W) -> i32);
+    windows::core::link!("kernel32.dll" "system" fn Process32NextW(hsnapshot: HANDLE, lppe: *mut ProcessEntry32W) -> i32);
+    windows::core::link!("kernel32.dll" "system" fn ProcessIdToSessionId(dwprocessid: u32, psessionid: *mut u32) -> i32);
+    windows::core::link!("user32.dll" "system" fn GetGuiResources(hprocess: HANDLE, uiflags: u32) -> u32);
+
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const GR_USEROBJECTS: u32 = 1;
+
+    let my_pid = std::process::id();
+    let mut my_session: u32 = 0;
+    let have_my_session = unsafe { ProcessIdToSessionId(my_pid, &mut my_session) } != 0;
+
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap.is_invalid() || snap.0 == (-1isize as *mut c_void) {
+        return Vec::new();
+    }
+    let _snap_guard = ProcessHandleGuard(snap);
+
+    let mut entry = ProcessEntry32W {
+        dw_size: size_of::<ProcessEntry32W>() as u32,
+        cnt_usage: 0,
+        th32_process_id: 0,
+        th32_default_heap_id: 0,
+        th32_module_id: 0,
+        cnt_threads: 0,
+        th32_parent_process_id: 0,
+        pc_pri_class_base: 0,
+        dw_flags: 0,
+        sz_exe_file: [0; 260],
+    };
+
+    let mut out = Vec::new();
+    let mut local_seen_exes: HashSet<String> = HashSet::new();
+    let mut ok = unsafe { Process32FirstW(snap, &mut entry) } != 0;
+    let mut path_buf = vec![0u16; 512];
+
+    while ok {
+        let pid = entry.th32_process_id;
+        if pid != 0 && pid != my_pid {
+            let end = entry
+                .sz_exe_file
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.sz_exe_file.len());
+            let exe_lower = String::from_utf16_lossy(&entry.sz_exe_file[..end])
+                .trim()
+                .to_ascii_lowercase();
+
+            if !exe_lower.is_empty()
+                && !is_ignored_pinnable_system_exe(&exe_lower)
+                && !is_background_helper_exe_name(&exe_lower)
+                && !already_pinned_exes.contains(&exe_lower)
+                && !already_seen_exes.contains(&exe_lower)
+                && !local_seen_exes.contains(&exe_lower)
+            {
+                let mut proc_session: u32 = 0;
+                let same_session = !have_my_session
+                    || (unsafe { ProcessIdToSessionId(pid, &mut proc_session) } != 0
+                        && proc_session == my_session);
+                if same_session
+                    && let Ok(handle) =
+                        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+                {
+                    let _proc_guard = ProcessHandleGuard(handle);
+
+                    // Query packaged AUMID (for UWP/Store/WindowsApps such as EarTrumpet).
+                    let aumid = {
+                        let mut len: u32 = 0;
+                        let first =
+                            unsafe { GetApplicationUserModelId(handle, &mut len, None) };
+                        if first == ERROR_INSUFFICIENT_BUFFER && len > 0 && len <= 512 {
+                            let mut abuf = vec![0u16; len as usize];
+                            if unsafe {
+                                GetApplicationUserModelId(
+                                    handle,
+                                    &mut len,
+                                    Some(PWSTR(abuf.as_mut_ptr())),
+                                )
+                            } == ERROR_SUCCESS
+                            {
+                                let aend =
+                                    abuf.iter().position(|&c| c == 0).unwrap_or(abuf.len());
+                                let s = String::from_utf16_lossy(&abuf[..aend])
+                                    .trim()
+                                    .to_owned();
+                                (!s.is_empty()).then_some(s)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+
+                    // Query full image path on the same single handle.
+                    let mut plen = path_buf.len() as u32;
+                    let full_path = if unsafe {
+                        QueryFullProcessImageNameW(
+                            handle,
+                            PROCESS_NAME_WIN32,
+                            PWSTR(path_buf.as_mut_ptr()),
+                            &mut plen,
+                        )
+                    }
+                    .is_ok()
+                        && plen > 0
+                    {
+                        Some(String::from_utf16_lossy(&path_buf[..plen as usize]))
+                    } else {
+                        None
+                    };
+
+                    // Require either a non-system packaged AUMID or at least one USER GUI object
+                    // (every tray-icon app owns an HWND; pure CLI daemons / workers have 0).
+                    let user_objs = unsafe { GetGuiResources(handle, GR_USEROBJECTS) };
+                    if let Some(aumid_val) = aumid {
+                        let aumid_lower = aumid_val.to_ascii_lowercase();
+                        if !is_ignored_pinnable_system_aumid(&aumid_lower) && user_objs > 0 {
+                            let name = query_aumid_display_name(&aumid_val)
+                                .or_else(|| full_path.as_deref().map(derive_pinned_display_name))
+                                .unwrap_or_else(|| derive_pinned_display_name(&exe_lower));
+                            local_seen_exes.insert(exe_lower.clone());
+                            out.push(PinnedApp {
+                                name,
+                                path: format!("shell:AppsFolder\\{aumid_val}"),
+                                args: None,
+                                match_exe: Some(exe_lower),
+                                aumid: Some(aumid_val),
+                            });
+                        }
+                    } else if user_objs > 0
+                        && let Some(path) = full_path
+                    {
+                        let path_lower = normalize_exe_path_key(&path);
+                        let is_windows_apps = path_lower.contains("\\windowsapps\\");
+                        if !is_windows_internal_dir_path(&path_lower) && !is_windows_apps {
+                            let name = derive_pinned_display_name(&path);
+                            local_seen_exes.insert(exe_lower.clone());
+                            out.push(PinnedApp {
+                                name,
+                                path,
+                                args: None,
+                                match_exe: Some(exe_lower),
+                                aumid: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        entry.dw_size = size_of::<ProcessEntry32W>() as u32;
+        ok = unsafe { Process32NextW(snap, &mut entry) } != 0;
+    }
+
+    out
 }
 
 fn derive_pinned_display_name(exe_path: &str) -> String {

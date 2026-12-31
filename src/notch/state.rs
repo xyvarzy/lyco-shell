@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -23,6 +24,7 @@ use super::tasks::{
     highest_urgency_phase, shift_month, today_wib_ymd, today_ymd,
 };
 use super::activity::{ActivityRange, ActivitySnapshot};
+use super::quick_control::{QuickControlRowId, QuickControlSnapshot};
 use super::sysmon::SysMonSnapshot;
 use super::chat::{ChatHit, ChatState, ChatStatus};
 use super::translate::{TranslateHit, TranslateState, TranslateStatus};
@@ -70,6 +72,10 @@ pub fn ease_out_cubic(t: f32) -> f32 {
 
 /// Duration (seconds) of the horizontal slide transition between expanded notch tabs (260 ms).
 pub const SLIDE_TRANSITION_DURATION_SECS: f32 = 0.26;
+/// Duration (seconds) of the smooth slide+fade transition between Root Home and Home sub-views.
+pub const HOME_SUBVIEW_ANIM_DURATION_SECS: f32 = 0.22;
+/// Duration (seconds) of the Quick Control tile fill transition.
+pub const QC_TILE_FILL_DURATION_SECS: f32 = 0.22;
 /// Horizontal translation distance (DIPs) applied during a tab slide transition (48 px @ 100% DPI).
 pub const SLIDE_OFFSET_DISTANCE_DIP: f32 = 48.0;
 
@@ -209,9 +215,15 @@ pub const TASKS_DEFAULT_HEIGHT_DIP: f32 = 208.0;
 pub const TASKS_CALENDAR_WIDTH_DIP: f32 = 740.0;
 pub const TASKS_CALENDAR_HEIGHT_DIP: f32 = 208.0;
 
-/// Logical dimensions for the 2-column Home overview slide (Lycoduck + 3-row Greeting/Clock/Quick Ask).
-pub const HOME_SLIDE_WIDTH_DIP: f32 = 396.0;
-pub const HOME_SLIDE_HEIGHT_DIP: f32 = 176.0;
+/// Logical dimensions for the 2-column Home Quick Control slide (consistent across root Home
+/// and Wi-Fi / Bluetooth full-swap sub-views so Notch width/height never jumps).
+pub const HOME_SLIDE_WIDTH_DIP: f32 = 560.0;
+const HOME_MIXER_EXTENSION_DIP: f32 = 160.0;
+const HOME_MIXER_PANEL_WIDTH_DIP: f32 = 336.0;
+const HOME_MIXER_TRACK_WIDTH_DIP: f32 = 136.0;
+const HOME_LIST_SCROLLBAR_GUTTER_DIP: f32 = 6.0;
+const HOME_ROW_REORDER_SECS: f32 = 0.20;
+pub const HOME_SLIDE_HEIGHT_DIP: f32 = 236.0;
 
 /// Logical dimensions for the utility carousel slides (`Timer`, `Notepad`, `Clipboard`, `Translate`).
 pub const TIMER_SLIDE_WIDTH_DIP: f32 = 440.0;
@@ -220,6 +232,7 @@ pub const NOTEPAD_SLIDE_WIDTH_DIP: f32 = 480.0;
 pub const NOTEPAD_SLIDE_HEIGHT_DIP: f32 = 222.0;
 pub const CLIPBOARD_SLIDE_WIDTH_DIP: f32 = 480.0;
 pub const CLIPBOARD_SLIDE_HEIGHT_DIP: f32 = 240.0;
+pub const CLIPBOARD_SLIDE_POPULATED_HEIGHT_DIP: f32 = 268.0;
 pub const TRANSLATE_SLIDE_WIDTH_DIP: f32 = 560.0;
 pub const TRANSLATE_SLIDE_HEIGHT_DIP: f32 = 276.0;
 /// Logical dimensions for the Screen Time (Activity Monitor) slide.
@@ -268,7 +281,7 @@ pub const TIMER_PRESETS_SECS: [u32; 3] = [300, 900, 1500];
 /// Symmetrical custom duration adjuster deltas (seconds): `-5m -1m -30s -5s | +5s +30s +1m +5m`.
 pub const TIMER_ADJUST_DELTAS_SECS: [i32; 8] = [-300, -60, -30, -5, 5, 30, 60, 300];
 /// Maximum allowed custom timer duration (180 minutes).
-pub const TIMER_MAX_SECS: u32 = 180 * 60;
+pub const TIMER_MAX_SECS: u32 = 99 * 3600 + 59 * 60 + 59;
 /// Maximum number of recent clipboard text entries kept in memory.
 pub const CLIPBOARD_HISTORY_MAX: usize = 12;
 /// Maximum number of path-only entries kept in the temporary File Shelf.
@@ -299,7 +312,7 @@ pub fn canvas_logical_size(cfg: &NotchConfig) -> (f32, f32) {
         .max(LYRICS_SPLIT_WIDTH_DIP)
         .max(TASKS_DEFAULT_WIDTH_DIP)
         .max(TASKS_CALENDAR_WIDTH_DIP)
-        .max(HOME_SLIDE_WIDTH_DIP)
+        .max(HOME_SLIDE_WIDTH_DIP + HOME_MIXER_EXTENSION_DIP)
         .max(TIMER_SLIDE_WIDTH_DIP)
         .max(NOTEPAD_SLIDE_WIDTH_DIP)
         .max(CLIPBOARD_SLIDE_WIDTH_DIP)
@@ -320,6 +333,7 @@ pub fn canvas_logical_size(cfg: &NotchConfig) -> (f32, f32) {
         .max(TIMER_SLIDE_HEIGHT_DIP)
         .max(NOTEPAD_SLIDE_HEIGHT_DIP)
         .max(CLIPBOARD_SLIDE_HEIGHT_DIP)
+        .max(CLIPBOARD_SLIDE_POPULATED_HEIGHT_DIP)
         .max(TRANSLATE_SLIDE_HEIGHT_DIP)
         .max(SCREEN_TIME_SLIDE_HEIGHT_DIP)
         .max(ASK_GEMINI_MAX_HEIGHT_DIP)
@@ -859,131 +873,1114 @@ impl LycoduckMode {
     }
 }
 
-/// Interactive items on the `NotchSlide::Home` page.
+/// Active view inside `NotchSlide::Home` (root 2-column Quick Control vs full-swap sub-views).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HomeSubView {
+    #[default]
+    Root,
+    Wifi,
+    Bluetooth,
+    AudioOutput,
+}
+
+/// Interactive horizontal slider inside `NotchSlide::Home`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HomeSliderKind {
+    Brightness,
+    Volume,
+}
+
+/// Contextual popover state opened by clicking `(i)` or right-clicking a Wi-Fi network row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WifiContextMenuState {
+    pub ssid: String,
+    pub profile_name: String,
+    pub has_profile: bool,
+    pub connected: bool,
+    pub secured: bool,
+    pub is_wpa3: bool,
+    pub signal_quality: u8,
+    pub anchor_y: f32,
+}
+
+/// Physical-pixel geometry for the floating Wi-Fi network contextual menu (`Forget` / `Properties`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WifiContextMenuRects {
+    pub menu_rect: PillRect,
+    pub header_rect: PillRect,
+    pub detail_rect: PillRect,
+    pub forget_rect: Option<PillRect>,
+    pub properties_rect: PillRect,
+}
+
+/// Interactive items on the `NotchSlide::Home` page (root Home and Wi-Fi / Bluetooth / Audio sub-views).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HomeCardHit {
     AskQuestion,
+    WifiToggle,
+    WifiChevron,
+    BluetoothToggle,
+    BluetoothChevron,
+    DndToggle,
+    PowerModeCycle,
+    BrightnessSlider,
+    VolumeMuteToggle,
+    VolumeSlider,
+    VolumeChevron,
+    Settings,
+    // Reusable sub-view controls (Wi-Fi, Bluetooth, Audio Output):
+    SubViewBack,
+    SubViewToggle,
+    SubViewRefresh,
+    AudioMixerToggle,
+    SubViewFooterSettings,
+    WifiRow(usize),
+    WifiInfo(usize),
+    WifiDisconnect(usize),
+    WifiPasswordInput,
+    WifiPasswordReveal,
+    WifiPasswordConnect,
+    WifiContextForget,
+    WifiContextProperties,
+    BluetoothRow(usize),
+    AudioOutputRow(usize),
+    AudioAppMute(usize),
+    AudioAppVolume(usize),
 }
 
-/// Physical-pixel layout for the 2-column `NotchSlide::Home` page:
-/// - Left: 1:1 Lycoduck spanning from the top of the greeting to the bottom of `Ctrl + Alt + Space`.
-/// - Right: 3 compact horizontal rows:
-///   1. Single-line Greeting + optional bold white Nickname (`Selamat Sore, varzy!`)
-///   2. Side-by-side Clock + 2-line Day/Date (`17:12  Sabtu / 26 Desember`)
-///   3. Single-line borderless Quick Ask (`Ada Pertanyaan?   Ctrl + Alt + Space`)
+/// Physical-pixel layout for the 2-column Root `NotchSlide::Home` page:
+/// - Left column: Prominent Lycoduck mascot, greeting + larger bold nickname, aligned clock + date,
+///   and borderless 2-line `Have any question?` / `Ctrl + Alt + Space` trigger.
+/// - Right column: 2×2 Quick Control grid (Wi-Fi split, Bluetooth split, DND, Battery/Performance),
+///   2 sliders (Brightness, Volume + `>` Audio Output switch), and Settings button.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HomePaneLayout {
+    pub divider_x: f32,
+    pub divider_top: f32,
+    pub divider_bottom: f32,
+    // Left column:
     pub mascot_rect: PillRect,
     pub greeting_rect: PillRect,
+    pub nickname_rect: PillRect,
     pub clock_rect: PillRect,
     pub weekday_rect: PillRect,
     pub day_month_rect: PillRect,
     pub question_card: PillRect,
+    pub question_title_rect: PillRect,
+    pub question_shortcut_rect: PillRect,
+    // Right column (2×2 grid):
+    pub wifi_tile_rect: PillRect,
+    pub wifi_toggle_rect: PillRect,
+    pub wifi_chevron_rect: PillRect,
+    pub bt_tile_rect: PillRect,
+    pub bt_toggle_rect: PillRect,
+    pub bt_chevron_rect: PillRect,
+    pub dnd_tile_rect: PillRect,
+    pub power_tile_rect: PillRect,
+    // Right column (2 sliders):
+    pub brightness_icon_rect: PillRect,
+    pub brightness_track_rect: PillRect,
+    pub brightness_hit_rect: PillRect,
+    pub brightness_pct_rect: PillRect,
+    pub volume_mute_rect: PillRect,
+    pub volume_track_rect: PillRect,
+    pub volume_hit_rect: PillRect,
+    pub volume_pct_rect: PillRect,
+    pub volume_chevron_rect: PillRect,
+    // Right column (bottom action):
+    pub settings_rect: PillRect,
+}
+
+/// Maps the Root Home layout and its input coordinates to the pill's current body.
+#[derive(Debug, Clone, Copy)]
+pub struct HomeRootFrame {
+    pub layout_pill: PillRect,
+    pub scale_x: f32,
+    pub scale_y: f32,
+    pub origin_x: f32,
+    pub origin_y: f32,
+}
+
+impl HomeRootFrame {
+    pub fn map_point(self, x: f32, y: f32) -> (f32, f32) {
+        (
+            self.origin_x + x * self.scale_x,
+            self.origin_y + y * self.scale_y,
+        )
+    }
+
+    pub fn layout_x(self, client_x: i32) -> f32 {
+        (client_x as f32 - self.origin_x) / self.scale_x
+    }
+
+    pub fn layout_point(self, x: i32, y: i32) -> (i32, i32) {
+        (
+            self.layout_x(x).round() as i32,
+            ((y as f32 - self.origin_y) / self.scale_y).round() as i32,
+        )
+    }
 }
 
 impl HomePaneLayout {
-    pub fn compute(pill: PillRect, _has_nickname: bool, dpi_scale: f32) -> Self {
+    pub fn compute(pill: PillRect, has_nickname: bool, dpi_scale: f32) -> Self {
         let s = if dpi_scale.is_finite() && dpi_scale > 0.0 {
             dpi_scale
         } else {
             1.0
         };
-        let pad_bottom = 14.0 * s;
-        let content_top = pill.top + TOP_STATUS_STRIP_TOTAL_DIP * s + 6.0 * s;
-        let content_bottom = (pill.bottom - pad_bottom).max(content_top + 96.0 * s);
-        let content_cy = (content_top + content_bottom) * 0.5;
+        let pad_x = 18.0 * s;
+        let pad_bottom = 12.0 * s;
+        let content_top = pill.top + TOP_STATUS_STRIP_TOTAL_DIP * s + 5.0 * s;
+        let content_bottom = (pill.bottom - pad_bottom).max(content_top + 140.0 * s);
+        let content_left = pill.left + pad_x;
+        let content_right = (pill.right - pad_x).max(content_left + 280.0 * s);
+        let usable_w = content_right - content_left;
 
-        // 3 compact horizontal rows for the right info column:
-        // Row 1: Greeting (+ Nickname) | Row 2: Clock + Date | Row 3: Quick Ask + Shortcut
-        let greeting_h = 21.0 * s;
-        let gap_after_greet = 8.0 * s;
-        let clock_row_h = 44.0 * s;
-        let gap_before_question = 12.0 * s;
-        let question_h = 18.0 * s;
-        let stack_h = greeting_h + gap_after_greet + clock_row_h + gap_before_question + question_h;
-        let stack_top = (content_cy - stack_h * 0.5).max(content_top + 2.0 * s);
+        let col_gap = 16.0 * s;
+        let left_col_w = ((usable_w - col_gap) * 0.43).clamp(184.0 * s, 228.0 * s);
+        let left_col_left = content_left;
+        let left_col_right = left_col_left + left_col_w;
+        let divider_top = content_top + 4.0 * s;
+        let divider_bottom = content_bottom - 4.0 * s;
+        let right_col_left = left_col_right + col_gap;
+        let divider_x = (left_col_right + right_col_left) * 0.5;
+        let right_col_right = content_right;
+        let right_col_w = (right_col_right - right_col_left).max(160.0 * s);
 
-        // Treat `[Lycoduck] + gap (22 DIP) + [Info Block]` as one horizontally centered group.
-        let col_gap = 22.0 * s;
-        let clock_w = 114.0 * s;
-        let clock_date_gap = 14.0 * s;
-        let date_col_w = 98.0 * s;
-        let info_w = clock_w + clock_date_gap + date_col_w;
-
-        let mascot_top = stack_top;
-        let mascot_bottom = (stack_top + stack_h).min(content_bottom);
-        let mascot_h = (mascot_bottom - mascot_top).max(60.0 * s);
-        let max_mascot_w = (pill.width() - 24.0 * s - col_gap - info_w).max(60.0 * s);
-        let mascot_slot_w = (mascot_h * 1.08).min(max_mascot_w);
-
-        let group_w = mascot_slot_w + col_gap + info_w;
-        let group_left = pill.left + ((pill.width() - group_w) * 0.5).max(12.0 * s);
-
+        // ── Left Column (Option A — Clean Vertical Stack, single left-aligned axis) ──
+        let mascot_size = 78.0 * s;
+        let mascot_top = content_top + 1.0 * s;
         let mascot_rect = PillRect {
-            left: group_left,
+            left: left_col_left,
             top: mascot_top,
-            right: group_left + mascot_slot_w,
-            bottom: mascot_bottom,
+            right: left_col_left + mascot_size,
+            bottom: mascot_top + mascot_size,
         };
 
-        let info_left = mascot_rect.right + col_gap;
-        let info_right = (info_left + info_w).min(pill.right - 12.0 * s);
-
-        let greeting_rect = PillRect {
-            left: info_left,
-            top: stack_top,
-            right: info_right,
-            bottom: stack_top + greeting_h,
+        let greet_left = (mascot_rect.right + 10.0 * s).min(left_col_right);
+        let (greeting_rect, nickname_rect) = if has_nickname {
+            let g_h = 16.5 * s;
+            let n_h = 25.0 * s;
+            let total_h = g_h + 1.5 * s + n_h;
+            let g_top = mascot_top + (mascot_size - total_h) * 0.5;
+            let n_top = g_top + g_h + 1.5 * s;
+            (
+                PillRect {
+                    left: greet_left,
+                    top: g_top,
+                    right: left_col_right,
+                    bottom: g_top + g_h,
+                },
+                PillRect {
+                    left: greet_left,
+                    top: n_top,
+                    right: left_col_right,
+                    bottom: (n_top + n_h).min(mascot_rect.bottom + 2.0 * s),
+                },
+            )
+        } else {
+            let g_top = mascot_top + (mascot_size - 22.0 * s) * 0.5;
+            (
+                PillRect {
+                    left: greet_left,
+                    top: g_top,
+                    right: left_col_right,
+                    bottom: g_top + 22.0 * s,
+                },
+                PillRect {
+                    left: greet_left,
+                    top: g_top,
+                    right: greet_left,
+                    bottom: g_top,
+                },
+            )
         };
 
-        let clock_top = greeting_rect.bottom + gap_after_greet;
-        let clock_bottom = clock_top + clock_row_h;
+        // Middle group: Clock + compact 1-line date directly underneath on the same left axis.
+        let clock_top = mascot_rect.bottom + 7.0 * s;
+        let clock_h = 33.0 * s;
+        let clock_bottom = clock_top + clock_h;
         let clock_rect = PillRect {
-            left: info_left,
+            left: left_col_left,
             top: clock_top,
-            right: (info_left + clock_w).min(info_right),
+            right: left_col_right,
             bottom: clock_bottom,
         };
 
-        // Align top of weekday with cap-height of the bold clock, and bottom of date with its baseline.
-        let date_left = (clock_rect.right + clock_date_gap).min(info_right);
-        let date_top = clock_top + 4.5 * s;
-        let date_bottom = (clock_bottom - 4.5 * s).max(date_top + 16.0 * s);
-        let date_mid = (date_top + date_bottom) * 0.5;
+        let date_top = clock_bottom + 1.0 * s;
+        let date_h = 15.0 * s;
         let weekday_rect = PillRect {
-            left: date_left,
+            left: left_col_left,
             top: date_top,
-            right: info_right,
-            bottom: date_mid,
+            right: left_col_right,
+            bottom: date_top + date_h,
         };
         let day_month_rect = PillRect {
-            left: date_left,
-            top: date_mid,
-            right: info_right,
-            bottom: date_bottom,
+            left: left_col_left,
+            top: weekday_rect.bottom,
+            right: left_col_right,
+            bottom: weekday_rect.bottom,
         };
 
-        let question_top = clock_bottom + gap_before_question;
+        // Bottom group: Clean borderless 2-line clickable `Have any question?` / `Ctrl + Alt + Space`.
+        let q_title_h = 17.5 * s;
+        let q_sub_h = 13.5 * s;
+        let question_h = q_title_h + q_sub_h;
+        let q_top = (content_bottom - question_h).max(weekday_rect.bottom + 8.0 * s);
         let question_card = PillRect {
-            left: info_left,
-            top: question_top,
-            right: info_right,
-            bottom: (question_top + question_h).min(content_bottom),
+            left: left_col_left,
+            top: q_top,
+            right: left_col_right,
+            bottom: content_bottom,
+        };
+        let question_title_rect = PillRect {
+            left: question_card.left,
+            top: question_card.top,
+            right: question_card.right,
+            bottom: question_card.top + q_title_h,
+        };
+        let question_shortcut_rect = PillRect {
+            left: question_card.left,
+            top: question_title_rect.bottom,
+            right: question_card.right,
+            bottom: question_card.bottom,
+        };
+
+        // ── Right Column: 2×2 Quick Control Grid ──
+        let tile_gap = 7.0 * s;
+        let tile_h = 40.0 * s;
+        let tile_w = ((right_col_w - tile_gap) * 0.5).max(70.0 * s);
+        let chev_w = (28.0 * s).min(tile_w * 0.30);
+
+        let r1_top = content_top + 2.0 * s;
+        let r1_bottom = r1_top + tile_h;
+        let c1_left = right_col_left;
+        let c1_right = c1_left + tile_w;
+        let c2_left = c1_right + tile_gap;
+        let c2_right = right_col_right;
+
+        let wifi_tile_rect = PillRect {
+            left: c1_left,
+            top: r1_top,
+            right: c1_right,
+            bottom: r1_bottom,
+        };
+        let wifi_toggle_rect = PillRect {
+            left: c1_left,
+            top: r1_top,
+            right: (c1_right - chev_w).max(c1_left + 16.0 * s),
+            bottom: r1_bottom,
+        };
+        let wifi_chevron_rect = PillRect {
+            left: wifi_toggle_rect.right,
+            top: r1_top,
+            right: c1_right,
+            bottom: r1_bottom,
+        };
+
+        let bt_tile_rect = PillRect {
+            left: c2_left,
+            top: r1_top,
+            right: c2_right,
+            bottom: r1_bottom,
+        };
+        let bt_toggle_rect = PillRect {
+            left: c2_left,
+            top: r1_top,
+            right: (c2_right - chev_w).max(c2_left + 16.0 * s),
+            bottom: r1_bottom,
+        };
+        let bt_chevron_rect = PillRect {
+            left: bt_toggle_rect.right,
+            top: r1_top,
+            right: c2_right,
+            bottom: r1_bottom,
+        };
+
+        let r2_top = r1_bottom + tile_gap;
+        let r2_bottom = r2_top + tile_h;
+        let dnd_tile_rect = PillRect {
+            left: c1_left,
+            top: r2_top,
+            right: c1_right,
+            bottom: r2_bottom,
+        };
+        let power_tile_rect = PillRect {
+            left: c2_left,
+            top: r2_top,
+            right: c2_right,
+            bottom: r2_bottom,
+        };
+
+        // ── Right Column: 2 Sliders (Brightness & Volume + `>` Audio Output Switch) ──
+        let slider_h = 24.0 * s;
+        let slider_gap = 5.0 * s;
+        let icon_w = 20.0 * s;
+        let pct_w = 32.0 * s;
+        let vol_chev_w = 22.0 * s;
+        let track_h = 7.0 * s;
+        let track_left = right_col_left + icon_w + 7.0 * s;
+        let br_track_right = (right_col_right - pct_w - 6.0 * s).max(track_left + 40.0 * s);
+        let vol_track_right =
+            (right_col_right - vol_chev_w - 3.0 * s - pct_w - 5.0 * s).max(track_left + 40.0 * s);
+
+        let br_top = r2_bottom + 9.0 * s;
+        let br_bottom = br_top + slider_h;
+        let br_cy = (br_top + br_bottom) * 0.5;
+        let brightness_icon_rect = PillRect {
+            left: right_col_left,
+            top: br_top,
+            right: right_col_left + icon_w,
+            bottom: br_bottom,
+        };
+        let brightness_track_rect = PillRect {
+            left: track_left,
+            top: br_cy - track_h * 0.5,
+            right: br_track_right,
+            bottom: br_cy + track_h * 0.5,
+        };
+        let brightness_hit_rect = PillRect {
+            left: track_left - 4.0 * s,
+            top: br_top,
+            right: br_track_right + 4.0 * s,
+            bottom: br_bottom,
+        };
+        let brightness_pct_rect = PillRect {
+            left: right_col_right - pct_w,
+            top: br_top,
+            right: right_col_right,
+            bottom: br_bottom,
+        };
+
+        let vol_top = br_bottom + slider_gap;
+        let vol_bottom = vol_top + slider_h;
+        let vol_cy = (vol_top + vol_bottom) * 0.5;
+        let volume_mute_rect = PillRect {
+            left: right_col_left,
+            top: vol_top,
+            right: right_col_left + icon_w,
+            bottom: vol_bottom,
+        };
+        let volume_track_rect = PillRect {
+            left: track_left,
+            top: vol_cy - track_h * 0.5,
+            right: vol_track_right,
+            bottom: vol_cy + track_h * 0.5,
+        };
+        let volume_hit_rect = PillRect {
+            left: track_left - 4.0 * s,
+            top: vol_top,
+            right: vol_track_right + 4.0 * s,
+            bottom: vol_bottom,
+        };
+        let volume_chevron_rect = PillRect {
+            left: right_col_right - vol_chev_w,
+            top: vol_top + 1.0 * s,
+            right: right_col_right,
+            bottom: vol_bottom - 1.0 * s,
+        };
+        let volume_pct_rect = PillRect {
+            left: volume_chevron_rect.left - 3.0 * s - pct_w,
+            top: vol_top,
+            right: volume_chevron_rect.left - 3.0 * s,
+            bottom: vol_bottom,
+        };
+
+        let settings_h = 21.0 * s;
+        let settings_rect = PillRect {
+            left: (right_col_right - 164.0 * s).max(right_col_left),
+            top: (content_bottom - settings_h).max(vol_bottom + 3.0 * s),
+            right: right_col_right,
+            bottom: content_bottom,
         };
 
         Self {
+            divider_x,
+            divider_top,
+            divider_bottom,
             mascot_rect,
             greeting_rect,
+            nickname_rect,
             clock_rect,
             weekday_rect,
             day_month_rect,
             question_card,
+            question_title_rect,
+            question_shortcut_rect,
+            wifi_tile_rect,
+            wifi_toggle_rect,
+            wifi_chevron_rect,
+            bt_tile_rect,
+            bt_toggle_rect,
+            bt_chevron_rect,
+            dnd_tile_rect,
+            power_tile_rect,
+            brightness_icon_rect,
+            brightness_track_rect,
+            brightness_hit_rect,
+            brightness_pct_rect,
+            volume_mute_rect,
+            volume_track_rect,
+            volume_hit_rect,
+            volume_pct_rect,
+            volume_chevron_rect,
+            settings_rect,
         }
+    }
+
+    /// Maps a client X coordinate along the given slider track to `[0..=100]`.
+    pub fn slider_percent_for_x(self, kind: HomeSliderKind, layout_x: f32) -> u8 {
+        let track = match kind {
+            HomeSliderKind::Brightness => self.brightness_track_rect,
+            HomeSliderKind::Volume => self.volume_track_rect,
+        };
+        let w = track.width();
+        if w <= 1.0 {
+            return 0;
+        }
+        let ratio = safe_clamp_f32((layout_x - track.left) / w, 0.0, 1.0);
+        (ratio * 100.0).round().clamp(0.0, 100.0) as u8
     }
 
     pub fn hit_test(self, x: i32, y: i32) -> Option<HomeCardHit> {
         if self.question_card.contains_px(x, y) {
             return Some(HomeCardHit::AskQuestion);
+        }
+        if self.wifi_chevron_rect.contains_px(x, y) {
+            return Some(HomeCardHit::WifiChevron);
+        }
+        if self.wifi_toggle_rect.contains_px(x, y) {
+            return Some(HomeCardHit::WifiToggle);
+        }
+        if self.bt_chevron_rect.contains_px(x, y) {
+            return Some(HomeCardHit::BluetoothChevron);
+        }
+        if self.bt_toggle_rect.contains_px(x, y) {
+            return Some(HomeCardHit::BluetoothToggle);
+        }
+        if self.dnd_tile_rect.contains_px(x, y) {
+            return Some(HomeCardHit::DndToggle);
+        }
+        if self.power_tile_rect.contains_px(x, y) {
+            return Some(HomeCardHit::PowerModeCycle);
+        }
+        if self.brightness_hit_rect.contains_px(x, y) || self.brightness_icon_rect.contains_px(x, y) {
+            return Some(HomeCardHit::BrightnessSlider);
+        }
+        if self.volume_mute_rect.contains_px(x, y) {
+            return Some(HomeCardHit::VolumeMuteToggle);
+        }
+        if self.volume_chevron_rect.contains_px(x, y) {
+            return Some(HomeCardHit::VolumeChevron);
+        }
+        if self.volume_hit_rect.contains_px(x, y) {
+            return Some(HomeCardHit::VolumeSlider);
+        }
+        if self.settings_rect.contains_px(x, y) {
+            return Some(HomeCardHit::Settings);
+        }
+        None
+    }
+}
+
+/// Geometry of a single Wi-Fi / Bluetooth / Audio Output list row inside [`HomeSubViewLayout`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HomeSubViewRowRects {
+    pub row_rect: PillRect,
+    pub main_rect: PillRect,
+    pub info_rect: Option<PillRect>,
+    pub action_rect: Option<PillRect>,
+    pub password_input_rect: Option<PillRect>,
+    pub password_reveal_rect: Option<PillRect>,
+    pub password_connect_rect: Option<PillRect>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum HomeAudioRowKind {
+    Outputs,
+    Output(usize),
+    NoOutputs,
+    Mixer,
+    Session(usize),
+    NoSessions,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct HomeAudioRow {
+    pub kind: HomeAudioRowKind,
+    pub rect: PillRect,
+}
+
+impl HomeAudioRow {
+    pub fn mixer_controls(self, scale: f32) -> (PillRect, PillRect, PillRect) {
+        let mute = PillRect {
+            left: self.rect.left + 4.0 * scale,
+            right: self.rect.left + 28.0 * scale,
+            top: self.rect.top + 2.0 * scale,
+            bottom: self.rect.bottom - 2.0 * scale,
+        };
+        let slider_right = self.rect.right - 43.0 * scale;
+        let slider = PillRect {
+            left: (slider_right - HOME_MIXER_TRACK_WIDTH_DIP * scale)
+                .max(mute.right + 10.0 * scale),
+            right: slider_right,
+            ..self.rect
+        };
+        let track = PillRect {
+            top: slider.center().1 - 2.0 * scale,
+            bottom: slider.center().1 + 2.0 * scale,
+            ..slider
+        };
+        (mute, slider, track)
+    }
+}
+
+/// Reusable physical-pixel layout for the Full-Home-Swap Wi-Fi & Bluetooth sub-views
+/// (occupies the exact same outer Notch Home pill dimensions `HOME_SLIDE_WIDTH_DIP × HOME_SLIDE_HEIGHT_DIP`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HomeSubViewLayout {
+    pub back_rect: PillRect,
+    pub title_rect: PillRect,
+    pub refresh_rect: PillRect,
+    pub mixer_toggle_rect: PillRect,
+    pub toggle_rect: PillRect,
+    pub header_divider_y: f32,
+    pub body_rect: PillRect,
+    pub footer_divider_y: f32,
+    pub footer_link_rect: PillRect,
+    pub row_height: f32,
+    pub row_gap: f32,
+    pub wifi_expand_extra_h: f32,
+    pub scale: f32,
+}
+
+impl HomeSubViewLayout {
+    pub fn compute(pill: PillRect, dpi_scale: f32) -> Self {
+        let s = if dpi_scale.is_finite() && dpi_scale > 0.0 {
+            dpi_scale
+        } else {
+            1.0
+        };
+        let pad_x = 18.0 * s;
+        let pad_bottom = 10.0 * s;
+        let content_top = pill.top + TOP_STATUS_STRIP_TOTAL_DIP * s + 4.0 * s;
+        let content_bottom = (pill.bottom - pad_bottom).max(content_top + 120.0 * s);
+        let content_left = pill.left + pad_x;
+        let content_right = (pill.right - pad_x).max(content_left + 200.0 * s);
+
+        // Header (1 row): `‹` back + Title on left, Refresh + On/Off toggle switch on right.
+        let header_h = 28.0 * s;
+        let header_cy = content_top + header_h * 0.5;
+        let back_size = 24.0 * s;
+        let back_rect = PillRect {
+            left: content_left,
+            top: header_cy - back_size * 0.5,
+            right: content_left + back_size,
+            bottom: header_cy + back_size * 0.5,
+        };
+        let toggle_w = 36.0 * s;
+        let toggle_h = 20.0 * s;
+        let header_right = content_right - HOME_LIST_SCROLLBAR_GUTTER_DIP * s;
+        let toggle_rect = PillRect {
+            left: header_right - toggle_w,
+            top: header_cy - toggle_h * 0.5,
+            right: header_right,
+            bottom: header_cy + toggle_h * 0.5,
+        };
+        let refresh_size = 22.0 * s;
+        let refresh_rect = PillRect {
+            left: (toggle_rect.left - 8.0 * s - refresh_size).max(back_rect.right + 20.0 * s),
+            top: header_cy - refresh_size * 0.5,
+            right: (toggle_rect.left - 8.0 * s).max(back_rect.right + 20.0 * s),
+            bottom: header_cy + refresh_size * 0.5,
+        };
+        let mixer_toggle_rect = PillRect {
+            left: (refresh_rect.left - 8.0 * s - refresh_size).max(back_rect.right + 20.0 * s),
+            right: (refresh_rect.left - 8.0 * s).max(back_rect.right + 20.0 * s),
+            ..refresh_rect
+        };
+        let title_rect = PillRect {
+            left: back_rect.right + 8.0 * s,
+            top: content_top,
+            right: (mixer_toggle_rect.left - 8.0 * s).max(back_rect.right + 24.0 * s),
+            bottom: content_top + header_h,
+        };
+        let header_divider_y = (content_top + header_h + 4.0 * s).round();
+
+        // Footer (1 thin row): `Open Network Settings ›` or `Open Bluetooth Settings ›`.
+        let footer_h = 22.0 * s;
+        let footer_link_rect = PillRect {
+            left: content_left,
+            top: content_bottom - footer_h,
+            right: content_right,
+            bottom: content_bottom,
+        };
+        let footer_divider_y = (footer_link_rect.top - 3.0 * s).round();
+
+        // Scrollable Body between header divider and footer divider.
+        let body_top = header_divider_y + 4.0 * s;
+        let body_bottom = (footer_divider_y - 4.0 * s).max(body_top + 40.0 * s);
+        let body_rect = PillRect {
+            left: content_left,
+            top: body_top,
+            right: content_right,
+            bottom: body_bottom,
+        };
+
+        Self {
+            back_rect,
+            title_rect,
+            refresh_rect,
+            mixer_toggle_rect,
+            toggle_rect,
+            header_divider_y,
+            body_rect,
+            footer_divider_y,
+            footer_link_rect,
+            row_height: 34.0 * s,
+            row_gap: 4.0 * s,
+            wifi_expand_extra_h: 38.0 * s,
+            scale: s,
+        }
+    }
+
+    /// Computes exact physical rects for every visible row and the total content height (`max_scroll_px`).
+    pub fn compute_rows(&self, state: &NotchState) -> (Vec<HomeSubViewRowRects>, f32) {
+        self.compute_rows_for(state, state.home_subview)
+    }
+
+    /// Computes exact physical rects for a specific [`HomeSubView`] (also used during slide+fade
+    /// transitions to render the outgoing sub-view cleanly).
+    pub fn compute_rows_for(
+        &self,
+        state: &NotchState,
+        subview: HomeSubView,
+    ) -> (Vec<HomeSubViewRowRects>, f32) {
+        let s = self.scale;
+        let list_right = self.body_rect.right - HOME_LIST_SCROLLBAR_GUTTER_DIP * s; // room for subtle scrollbar
+        let mut rows = Vec::new();
+        let mut y = self.body_rect.top - state.home_subview_scroll_px.max(0.0);
+        let mut total_h = 0.0_f32;
+
+        match subview {
+            HomeSubView::Wifi if state.qc.wifi_radio_on => {
+                for (idx, net) in state.qc.wifi_networks.iter().enumerate() {
+                    if idx > 0 {
+                        y += self.row_gap;
+                        total_h += self.row_gap;
+                    }
+                    let expanded = !net.connected
+                        && state
+                            .wifi_expanded_ssid
+                            .as_deref()
+                            .is_some_and(|es| es == net.ssid);
+                    let row_y = y + state.home_row_offset(subview, idx) * s;
+                    let row_h = if expanded {
+                        self.row_height + self.wifi_expand_extra_h
+                    } else {
+                        self.row_height
+                    };
+                    let row_rect = PillRect {
+                        left: self.body_rect.left,
+                        top: row_y,
+                        right: list_right,
+                        bottom: row_y + row_h,
+                    };
+                    let main_rect = PillRect {
+                        left: row_rect.left,
+                        top: row_y,
+                        right: row_rect.right,
+                        bottom: row_y + self.row_height,
+                    };
+                    let cy = row_y + self.row_height * 0.5;
+                    let info_size = 20.0 * s;
+                    let info_rect = Some(PillRect {
+                        left: row_rect.right - 6.0 * s - info_size,
+                        top: cy - info_size * 0.5,
+                        right: row_rect.right - 6.0 * s,
+                        bottom: cy + info_size * 0.5,
+                    });
+                    let action_rect = if net.connected {
+                        let btn_w = 68.0 * s;
+                        let btn_h = 22.0 * s;
+                        let right = info_rect.map(|r| r.left - 5.0 * s).unwrap_or(row_rect.right - 8.0 * s);
+                        Some(PillRect {
+                            left: (right - btn_w).max(row_rect.left + 80.0 * s),
+                            top: cy - btn_h * 0.5,
+                            right,
+                            bottom: cy + btn_h * 0.5,
+                        })
+                    } else {
+                        None
+                    };
+                    let (password_input_rect, password_reveal_rect, password_connect_rect) =
+                        if expanded {
+                            let exp_top = row_y + self.row_height + 2.0 * s;
+                            let exp_h = 28.0 * s;
+                            let connect_w = 70.0 * s;
+                            let connect_rect = PillRect {
+                                left: (row_rect.right - 8.0 * s - connect_w)
+                                    .max(row_rect.left + 120.0 * s),
+                                top: exp_top,
+                                right: row_rect.right - 8.0 * s,
+                                bottom: exp_top + exp_h,
+                            };
+                            let input_right = (connect_rect.left - 6.0 * s).max(row_rect.left + 60.0 * s);
+                            let reveal_w = 24.0 * s;
+                            let input_rect = PillRect {
+                                left: row_rect.left + 10.0 * s,
+                                top: exp_top,
+                                right: input_right,
+                                bottom: exp_top + exp_h,
+                            };
+                            let reveal_rect = PillRect {
+                                left: (input_rect.right - reveal_w - 2.0 * s).max(input_rect.left),
+                                top: exp_top,
+                                right: input_rect.right - 2.0 * s,
+                                bottom: exp_top + exp_h,
+                            };
+                            (Some(input_rect), Some(reveal_rect), Some(connect_rect))
+                        } else {
+                            (None, None, None)
+                        };
+                    rows.push(HomeSubViewRowRects {
+                        row_rect,
+                        main_rect,
+                        info_rect,
+                        action_rect,
+                        password_input_rect,
+                        password_reveal_rect,
+                        password_connect_rect,
+                    });
+                    y += row_h;
+                    total_h += row_h;
+                }
+            }
+            HomeSubView::Bluetooth if state.qc.bt_radio_on => {
+                for idx in 0..state.qc.bt_devices.len() {
+                    if idx > 0 {
+                        y += self.row_gap;
+                        total_h += self.row_gap;
+                    }
+                    let row_y = y + state.home_row_offset(subview, idx) * s;
+                    let row_rect = PillRect {
+                        left: self.body_rect.left,
+                        top: row_y,
+                        right: list_right,
+                        bottom: row_y + self.row_height,
+                    };
+                    rows.push(HomeSubViewRowRects {
+                        row_rect,
+                        main_rect: row_rect,
+                        info_rect: None,
+                        action_rect: None,
+                        password_input_rect: None,
+                        password_reveal_rect: None,
+                        password_connect_rect: None,
+                    });
+                    y += self.row_height;
+                    total_h += self.row_height;
+                }
+            }
+            _ => {}
+        }
+
+        let max_scroll = (total_h - self.body_rect.height()).max(0.0);
+        (rows, max_scroll)
+    }
+
+    pub fn audio_columns(&self, state: &NotchState) -> (PillRect, Option<PillRect>) {
+        let progress = state.home_mixer_progress();
+        let gap = 12.0 * self.scale;
+        let body = self.body_rect;
+        let mixer_width =
+            (HOME_MIXER_PANEL_WIDTH_DIP * self.scale).min((body.width() - gap) * 0.50) * progress;
+        let mixer = PillRect {
+            left: body.right - mixer_width,
+            ..body
+        };
+        let outputs = PillRect {
+            right: mixer.left - gap * progress,
+            ..body
+        };
+        (
+            outputs,
+            (mixer.width() >= 150.0 * self.scale).then_some(mixer),
+        )
+    }
+
+    pub fn audio_rows(&self, state: &NotchState, mixer: bool) -> (Vec<HomeAudioRow>, f32) {
+        let (outputs, mixer_body) = self.audio_columns(state);
+        let (body, scroll, heading, empty, count, make_row): (
+            _,
+            _,
+            _,
+            _,
+            _,
+            fn(usize) -> HomeAudioRowKind,
+        ) = if mixer {
+            let Some(body) = mixer_body else {
+                return (Vec::new(), 0.0);
+            };
+            (
+                body,
+                state.home_mixer_scroll_px,
+                HomeAudioRowKind::Mixer,
+                HomeAudioRowKind::NoSessions,
+                state.qc.audio_sessions.len(),
+                HomeAudioRowKind::Session,
+            )
+        } else {
+            (
+                outputs,
+                state.home_subview_scroll_px,
+                HomeAudioRowKind::Outputs,
+                HomeAudioRowKind::NoOutputs,
+                state.qc.audio_devices.len(),
+                HomeAudioRowKind::Output,
+            )
+        };
+
+        let heading_height = if mixer { 18.0 * self.scale } else { 22.0 * self.scale };
+        let row_height = if mixer {
+            24.0 * self.scale
+        } else {
+            self.row_height
+        };
+        let row_gap = if mixer { 2.0 * self.scale } else { self.row_gap };
+        let stride = row_height + row_gap;
+        let content_height = heading_height + row_gap + count.max(1) as f32 * stride;
+        let max_scroll = (content_height - body.height()).max(0.0);
+        let top = body.top - scroll.clamp(0.0, max_scroll);
+        let rect = |y, height| PillRect {
+            top: y,
+            bottom: y + height,
+            right: body.right - HOME_LIST_SCROLLBAR_GUTTER_DIP * self.scale,
+            ..body
+        };
+        let mut rows = vec![HomeAudioRow {
+            kind: heading,
+            rect: rect(top, heading_height),
+        }];
+        for idx in 0..count.max(1) {
+            let offset = if mixer || count == 0 {
+                0.0
+            } else {
+                state.home_row_offset(HomeSubView::AudioOutput, idx) * self.scale
+            };
+            rows.push(HomeAudioRow {
+                kind: if count == 0 { empty } else { make_row(idx) },
+                rect: rect(
+                    top + heading_height + row_gap + idx as f32 * stride + offset,
+                    row_height,
+                ),
+            });
+        }
+        (rows, max_scroll)
+    }
+
+    fn home_row_positions(&self, state: &NotchState) -> (Vec<f32>, f32) {
+        if state.home_subview == HomeSubView::AudioOutput {
+            let (rows, max) = self.audio_rows(state, false);
+            return (
+                rows.into_iter()
+                    .filter_map(|row| {
+                        matches!(row.kind, HomeAudioRowKind::Output(_)).then_some(row.rect.top)
+                    })
+                    .collect(),
+                max,
+            );
+        }
+        let (rows, max) = self.compute_rows(state);
+        (rows.iter().map(|row| row.row_rect.top).collect(), max)
+    }
+
+    /// Computes exact rects for the floating Wi-Fi network info/context menu (`Forget` & `Properties`).
+    pub fn wifi_context_menu_rects(&self, menu: &WifiContextMenuState) -> WifiContextMenuRects {
+        let s = self.scale;
+        let menu_w = 186.0 * s;
+        let pad = 7.0 * s;
+        let header_h = 16.0 * s;
+        let detail_h = 13.0 * s;
+        let btn_h = 24.0 * s;
+        let can_forget = menu.has_profile || menu.connected;
+        let actions_h = if can_forget { btn_h * 2.0 + 3.0 * s } else { btn_h };
+        let menu_h = pad + header_h + detail_h + 6.0 * s + actions_h + pad;
+
+        let right = self.body_rect.right - 8.0 * s;
+        let left = (right - menu_w).max(self.body_rect.left + 8.0 * s);
+        let min_top = self.body_rect.top + 2.0 * s;
+        let max_top = (self.body_rect.bottom - menu_h - 2.0 * s).max(min_top);
+        let top = (menu.anchor_y - menu_h * 0.35).clamp(min_top, max_top);
+
+        let menu_rect = PillRect {
+            left,
+            top,
+            right,
+            bottom: top + menu_h,
+        };
+        let header_rect = PillRect {
+            left: left + pad,
+            top: top + pad,
+            right: right - pad,
+            bottom: top + pad + header_h,
+        };
+        let detail_rect = PillRect {
+            left: left + pad,
+            top: header_rect.bottom,
+            right: right - pad,
+            bottom: header_rect.bottom + detail_h,
+        };
+        let mut ay = detail_rect.bottom + 6.0 * s;
+        let forget_rect = if can_forget {
+            let rc = PillRect {
+                left: left + pad,
+                top: ay,
+                right: right - pad,
+                bottom: ay + btn_h,
+            };
+            ay += btn_h + 3.0 * s;
+            Some(rc)
+        } else {
+            None
+        };
+        let properties_rect = PillRect {
+            left: left + pad,
+            top: ay,
+            right: right - pad,
+            bottom: ay + btn_h,
+        };
+
+        WifiContextMenuRects {
+            menu_rect,
+            header_rect,
+            detail_rect,
+            forget_rect,
+            properties_rect,
+        }
+    }
+
+    pub fn hit_test(&self, state: &NotchState, x: i32, y: i32) -> Option<HomeCardHit> {
+        if state.home_subview == HomeSubView::Wifi {
+            if let Some(ref menu) = state.wifi_context_menu {
+                let m = self.wifi_context_menu_rects(menu);
+                if m.forget_rect.is_some_and(|rc| rc.contains_px(x, y)) {
+                    return Some(HomeCardHit::WifiContextForget);
+                }
+                if m.properties_rect.contains_px(x, y) {
+                    return Some(HomeCardHit::WifiContextProperties);
+                }
+                if m.menu_rect.contains_px(x, y) {
+                    return None;
+                }
+            }
+        }
+        if self.back_rect.contains_px(x, y) {
+            return Some(HomeCardHit::SubViewBack);
+        }
+        let is_audio = state.home_subview == HomeSubView::AudioOutput;
+        if is_audio && self.mixer_toggle_rect.contains_px(x, y) {
+            return Some(HomeCardHit::AudioMixerToggle);
+        }
+        if self.toggle_rect.contains_px(x, y) {
+            return Some(HomeCardHit::SubViewToggle);
+        }
+        if self.refresh_rect.contains_px(x, y) {
+            return Some(HomeCardHit::SubViewRefresh);
+        }
+        if self.footer_link_rect.contains_px(x, y) {
+            return Some(HomeCardHit::SubViewFooterSettings);
+        }
+        if !self.body_rect.contains_px(x, y) {
+            return None;
+        }
+        if is_audio {
+            let (outputs, mixer) = self.audio_columns(state);
+            let in_mixer = state.home_mixer_open && mixer.is_some_and(|r| r.contains_px(x, y));
+            if !in_mixer && !outputs.contains_px(x, y) {
+                return None;
+            }
+            let (rows, _) = self.audio_rows(state, in_mixer);
+            let items = &rows[1..];
+            let view = if in_mixer {
+                HomeSubView::Root
+            } else {
+                state.home_subview
+            };
+            let row = state
+                .home_row_paint_order(view, items.len())
+                .rev()
+                .map(|idx| items[idx])
+                .find(|row| row.rect.contains_px(x, y))?;
+            return match row.kind {
+                HomeAudioRowKind::Output(idx) => Some(HomeCardHit::AudioOutputRow(idx)),
+                HomeAudioRowKind::Session(idx) => {
+                    let (mute, slider, _) = row.mixer_controls(self.scale);
+                    if mute.contains_px(x, y) {
+                        Some(HomeCardHit::AudioAppMute(idx))
+                    } else if slider.contains_px(x, y) {
+                        Some(HomeCardHit::AudioAppVolume(idx))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+        }
+        let (rows, _) = self.compute_rows(state);
+        for idx in state
+            .home_row_paint_order(state.home_subview, rows.len())
+            .rev()
+        {
+            let r = &rows[idx];
+            if !r.row_rect.contains_px(x, y) {
+                continue;
+            }
+            match state.home_subview {
+                HomeSubView::Wifi => {
+                    if r.password_connect_rect
+                        .is_some_and(|rc| rc.contains_px(x, y))
+                    {
+                        return Some(HomeCardHit::WifiPasswordConnect);
+                    }
+                    if r.password_reveal_rect
+                        .is_some_and(|rc| rc.contains_px(x, y))
+                    {
+                        return Some(HomeCardHit::WifiPasswordReveal);
+                    }
+                    if r.password_input_rect.is_some_and(|rc| rc.contains_px(x, y)) {
+                        return Some(HomeCardHit::WifiPasswordInput);
+                    }
+                    if r.info_rect.is_some_and(|rc| rc.contains_px(x, y)) {
+                        return Some(HomeCardHit::WifiInfo(idx));
+                    }
+                    if r.action_rect.is_some_and(|rc| rc.contains_px(x, y)) {
+                        return Some(HomeCardHit::WifiDisconnect(idx));
+                    }
+                    if r.main_rect.contains_px(x, y) {
+                        return Some(HomeCardHit::WifiRow(idx));
+                    }
+                }
+                HomeSubView::Bluetooth => {
+                    return Some(HomeCardHit::BluetoothRow(idx));
+                }
+                HomeSubView::Root | HomeSubView::AudioOutput => {}
+            }
+        }
+        None
+    }
+
+    /// Hit-tests which Wi-Fi row index `(idx, row_center_y)` contains `(x, y)` (for right-click menu).
+    pub fn hit_test_wifi_row_index(&self, state: &NotchState, x: i32, y: i32) -> Option<(usize, f32)> {
+        if state.home_subview != HomeSubView::Wifi || !self.body_rect.contains_px(x, y) {
+            return None;
+        }
+        let (rows, _) = self.compute_rows(state);
+        for idx in state.home_row_paint_order(state.home_subview, rows.len()).rev() {
+            let r = &rows[idx];
+            if r.row_rect.contains_px(x, y) {
+                return Some((idx, r.main_rect.center().1));
+            }
         }
         None
     }
@@ -1141,13 +2138,12 @@ impl ScreenTimePaneLayout {
     }
 }
 
-/// Interactive carousel navigation targets (`‹`, `›`, and the bottom page icons).
+/// Interactive carousel navigation targets (`‹`, `›`, and the top-center tab icons).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlideNavHit {
     Prev,
     Next,
     Dot(NotchSlide),
-    AskGemini,
 }
 
 /// Physical-pixel layout for the expanded notch's top-center segmented-pill tab switcher
@@ -1156,12 +2152,10 @@ pub enum SlideNavHit {
 pub struct SlideNavLayout {
     pub prev_rect: PillRect,
     pub next_rect: PillRect,
-    /// Outer translucent capsule enclosing the 7 slide tabs + Ask Gemini sparkle icon (8 items).
+    /// Outer translucent capsule enclosing the 7 in-Notch slide tabs.
     pub capsule_rect: PillRect,
     /// Hit rects for the 7 carousel slide icons, ordered by `NotchSlide::PILL_SLIDES`.
     pub icon_rects: [PillRect; NotchSlide::PILL_COUNT],
-    /// Ask Gemini Sparkle tab button at index 7 (right after `Translate`).
-    pub ask_gemini_rect: PillRect,
 }
 
 impl SlideNavLayout {
@@ -1176,8 +2170,8 @@ impl SlideNavLayout {
         let strip_cy = (strip_top + strip_bottom) * 0.5;
         let cx = pill.left + pill.width() * 0.5;
 
-        // Compact segmented-pill capsule: 27 DIP tall, 2.5 DIP inner padding, 8 items × (26.5 × 22 DIP), 1.5 DIP gap.
-        // Total capsule width = 227.5 DIP; with flanking `<` / `>` arrows (22 DIP + 3.5 DIP gap each) = 278.5 DIP.
+        // Compact segmented-pill capsule: 27 DIP tall, 2.5 DIP inner padding, 7 items × (26.5 × 22 DIP), 1.5 DIP gap.
+        // Total capsule width = 199.5 DIP; with flanking `<` / `>` arrows (22 DIP + 3.5 DIP gap each) = 250.5 DIP.
         let capsule_h = 27.0 * s;
         let capsule_pad = 2.5 * s;
         let icon_hit_w = 26.5 * s;
@@ -1186,8 +2180,7 @@ impl SlideNavLayout {
 
         let slides_w = icon_hit_w * NotchSlide::PILL_COUNT as f32
             + icon_gap * (NotchSlide::PILL_COUNT as f32 - 1.0);
-        let total_icons_w = slides_w + icon_gap + icon_hit_w;
-        let capsule_w = total_icons_w + capsule_pad * 2.0;
+        let capsule_w = slides_w + capsule_pad * 2.0;
 
         let capsule_left = cx - capsule_w * 0.5;
         let capsule_top = strip_cy - capsule_h * 0.5;
@@ -1218,13 +2211,6 @@ impl SlideNavLayout {
                 bottom: icon_hit_bottom,
             };
         }
-        let ask_x0 = icons_start_x + slides_w + icon_gap;
-        let ask_gemini_rect = PillRect {
-            left: ask_x0,
-            top: icon_hit_top,
-            right: ask_x0 + icon_hit_w,
-            bottom: icon_hit_bottom,
-        };
 
         // `<` and `>` buttons flanking outside the capsule (22×22 DIP hitbox each).
         let arrow_size = 22.0 * s;
@@ -1247,7 +2233,6 @@ impl SlideNavLayout {
             next_rect,
             capsule_rect,
             icon_rects,
-            ask_gemini_rect,
         }
     }
 
@@ -1262,9 +2247,6 @@ impl SlideNavLayout {
             if rect.contains_px(x, y) {
                 return Some(SlideNavHit::Dot(NotchSlide::PILL_SLIDES[i]));
             }
-        }
-        if self.ask_gemini_rect.contains_px(x, y) {
-            return Some(SlideNavHit::AskGemini);
         }
         None
     }
@@ -1312,18 +2294,31 @@ pub fn spotlight_close_btn_rect(pill: PillRect, dpi_scale: f32) -> PillRect {
 
 /// Hit rectangle for the compact Home icon button placed in the top-left
 /// expanded notch header, immediately to the right of the date & weekday stack
-/// (exact horizontal mirror of `spotlight_corner_btn_rect`).
+/// (exact horizontal mirror of `gemini_corner_btn_rect_for_blend`).
 pub fn home_corner_btn_rect(pill: PillRect, dpi_scale: f32) -> PillRect {
+    home_corner_btn_rect_for_blend(pill, 0.0, dpi_scale)
+}
+
+/// Interpolated Home icon button rect: smoothly glides between edge-hugging `NotchSlide::Home`
+/// placement (`home_blend = 1.0`) and non-Home placement (`home_blend = 0.0`) relative to the
+/// live per-frame `pill` width.
+pub fn home_corner_btn_rect_for_blend(
+    pill: PillRect,
+    home_blend: f32,
+    dpi_scale: f32,
+) -> PillRect {
     let s = if dpi_scale.is_finite() && dpi_scale > 0.0 {
         dpi_scale
     } else {
         1.0
     };
+    let b = safe_clamp_f32(home_blend, 0.0, 1.0);
     let strip_top = pill.top + TOP_STATUS_STRIP_TOP_PAD_DIP * s;
     let strip_bottom = strip_top + TOP_STATUS_STRIP_HEIGHT_DIP * s;
     let strip_cy = (strip_top + strip_bottom) * 0.5;
     let size = 20.0 * s;
-    let left = (pill.left + 88.0 * s).min(pill.right - size);
+    let left_inset = 84.0 + (16.0 - 84.0) * b;
+    let left = (pill.left + left_inset * s).min(pill.right - size);
     let top = strip_cy - size * 0.5;
     PillRect {
         left,
@@ -1335,47 +2330,69 @@ pub fn home_corner_btn_rect(pill: PillRect, dpi_scale: f32) -> PillRect {
 
 /// Slide-aware Home icon button rect: on `NotchSlide::Home` (where date & weekday are hidden
 /// and the panel is narrower), hugs the left edge cleanly as an exact mirror of
-/// `spotlight_corner_btn_rect_for_slide`.
+/// `gemini_corner_btn_rect_for_slide`.
 pub fn home_corner_btn_rect_for_slide(
     pill: PillRect,
     slide: NotchSlide,
     dpi_scale: f32,
 ) -> PillRect {
-    if slide != NotchSlide::Home {
-        return home_corner_btn_rect(pill, dpi_scale);
-    }
-    let s = if dpi_scale.is_finite() && dpi_scale > 0.0 {
-        dpi_scale
-    } else {
-        1.0
-    };
-    let strip_top = pill.top + TOP_STATUS_STRIP_TOP_PAD_DIP * s;
-    let strip_bottom = strip_top + TOP_STATUS_STRIP_HEIGHT_DIP * s;
-    let strip_cy = (strip_top + strip_bottom) * 0.5;
-    let size = 20.0 * s;
-    let left = (pill.left + 16.0 * s).min(pill.right - size);
-    let top = strip_cy - size * 0.5;
+    home_corner_btn_rect_for_blend(
+        pill,
+        if slide == NotchSlide::Home { 1.0 } else { 0.0 },
+        dpi_scale,
+    )
+}
+
+/// Interpolated Settings (Gear) icon button rect, always anchored immediately to the right
+/// of `home_corner_btn_rect_for_blend` relative to the live per-frame `pill` width
+/// (`[Home] [Settings]`).
+pub fn settings_corner_btn_rect_for_blend(
+    pill: PillRect,
+    home_blend: f32,
+    dpi_scale: f32,
+) -> PillRect {
+    let home = home_corner_btn_rect_for_blend(pill, home_blend, dpi_scale);
+    let shift = home.width() * 1.2;
     PillRect {
-        left,
-        top,
-        right: left + size,
-        bottom: top + size,
+        left: home.left + shift,
+        right: home.right + shift,
+        ..home
     }
 }
 
-/// Hit rectangle for the compact Search (Spotlight) icon button placed in the top-right
-/// expanded notch header, immediately to the left of the battery & clock stack.
-pub fn spotlight_corner_btn_rect(pill: PillRect, dpi_scale: f32) -> PillRect {
+/// Settings sits immediately to the right of Home in the expanded header (`[Home] [Settings]`).
+pub fn settings_corner_btn_rect_for_slide(
+    pill: PillRect,
+    slide: NotchSlide,
+    dpi_scale: f32,
+) -> PillRect {
+    settings_corner_btn_rect_for_blend(
+        pill,
+        if slide == NotchSlide::Home { 1.0 } else { 0.0 },
+        dpi_scale,
+    )
+}
+
+/// Interpolated Gemini / AI Bar icon button rect, smoothly gliding between `NotchSlide::Home`
+/// (`home_blend = 1.0`) and non-Home (`home_blend = 0.0`) relative to the live per-frame `pill`
+/// (exact horizontal mirror of `home_corner_btn_rect_for_blend`).
+pub fn gemini_corner_btn_rect_for_blend(
+    pill: PillRect,
+    home_blend: f32,
+    dpi_scale: f32,
+) -> PillRect {
     let s = if dpi_scale.is_finite() && dpi_scale > 0.0 {
         dpi_scale
     } else {
         1.0
     };
+    let b = safe_clamp_f32(home_blend, 0.0, 1.0);
     let strip_top = pill.top + TOP_STATUS_STRIP_TOP_PAD_DIP * s;
     let strip_bottom = strip_top + TOP_STATUS_STRIP_HEIGHT_DIP * s;
     let strip_cy = (strip_top + strip_bottom) * 0.5;
     let size = 20.0 * s;
-    let right = (pill.right - 88.0 * s).max(pill.left + size);
+    let right_inset = 84.0 + (16.0 - 84.0) * b;
+    let right = (pill.right - right_inset * s).max(pill.left + size);
     let top = strip_cy - size * 0.5;
     PillRect {
         left: right - size,
@@ -1385,33 +2402,55 @@ pub fn spotlight_corner_btn_rect(pill: PillRect, dpi_scale: f32) -> PillRect {
     }
 }
 
-/// Slide-aware Search (Spotlight) icon button rect: on `NotchSlide::Home` (where battery & clock
-/// are hidden and the panel is narrower), hugs the right edge cleanly so it never collides with `>`.
+/// Slide-aware Gemini / AI Bar icon button rect (exact horizontal mirror of
+/// `home_corner_btn_rect_for_slide`).
+pub fn gemini_corner_btn_rect_for_slide(
+    pill: PillRect,
+    slide: NotchSlide,
+    dpi_scale: f32,
+) -> PillRect {
+    gemini_corner_btn_rect_for_blend(
+        pill,
+        if slide == NotchSlide::Home { 1.0 } else { 0.0 },
+        dpi_scale,
+    )
+}
+
+/// Hit rectangle for the compact Search (Spotlight) icon button placed in the top-right
+/// expanded notch header, immediately to the left of `gemini_corner_btn_rect_for_blend`.
+pub fn spotlight_corner_btn_rect(pill: PillRect, dpi_scale: f32) -> PillRect {
+    spotlight_corner_btn_rect_for_blend(pill, 0.0, dpi_scale)
+}
+
+/// Interpolated Search (Spotlight) icon button rect, always anchored immediately to the left
+/// of `gemini_corner_btn_rect_for_blend` relative to the live per-frame `pill` width
+/// (`[Search] [Gemini]`).
+pub fn spotlight_corner_btn_rect_for_blend(
+    pill: PillRect,
+    home_blend: f32,
+    dpi_scale: f32,
+) -> PillRect {
+    let gemini = gemini_corner_btn_rect_for_blend(pill, home_blend, dpi_scale);
+    let shift = gemini.width() * 1.2;
+    PillRect {
+        left: gemini.left - shift,
+        right: gemini.right - shift,
+        ..gemini
+    }
+}
+
+/// Slide-aware Search (Spotlight) icon button rect: sits immediately to the left of Gemini
+/// (`[Search] [Gemini]`) as an exact horizontal mirror of `settings_corner_btn_rect_for_slide`.
 pub fn spotlight_corner_btn_rect_for_slide(
     pill: PillRect,
     slide: NotchSlide,
     dpi_scale: f32,
 ) -> PillRect {
-    if slide != NotchSlide::Home {
-        return spotlight_corner_btn_rect(pill, dpi_scale);
-    }
-    let s = if dpi_scale.is_finite() && dpi_scale > 0.0 {
-        dpi_scale
-    } else {
-        1.0
-    };
-    let strip_top = pill.top + TOP_STATUS_STRIP_TOP_PAD_DIP * s;
-    let strip_bottom = strip_top + TOP_STATUS_STRIP_HEIGHT_DIP * s;
-    let strip_cy = (strip_top + strip_bottom) * 0.5;
-    let size = 20.0 * s;
-    let right = (pill.right - 16.0 * s).max(pill.left + size);
-    let top = strip_cy - size * 0.5;
-    PillRect {
-        left: right - size,
-        top,
-        right,
-        bottom: top + size,
-    }
+    spotlight_corner_btn_rect_for_blend(
+        pill,
+        if slide == NotchSlide::Home { 1.0 } else { 0.0 },
+        dpi_scale,
+    )
 }
 
 /// Physical-pixel layout for the floating Spotlight-style `NotchMode::AskGemini` panel.
@@ -1537,19 +2576,57 @@ impl AskGeminiLayout {
 
 /// Interactive click targets inside the Timer slide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimerSegment {
+    Hours,
+    Minutes,
+    Seconds,
+}
+
+impl TimerSegment {
+    pub const ALL: [Self; 3] = [Self::Hours, Self::Minutes, Self::Seconds];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Hours => 0,
+            Self::Minutes => 1,
+            Self::Seconds => 2,
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Hours => Self::Minutes,
+            Self::Minutes => Self::Seconds,
+            Self::Seconds => Self::Hours,
+        }
+    }
+
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Hours => Self::Seconds,
+            Self::Minutes => Self::Hours,
+            Self::Seconds => Self::Minutes,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimerHit {
+    Segment(TimerSegment),
     Preset(u32),
     Adjust(i32),
     StartPause,
     Reset,
 }
 
-/// Physical-pixel layout for the Timer slide: big `MM:SS` display, symmetrical adjuster row
-/// (`-5m -1m -30s | +30s +1m +5m`), light preset row (`5m 15m 25m`), and Start/Pause/Resume +
-/// Reset/Stop controls.
+/// Physical-pixel layout for the Timer slide: big `HH:MM:SS` editable display, symmetrical adjuster
+/// row (`-5m -1m -30s -5s | +5s +30s +1m +5m`), light preset row (`5m 15m 25m`), and
+/// Start/Pause/Resume + Reset/Stop controls.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TimerPaneLayout {
     pub display_rect: PillRect,
+    pub segment_rects: [PillRect; 3],
+    pub colon_rects: [PillRect; 2],
     pub progress_rect: PillRect,
     pub adjust_rects: [PillRect; 8],
     pub adjust_divider_x: f32,
@@ -1576,6 +2653,46 @@ impl TimerPaneLayout {
             right: pill.right - 36.0 * s,
             bottom: content_top + 52.0 * s,
         };
+        let seg_w = 62.0 * s;
+        let colon_w = 16.0 * s;
+        let seg_total_w = seg_w * 3.0 + colon_w * 2.0;
+        let seg_start_x = cx - seg_total_w * 0.5;
+        let seg_top = display_rect.top + 2.0 * s;
+        let seg_bottom = display_rect.bottom - 2.0 * s;
+        let segment_rects = [
+            PillRect {
+                left: seg_start_x,
+                top: seg_top,
+                right: seg_start_x + seg_w,
+                bottom: seg_bottom,
+            },
+            PillRect {
+                left: seg_start_x + seg_w + colon_w,
+                top: seg_top,
+                right: seg_start_x + seg_w * 2.0 + colon_w,
+                bottom: seg_bottom,
+            },
+            PillRect {
+                left: seg_start_x + (seg_w + colon_w) * 2.0,
+                top: seg_top,
+                right: seg_start_x + seg_w * 3.0 + colon_w * 2.0,
+                bottom: seg_bottom,
+            },
+        ];
+        let colon_rects = [
+            PillRect {
+                left: segment_rects[0].right,
+                top: seg_top,
+                right: segment_rects[1].left,
+                bottom: seg_bottom,
+            },
+            PillRect {
+                left: segment_rects[1].right,
+                top: seg_top,
+                right: segment_rects[2].left,
+                bottom: seg_bottom,
+            },
+        ];
         let progress_w = 180.0 * s;
         let progress_rect = PillRect {
             left: cx - progress_w * 0.5,
@@ -1659,6 +2776,8 @@ impl TimerPaneLayout {
 
         Self {
             display_rect,
+            segment_rects,
+            colon_rects,
             progress_rect,
             adjust_rects,
             adjust_divider_x: cx,
@@ -1671,6 +2790,11 @@ impl TimerPaneLayout {
     }
 
     pub fn hit_test(self, x: i32, y: i32) -> Option<TimerHit> {
+        for (seg, rect) in TimerSegment::ALL.into_iter().zip(self.segment_rects) {
+            if rect.contains_px(x, y) {
+                return Some(TimerHit::Segment(seg));
+            }
+        }
         for (i, rect) in self.adjust_rects.iter().enumerate() {
             if rect.contains_px(x, y) {
                 return Some(TimerHit::Adjust(
@@ -1728,7 +2852,7 @@ impl NotepadPaneLayout {
     }
 }
 
-/// Physical-pixel layout for the Clipboard slide (title + Clear button + history rows).
+/// Physical-pixel layout for the Clipboard slide (title + Clear button + file/image tile grid + text rows).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClipboardPaneLayout {
     pub title_rect: PillRect,
@@ -1737,11 +2861,15 @@ pub struct ClipboardPaneLayout {
     /// Shelf body reserved for the dashed "drag & drop files" empty state.
     ///
     /// Only meaningful while `file_shelf` is empty; populated shelves reuse the same
-    /// vertical band for the two visible file rows instead.
+    /// vertical band for the file/image card grid instead.
     pub file_shelf_empty_rect: PillRect,
+    /// Bounding box of the populated file/image card grid (for scroll hit-testing & drop highlight).
+    pub file_shelf_grid_rect: PillRect,
+    pub file_shelf_cols: usize,
+    pub file_shelf_visible_rows: usize,
     pub file_row_rects: Vec<(usize, PillRect)>,
     pub file_remove_rects: Vec<(usize, PillRect)>,
-    /// `(history_index, row_rect)` pairs for the currently visible window of entries.
+    /// `(history_index, row_rect)` pairs for the currently visible window of text entries.
     pub row_rects: Vec<(usize, PillRect)>,
 }
 
@@ -1769,9 +2897,9 @@ impl ClipboardPaneLayout {
 
         let file_shelf_label_rect = PillRect {
             left: pill.left + pad_x,
-            top: content_top + 31.0 * s,
+            top: content_top + 30.0 * s,
             right: pill.right - pad_x,
-            bottom: content_top + 47.0 * s,
+            bottom: content_top + 45.0 * s,
         };
         // Dashed empty-state card sitting under the shelf label so the drop hint is centred
         // on the shelf body instead of floating inside the clipboard list below it.
@@ -1781,36 +2909,86 @@ impl ClipboardPaneLayout {
             right: pill.right - pad_x,
             bottom: content_top + 91.0 * s,
         };
-        let file_rows_top = content_top + 49.0 * s;
-        let file_row_h = 23.0 * s;
-        let file_row_gap = 2.0 * s;
-        let file_visible = 2usize.min(state.file_shelf.len().saturating_sub(state.file_shelf_scroll));
-        let mut file_row_rects = Vec::with_capacity(file_visible);
-        let mut file_remove_rects = Vec::with_capacity(file_visible);
-        for i in 0..file_visible {
-            let idx = state.file_shelf_scroll.saturating_add(i);
-            let y0 = file_rows_top + i as f32 * (file_row_h + file_row_gap);
-            let row = PillRect {
-                left: pill.left + pad_x,
+
+        // Compact vertical card grid (`~96-104 DIP` wide × `98 DIP` tall, 4 per row) for file/image items.
+        let grid_top = content_top + 48.0 * s;
+        let avail_w = (pill.right - pill.left - pad_x * 2.0).max(88.0 * s);
+        let card_gap_x = 12.0 * s;
+        let card_gap_y = 8.0 * s;
+        let file_shelf_cols = 4usize;
+        let card_w = ((avail_w - card_gap_x * (file_shelf_cols - 1) as f32)
+            / file_shelf_cols as f32)
+            .clamp(84.0 * s, 104.0 * s);
+        let card_h = 98.0 * s;
+        let grid_total_w =
+            card_w * file_shelf_cols as f32 + card_gap_x * (file_shelf_cols - 1) as f32;
+        let grid_left = pill.left + pad_x + ((avail_w - grid_total_w) * 0.5).max(0.0);
+
+        let rows_bottom = pill.bottom - 12.0 * s;
+        let can_fit_two_rows = state.clipboard_history.is_empty()
+            && state.file_shelf.len() > file_shelf_cols
+            && (rows_bottom - grid_top) >= card_h * 2.0 + card_gap_y;
+        let file_shelf_visible_rows = if state.file_shelf.is_empty() {
+            0
+        } else if can_fit_two_rows {
+            2
+        } else {
+            1
+        };
+
+        let max_visible_cards = file_shelf_cols * file_shelf_visible_rows;
+        let start_idx = state
+            .file_shelf_scroll
+            .min(state.file_shelf.len().saturating_sub(1));
+        let card_count = max_visible_cards.min(state.file_shelf.len().saturating_sub(start_idx));
+        let mut file_row_rects = Vec::with_capacity(card_count);
+        let mut file_remove_rects = Vec::with_capacity(card_count);
+        let mut actual_rows = 0usize;
+        for i in 0..card_count {
+            let idx = start_idx + i;
+            let row_i = i / file_shelf_cols;
+            let col_i = i % file_shelf_cols;
+            actual_rows = actual_rows.max(row_i + 1);
+            let x0 = grid_left + col_i as f32 * (card_w + card_gap_x);
+            let y0 = grid_top + row_i as f32 * (card_h + card_gap_y);
+            let card = PillRect {
+                left: x0,
                 top: y0,
-                right: pill.right - pad_x,
-                bottom: y0 + file_row_h,
+                right: x0 + card_w,
+                bottom: y0 + card_h,
             };
+            let rm_sz = 18.0 * s;
+            let rm_pad = 4.0 * s;
             let remove = PillRect {
-                left: row.right - 28.0 * s,
-                top: row.top,
-                right: row.right,
-                bottom: row.bottom,
+                left: card.right - rm_pad - rm_sz,
+                top: card.top + rm_pad,
+                right: card.right - rm_pad,
+                bottom: card.top + rm_pad + rm_sz,
             };
-            file_row_rects.push((idx, row));
+            file_row_rects.push((idx, card));
             file_remove_rects.push((idx, remove));
         }
 
-        // Nudge the clipboard list down to make room for the shelf empty state while no
-        // files are shelved; a populated shelf keeps the original offset.
-        let rows_top =
-            content_top + (if state.file_shelf.is_empty() { 96.0 } else { 101.0 }) * s;
-        let rows_bottom = pill.bottom - 12.0 * s;
+        let grid_bottom = if actual_rows == 0 {
+            file_shelf_empty_rect.bottom
+        } else {
+            grid_top
+                + actual_rows as f32 * card_h
+                + actual_rows.saturating_sub(1) as f32 * card_gap_y
+        };
+        let file_shelf_grid_rect = PillRect {
+            left: pill.left + pad_x,
+            top: grid_top,
+            right: pill.right - pad_x,
+            bottom: grid_bottom,
+        };
+
+        // Text history rows sit compactly below the empty shelf card or below the populated tile grid.
+        let rows_top = if state.file_shelf.is_empty() {
+            content_top + 96.0 * s
+        } else {
+            grid_bottom + 8.0 * s
+        };
         let row_h = 28.0 * s;
         let visible = ((rows_bottom - rows_top) / row_h).floor().max(0.0) as usize;
         let mut row_rects = Vec::with_capacity(visible);
@@ -1836,6 +3014,9 @@ impl ClipboardPaneLayout {
             clear_rect,
             file_shelf_label_rect,
             file_shelf_empty_rect,
+            file_shelf_grid_rect,
+            file_shelf_cols,
+            file_shelf_visible_rows,
             file_row_rects,
             file_remove_rects,
             row_rects,
@@ -3216,8 +4397,12 @@ pub struct NotchState {
     pub expanded_hovered: bool,
     /// Smooth fade (`0.0..=1.0`) for the subtle bottom-right shortcut hint on hover.
     pub expanded_hover_alpha: f32,
-    /// True while the pointer hovers the compact bottom-right Search (Spotlight) icon button.
+    /// True while the pointer hovers the compact top-right Search (Spotlight) icon button.
     pub spotlight_corner_hovered: bool,
+    pub gemini_corner_hovered: bool,
+    pub spotlight_tooltip_alpha: f32,
+    pub gemini_tooltip_alpha: f32,
+    pub settings_corner_hovered: bool,
     pub home_corner_hovered: bool,
     pub clock_text: String,
     pub date_text: String,
@@ -3235,6 +4420,44 @@ pub struct NotchState {
     /// Temporary manual preview override (`Wake Up` / `Productive` / `Sleep`); `None` follows system clock.
     pub home_lycoduck_override: Option<LycoduckMode>,
     pub hovered_home_card: Option<HomeCardHit>,
+    /// Quick Control system snapshot rendered in `NotchSlide::Home` (Root & Sub-Views).
+    pub qc: QuickControlSnapshot,
+    /// Active page inside `NotchSlide::Home` (`Root`, `Wifi`, `Bluetooth`, or `AudioOutput`).
+    pub home_subview: HomeSubView,
+    /// Outgoing Home sub-view during slide+fade transition (`None` when settled).
+    pub prev_home_subview: Option<HomeSubView>,
+    /// Linear transition progress (`0.0..=1.0`, `1.0` when settled) for Root Home ↔ Sub-View.
+    pub home_subview_anim_progress: f32,
+    /// Transition direction (`+1.0` entering sub-view, `-1.0` returning to Root Home).
+    pub home_subview_anim_dir: f32,
+    /// Animated Quick Control tile fill (`0.0` = Off, `1.0` = On).
+    pub qc_wifi_fill: f32,
+    pub qc_bt_fill: f32,
+    pub qc_dnd_fill: f32,
+    pub qc_power_fill: f32,
+    /// Floating contextual menu (`Forget` / `Properties`) opened via `(i)` or right-click on Wi-Fi row.
+    pub wifi_context_menu: Option<WifiContextMenuState>,
+    /// Vertical scroll offset (physical px) inside the Wi-Fi / Bluetooth / Audio sub-view body.
+    pub home_subview_scroll_px: f32,
+    /// Active Quick Control slider currently being dragged (`Brightness` or `Volume`).
+    pub home_dragging_slider: Option<HomeSliderKind>,
+    pub home_audio_drag: Option<crate::win32::system_status::AudioSessionKey>,
+    pub home_mixer_open: bool,
+    pub home_mixer_scroll_px: f32,
+    home_mixer_extension: Spring1D,
+    home_collapse_from_height: Option<f32>,
+    home_row_offsets: HashMap<QuickControlRowId, f32>,
+    home_reorder_progress: f32,
+    /// SSID whose inline password box is currently expanded inside `HomeSubView::Wifi`.
+    pub wifi_expanded_ssid: Option<String>,
+    /// Passphrase typed into the inline Wi-Fi password input box.
+    pub wifi_password_input: String,
+    /// True while the inline Wi-Fi password input holds keyboard focus (holds hover-collapse).
+    pub wifi_password_focused: bool,
+    /// True when the user toggled the eye icon to reveal the Wi-Fi password plaintext.
+    pub wifi_password_revealed: bool,
+    /// Blink phase for the Wi-Fi password input caret.
+    pub wifi_password_caret_visible: bool,
     /// Wall-clock start instant for the 24 fps Home Lycoduck sprite sheet (drift-free).
     pub home_anim_started_at: Instant,
     /// Timestamp when the Home slide was most recently entered or expanded (for staggered entrance).
@@ -3327,6 +4550,15 @@ pub struct NotchState {
     /// Subtle 1 Hz blink toggle used when the countdown timer is paused in Idle/Compact mode.
     pub idle_timer_blink_phase: bool,
     pub hovered_timer_btn: Option<TimerHit>,
+    /// Active inline-edited segment (`Hours` / `Minutes` / `Seconds`) when the Timer display is focused.
+    pub timer_edit_segment: Option<TimerSegment>,
+    pub timer_edit_hours: u8,
+    pub timer_edit_mins: u8,
+    pub timer_edit_secs: u8,
+    /// Pending typed digits (`0..=2` ASCII digits) for the focused Timer segment.
+    pub timer_edit_buf: String,
+    /// Snapshot of `timer_remaining_secs` before entering inline edit mode so `Esc` restores it.
+    pub timer_edit_orig_secs: u32,
     /// Notepad slide: multiline text buffer, autosaved (debounced) to `%APPDATA%\lyco-shell\notepad.txt`.
     pub notepad_text: String,
     /// Valid UTF-8 byte index of the active typing caret inside `notepad_text` (`0..=notepad_text.len()`).
@@ -3355,6 +4587,7 @@ pub struct NotchState {
     pub file_shelf: Vec<FileShelfItem>,
     pub file_shelf_scroll: usize,
     pub file_shelf_hovered: Option<usize>,
+    pub file_shelf_remove_hovered: Option<usize>,
     pub file_shelf_feedback: Option<(String, Instant)>,
     pub drag_hover_active: bool,
     pub drag_drop_hold_until: Option<Instant>,
@@ -3414,6 +4647,23 @@ pub struct FileShelfItem {
     pub name: String,
     pub size_bytes: Option<u64>,
     pub is_folder: bool,
+    /// Lowercase dot-prefixed format badge (e.g. `".png"`, `".mp4"`, `".exe"`, `".winmd"`).
+    pub ext_badge: Option<String>,
+    /// `true` when the item is a previewable image (`.png`, `.jpg`, `.jpeg`, `.webp`, `.bmp`, etc.).
+    pub is_image: bool,
+    /// `true` when backed by a temporary clipboard image file owned by `lyco-shell`.
+    pub is_temp_clipboard_image: bool,
+}
+
+pub fn file_shelf_path_key(path: &std::path::Path) -> String {
+    path.to_string_lossy().replace('/', "\\").to_lowercase()
+}
+
+pub fn is_previewable_image_ext(ext_dot_lower: &str) -> bool {
+    matches!(
+        ext_dot_lower,
+        ".png" | ".jpg" | ".jpeg" | ".webp" | ".bmp" | ".gif" | ".tif" | ".tiff" | ".ico"
+    )
 }
 
 impl NotchState {
@@ -3491,6 +4741,10 @@ impl NotchState {
             expanded_hovered: false,
             expanded_hover_alpha: 0.0,
             spotlight_corner_hovered: false,
+            gemini_corner_hovered: false,
+            spotlight_tooltip_alpha: 0.0,
+            gemini_tooltip_alpha: 0.0,
+            settings_corner_hovered: false,
             home_corner_hovered: false,
             clock_text: format_local_clock_hhmm(),
             date_text: format_local_date_str(),
@@ -3507,6 +4761,30 @@ impl NotchState {
             home_default_lycoduck_mode,
             home_lycoduck_override: LycoduckMode::from_setting(cfg.lycoduck_mode),
             hovered_home_card: None,
+            qc: QuickControlSnapshot::default(),
+            home_subview: HomeSubView::Root,
+            prev_home_subview: None,
+            home_subview_anim_progress: 1.0,
+            home_subview_anim_dir: 1.0,
+            qc_wifi_fill: 0.0,
+            qc_bt_fill: 0.0,
+            qc_dnd_fill: 0.0,
+            qc_power_fill: 0.0,
+            wifi_context_menu: None,
+            home_subview_scroll_px: 0.0,
+            home_dragging_slider: None,
+            home_audio_drag: None,
+            home_mixer_open: false,
+            home_mixer_scroll_px: 0.0,
+            home_mixer_extension: Spring1D::new(0.0, DEFAULT_STIFFNESS, DEFAULT_DAMPING),
+            home_collapse_from_height: None,
+            home_row_offsets: HashMap::new(),
+            home_reorder_progress: 1.0,
+            wifi_expanded_ssid: None,
+            wifi_password_input: String::new(),
+            wifi_password_focused: false,
+            wifi_password_revealed: false,
+            wifi_password_caret_visible: true,
             home_anim_started_at: Instant::now(),
             home_enter_started_at: Instant::now(),
             battery: BatterySnapshot::default(),
@@ -3583,6 +4861,12 @@ impl NotchState {
             timer_alarm_pending: false,
             idle_timer_blink_phase: false,
             hovered_timer_btn: None,
+            timer_edit_segment: None,
+            timer_edit_hours: 0,
+            timer_edit_mins: (TIMER_PRESETS_SECS[0] / 60) as u8,
+            timer_edit_secs: (TIMER_PRESETS_SECS[0] % 60) as u8,
+            timer_edit_buf: String::new(),
+            timer_edit_orig_secs: TIMER_PRESETS_SECS[0],
             notepad_text: initial_notepad_text,
             notes_cursor: initial_notes_cursor,
             notes_selection_anchor: None,
@@ -3600,6 +4884,7 @@ impl NotchState {
             file_shelf: Vec::new(),
             file_shelf_scroll: 0,
             file_shelf_hovered: None,
+            file_shelf_remove_hovered: None,
             file_shelf_feedback: None,
             drag_hover_active: false,
             drag_drop_hold_until: None,
@@ -3850,7 +5135,10 @@ impl NotchState {
     /// Handles hover entry from resting modes (`Compact` or `LyricsSingle`).
     /// No-op when `cfg.expand_on_hover == false` (click-to-expand mode).
     pub fn on_hover_enter(&mut self, cfg: &NotchConfig) {
-        if !cfg.expand_on_hover || self.suppress_hover_expand_until_leave {
+        if !cfg.expand_on_hover
+            || self.suppress_hover_expand_until_leave
+            || self.is_home_subview_collapsing()
+        {
             return;
         }
         if matches!(self.mode, NotchMode::Compact | NotchMode::LyricsSingle) {
@@ -3918,6 +5206,9 @@ impl NotchState {
     pub fn on_mouse_leave(&mut self, cfg: &NotchConfig, occlusion: WindowOcclusion) {
         self.suppress_hover_expand_until_leave = false;
         self.shrink_leave_grace_until = None;
+        if self.is_home_subview_open() {
+            return;
+        }
         if matches!(self.mode, NotchMode::MediaExpanded | NotchMode::LyricsSplit) {
             if let Some(behavior) = self.effective_hidden_behavior(occlusion, cfg) {
                 self.set_hidden_with_behavior(behavior, cfg);
@@ -4082,6 +5373,26 @@ impl NotchState {
         {
             self.home_enter_started_at = Instant::now();
         }
+        let collapsing = cfg.enabled
+            && !self.faulted
+            && matches!(
+                mode,
+                NotchMode::Compact | NotchMode::LyricsSingle | NotchMode::Hidden
+            );
+        if collapsing && self.is_home_subview_open() {
+            self.begin_home_subview_collapse();
+        } else if mode == NotchMode::AskGemini && self.is_home_subview_open() {
+            self.freeze_home_subview_for_exit();
+        } else if prev_mode == NotchMode::AskGemini
+            && mode != NotchMode::AskGemini
+            && self.active_slide == NotchSlide::Home
+            && self.home_subview != HomeSubView::Root
+        {
+            self.finish_home_subview_exit();
+        } else if !collapsing && self.is_home_subview_collapsing() {
+            // An explicit open or a different presentation interrupts the outgoing animation.
+            self.finish_home_subview_exit();
+        }
         self.mode = mode;
         self.floating_pill = cfg.floating_pill;
         if !matches!(mode, NotchMode::MediaExpanded | NotchMode::LyricsSplit) {
@@ -4102,6 +5413,11 @@ impl NotchState {
             self.translate.anchor_char_idx = None;
             self.translate.hovered_hit = None;
             self.hovered_screen_time_hit = None;
+            let fading_out_home = (collapsing || mode == NotchMode::AskGemini)
+                && self.is_home_subview_leaving_tab();
+            if !self.is_home_subview_collapsing() && !fading_out_home {
+                self.reset_home_subview();
+            }
         }
         if mode != NotchMode::UrgencyPeek {
             self.hovered_peek_hit = None;
@@ -4206,7 +5522,11 @@ impl NotchState {
                 ),
                 NotchSlide::Clipboard => (
                     CLIPBOARD_SLIDE_WIDTH_DIP.max(MIN_EXPANDED_HEADER_WIDTH_DIP),
-                    CLIPBOARD_SLIDE_HEIGHT_DIP,
+                    if self.file_shelf.is_empty() {
+                        CLIPBOARD_SLIDE_HEIGHT_DIP
+                    } else {
+                        CLIPBOARD_SLIDE_POPULATED_HEIGHT_DIP
+                    },
                     EXPANDED_CORNER_RADIUS_DIP,
                     1.0,
                 ),
@@ -4303,6 +5623,20 @@ impl NotchState {
         if self.active_slide == slide {
             return;
         }
+        let leaving_home = self.is_home_subview_open();
+        if leaving_home {
+            self.freeze_home_subview_for_exit();
+        } else if self.is_home_subview_leaving_tab() {
+            if slide == NotchSlide::Home
+                && matches!(self.mode, NotchMode::MediaExpanded | NotchMode::LyricsSplit)
+            {
+                // Reverse before Home disappears. Transfer the visible extension back to the Mixer.
+                self.width.value = (self.width.value - self.home_mixer_extension.value).max(0.0);
+                self.update_home_mixer_target();
+            } else {
+                self.finish_home_subview_exit();
+            }
+        }
         self.prev_slide = Some(self.active_slide);
         self.slide_direction = if direction < 0.0 { -1.0 } else { 1.0 };
         self.slide_anim_progress = 0.0;
@@ -4318,6 +5652,9 @@ impl NotchState {
             self.is_adding_task = false;
             self.is_editing_tasks = false;
             self.new_task_title.clear();
+        }
+        if slide != NotchSlide::Timer && self.timer_edit_segment.is_some() {
+            self.timer_commit_edit();
         }
         if slide != NotchSlide::Notepad {
             self.notepad_editing = false;
@@ -4335,6 +5672,9 @@ impl NotchState {
         }
         if slide != NotchSlide::Home {
             self.hovered_home_card = None;
+            if !leaving_home && !self.is_home_subview_collapsing() {
+                self.reset_home_subview();
+            }
         }
         if matches!(self.mode, NotchMode::MediaExpanded | NotchMode::LyricsSplit) {
             let next_mode = self.hover_expand_mode();
@@ -4360,9 +5700,182 @@ impl NotchState {
         self.set_slide_with_direction(prev, -1.0, cfg);
     }
 
+    /// Returns `true` when the inline HH/MM/SS Timer duration input holds keyboard focus.
+    pub fn is_timer_editing(&self) -> bool {
+        self.mode == NotchMode::MediaExpanded
+            && self.active_slide == NotchSlide::Timer
+            && !self.timer_running
+            && self.timer_edit_segment.is_some()
+    }
+
+    /// Returns `(hours, minutes, seconds)` for the Timer slide display (live edit values while
+    /// focused, otherwise derived from `timer_remaining_now()`).
+    pub fn timer_display_hms(&self) -> (u8, u8, u8) {
+        if self.timer_edit_segment.is_some() {
+            return (
+                self.timer_edit_hours,
+                self.timer_edit_mins,
+                self.timer_edit_secs,
+            );
+        }
+        let remaining = self.timer_remaining_now().min(TIMER_MAX_SECS);
+        let hrs = (remaining / 3600).min(99) as u8;
+        let mins = ((remaining % 3600) / 60) as u8;
+        let secs = (remaining % 60) as u8;
+        (hrs, mins, secs)
+    }
+
+    fn timer_flush_active_segment_buf(&mut self) {
+        let Some(seg) = self.timer_edit_segment else {
+            return;
+        };
+        if !self.timer_edit_buf.is_empty() {
+            let raw = self.timer_edit_buf.parse::<u8>().unwrap_or(0);
+            match seg {
+                TimerSegment::Hours => self.timer_edit_hours = raw.min(99),
+                TimerSegment::Minutes => self.timer_edit_mins = raw.min(59),
+                TimerSegment::Seconds => self.timer_edit_secs = raw.min(59),
+            }
+            self.timer_edit_buf.clear();
+        }
+    }
+
+    /// Enters or switches inline edit mode on `segment` when the Timer is stopped/idle.
+    /// Returns `false` if the Timer is currently running.
+    pub fn timer_begin_edit(&mut self, segment: TimerSegment) -> bool {
+        if self.timer_running {
+            return false;
+        }
+        self.timer_finished = false;
+        self.timer_finished_at = None;
+        self.timer_alarm_pending = false;
+        self.active_timer_toast = None;
+        if self.timer_edit_segment.is_none() {
+            let remaining = self.timer_remaining_now().min(TIMER_MAX_SECS);
+            self.timer_edit_orig_secs = remaining;
+            self.timer_edit_hours = (remaining / 3600).min(99) as u8;
+            self.timer_edit_mins = ((remaining % 3600) / 60) as u8;
+            self.timer_edit_secs = (remaining % 60) as u8;
+            self.timer_edit_buf.clear();
+        } else {
+            self.timer_flush_active_segment_buf();
+        }
+        self.timer_edit_segment = Some(segment);
+        true
+    }
+
+    /// Moves keyboard focus to the next (`forward = true`) or previous (`forward = false`) segment.
+    pub fn timer_edit_step_segment(&mut self, forward: bool) {
+        let Some(seg) = self.timer_edit_segment else {
+            return;
+        };
+        self.timer_flush_active_segment_buf();
+        self.timer_edit_segment = Some(if forward { seg.next() } else { seg.prev() });
+    }
+
+    /// Appends an ASCII digit `'0'..='9'` into the focused Timer segment, clamping valid bounds
+    /// (`00..=59` for minutes/seconds, `00..=99` for hours) and advancing to the next segment
+    /// once 2 digits are entered.
+    pub fn timer_edit_push_digit(&mut self, digit: char) -> bool {
+        if !digit.is_ascii_digit() {
+            return false;
+        }
+        let Some(seg) = self.timer_edit_segment else {
+            return false;
+        };
+        if self.timer_edit_buf.len() >= 2 {
+            self.timer_edit_buf.clear();
+        }
+        self.timer_edit_buf.push(digit);
+        let raw = self.timer_edit_buf.parse::<u8>().unwrap_or(0);
+        let clamped = match seg {
+            TimerSegment::Hours => raw.min(99),
+            TimerSegment::Minutes | TimerSegment::Seconds => raw.min(59),
+        };
+        match seg {
+            TimerSegment::Hours => self.timer_edit_hours = clamped,
+            TimerSegment::Minutes => self.timer_edit_mins = clamped,
+            TimerSegment::Seconds => self.timer_edit_secs = clamped,
+        }
+        if self.timer_edit_buf.len() == 2 {
+            self.timer_edit_buf.clear();
+            match seg {
+                TimerSegment::Hours => self.timer_edit_segment = Some(TimerSegment::Minutes),
+                TimerSegment::Minutes => self.timer_edit_segment = Some(TimerSegment::Seconds),
+                TimerSegment::Seconds => {}
+            }
+        }
+        true
+    }
+
+    /// Handles `Backspace` inside the focused Timer segment.
+    pub fn timer_edit_backspace(&mut self) -> bool {
+        let Some(seg) = self.timer_edit_segment else {
+            return false;
+        };
+        if !self.timer_edit_buf.is_empty() {
+            self.timer_edit_buf.pop();
+            let val = self.timer_edit_buf.parse::<u8>().unwrap_or(0);
+            match seg {
+                TimerSegment::Hours => self.timer_edit_hours = val.min(99),
+                TimerSegment::Minutes => self.timer_edit_mins = val.min(59),
+                TimerSegment::Seconds => self.timer_edit_secs = val.min(59),
+            }
+            return true;
+        }
+        let cur_val = match seg {
+            TimerSegment::Hours => &mut self.timer_edit_hours,
+            TimerSegment::Minutes => &mut self.timer_edit_mins,
+            TimerSegment::Seconds => &mut self.timer_edit_secs,
+        };
+        if *cur_val > 0 {
+            *cur_val = 0;
+        } else {
+            self.timer_edit_segment = Some(seg.prev());
+        }
+        true
+    }
+
+    /// Commits the edited HH:MM:SS duration (clamped to valid ranges), exits edit mode, and
+    /// returns the committed total seconds.
+    pub fn timer_commit_edit(&mut self) -> u32 {
+        if self.timer_edit_segment.is_none() {
+            return self.timer_remaining_secs;
+        }
+        self.timer_flush_active_segment_buf();
+        let h = self.timer_edit_hours.min(99) as u32;
+        let m = self.timer_edit_mins.min(59) as u32;
+        let s = self.timer_edit_secs.min(59) as u32;
+        let total = (h * 3600 + m * 60 + s).min(TIMER_MAX_SECS);
+        self.timer_edit_segment = None;
+        self.timer_edit_buf.clear();
+        self.timer_finished = false;
+        self.timer_finished_at = None;
+        self.timer_alarm_pending = false;
+        self.active_timer_toast = None;
+        self.timer_total_secs = total;
+        self.timer_remaining_secs = total;
+        total
+    }
+
+    /// Cancels inline edit mode and restores the duration from before editing started.
+    pub fn timer_cancel_edit(&mut self) {
+        if self.timer_edit_segment.is_none() {
+            return;
+        }
+        self.timer_edit_segment = None;
+        self.timer_edit_buf.clear();
+        self.timer_remaining_secs = self.timer_edit_orig_secs.min(TIMER_MAX_SECS);
+        if self.timer_total_secs == 0 {
+            self.timer_total_secs = self.timer_remaining_secs;
+        }
+    }
+
     /// Selects a quick preset and stops any running countdown or finished alert.
     pub fn timer_set_preset(&mut self, secs: u32) {
         let clamped = secs.min(TIMER_MAX_SECS);
+        self.timer_edit_segment = None;
+        self.timer_edit_buf.clear();
         self.timer_running = false;
         self.timer_deadline = None;
         self.timer_finished = false;
@@ -5008,24 +6521,34 @@ impl NotchState {
     }
 
     pub fn push_file_shelf_path(&mut self, path: PathBuf) -> bool {
-        let path_key = path.to_string_lossy().replace('/', "\\").to_lowercase();
+        self.push_file_shelf_item_inner(path, None, false)
+    }
+
+    pub fn push_clipboard_image_path(&mut self, path: PathBuf, display_name: String) -> bool {
+        self.push_file_shelf_item_inner(path, Some(display_name), true)
+    }
+
+    fn push_file_shelf_item_inner(
+        &mut self,
+        path: PathBuf,
+        display_name_override: Option<String>,
+        is_temp_clipboard_image: bool,
+    ) -> bool {
+        let path_key = file_shelf_path_key(&path);
         if self
             .file_shelf
             .iter()
-            .any(|item| {
-                item.path
-                    .to_string_lossy()
-                    .replace('/', "\\")
-                    .to_lowercase()
-                    == path_key
-            })
+            .any(|item| file_shelf_path_key(&item.path) == path_key)
         {
             return false;
         }
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .filter(|name| !name.is_empty())
+        let name = display_name_override
+            .filter(|n| !n.trim().is_empty())
+            .or_else(|| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .filter(|name| !name.is_empty())
+            })
             .unwrap_or_else(|| path.to_string_lossy().into_owned());
         let metadata = std::fs::metadata(&path).ok();
         let is_folder = metadata.as_ref().is_some_and(|meta| meta.is_dir());
@@ -5033,6 +6556,17 @@ impl NotchState {
             .as_ref()
             .filter(|meta| meta.is_file())
             .map(std::fs::Metadata::len);
+        let ext_badge = if is_folder {
+            None
+        } else {
+            path.extension()
+                .map(|ext| format!(".{}", ext.to_string_lossy().to_ascii_lowercase()))
+                .filter(|ext| ext.len() > 1 && ext.len() <= 10)
+        };
+        let is_image = is_temp_clipboard_image
+            || ext_badge
+                .as_deref()
+                .is_some_and(is_previewable_image_ext);
         self.file_shelf.insert(
             0,
             FileShelfItem {
@@ -5040,11 +6574,21 @@ impl NotchState {
                 name,
                 size_bytes,
                 is_folder,
+                ext_badge,
+                is_image,
+                is_temp_clipboard_image,
             },
         );
-        self.file_shelf.truncate(FILE_SHELF_MAX);
+        while self.file_shelf.len() > FILE_SHELF_MAX {
+            if let Some(evicted) = self.file_shelf.pop()
+                && evicted.is_temp_clipboard_image
+            {
+                let _ = std::fs::remove_file(&evicted.path);
+            }
+        }
         self.file_shelf_scroll = 0;
         self.file_shelf_hovered = None;
+        self.file_shelf_remove_hovered = None;
         self.file_shelf_feedback = None;
         true
     }
@@ -5053,12 +6597,28 @@ impl NotchState {
         if index >= self.file_shelf.len() {
             return false;
         }
-        self.file_shelf.remove(index);
+        let removed = self.file_shelf.remove(index);
+        if removed.is_temp_clipboard_image {
+            let _ = std::fs::remove_file(&removed.path);
+        }
         self.file_shelf_scroll = self
             .file_shelf_scroll
             .min(self.file_shelf.len().saturating_sub(1));
         self.file_shelf_hovered = None;
+        self.file_shelf_remove_hovered = None;
         true
+    }
+
+    pub fn clear_file_shelf(&mut self) {
+        for item in self.file_shelf.drain(..) {
+            if item.is_temp_clipboard_image {
+                let _ = std::fs::remove_file(&item.path);
+            }
+        }
+        self.file_shelf_scroll = 0;
+        self.file_shelf_hovered = None;
+        self.file_shelf_remove_hovered = None;
+        self.file_shelf_feedback = None;
     }
 
     pub fn toggle_calendar(&mut self, cfg: &NotchConfig) {
@@ -6029,17 +7589,112 @@ impl NotchState {
         };
         let requested_w = self.width.value.max(0.0);
         let requested_h = self.height.value.max(0.0);
-        let (width_dip, height_dip) = self.clamp_pill_size_dip(requested_w, requested_h, top_dip);
-        let pill_w = width_dip * scale;
+        let (base_width_dip, height_dip) = self.clamp_pill_size_dip(requested_w, requested_h, top_dip);
+        let mixer_ext_dip = if self.mode == NotchMode::MediaExpanded
+            && self.active_slide == NotchSlide::Home
+        {
+            self.mixer_extension_for(base_width_dip, height_dip, top_dip)
+        } else {
+            0.0
+        };
+        let total_w = (base_width_dip + mixer_ext_dip) * scale;
         let pill_h = height_dip * scale;
         let shake_dx_px = self.timer_toast_shake_offset_dip() * scale;
-        let left = (cw - pill_w) * 0.5 + shake_dx_px;
+        let left = (cw - total_w) * 0.5 + shake_dx_px;
         let top = top_dip * scale;
         PillRect {
             left,
             top,
-            right: left + pill_w,
+            right: left + total_w,
             bottom: top + pill_h,
+        }
+    }
+
+    // Clamp symmetric mixer extension to the remaining horizontal monitor work area.
+    fn mixer_extension_for(&self, width: f32, height: f32, top: f32) -> f32 {
+        let (max_width, _) =
+            self.clamp_pill_size_dip(width + HOME_MIXER_EXTENSION_DIP, height, top);
+        self.home_mixer_extension
+            .value
+            .clamp(0.0, HOME_MIXER_EXTENSION_DIP)
+            .min((max_width - width).max(0.0))
+    }
+
+    fn slide_body_frame(
+        &self,
+        target_width_dip: f32,
+        target_height_dip: f32,
+        pill: PillRect,
+        scale: f32,
+    ) -> Option<HomeRootFrame> {
+        let (width, height) = self.clamp_pill_size_dip(
+            target_width_dip,
+            target_height_dip,
+            self.offset_y.target.max(0.0),
+        );
+        let layout_width = width * scale;
+        let layout_height = height * scale;
+        let header_height = TOP_STATUS_STRIP_TOTAL_DIP * scale;
+        let body_height = pill.height() - header_height;
+        if pill.width() <= 1.0
+            || body_height <= 1.0
+            || layout_width <= 1.0
+            || layout_height - header_height <= 1.0
+        {
+            return None;
+        }
+        let scale_x = pill.width() / layout_width;
+        let scale_y = body_height / (layout_height - header_height);
+        Some(HomeRootFrame {
+            layout_pill: PillRect {
+                left: 0.0,
+                top: 0.0,
+                right: layout_width,
+                bottom: layout_height,
+            },
+            scale_x,
+            scale_y,
+            origin_x: pill.left,
+            // Anchor the body below the live header without resizing the tab bar.
+            origin_y: pill.top + header_height * (1.0 - scale_y),
+        })
+    }
+
+    pub fn home_root_frame(&self, pill: PillRect, scale: f32) -> Option<HomeRootFrame> {
+        self.slide_body_frame(HOME_SLIDE_WIDTH_DIP, HOME_SLIDE_HEIGHT_DIP, pill, scale)
+    }
+
+    pub fn timer_slide_frame(&self, pill: PillRect, scale: f32) -> Option<HomeRootFrame> {
+        self.slide_body_frame(
+            TIMER_SLIDE_WIDTH_DIP.max(MIN_EXPANDED_HEADER_WIDTH_DIP),
+            TIMER_SLIDE_HEIGHT_DIP,
+            pill,
+            scale,
+        )
+    }
+
+    pub fn home_target_pill_rect(&self, canvas_width: f32, scale: f32, audio: bool) -> PillRect {
+        let top = if self.is_home_subview_collapsing() {
+            self.offset_y.value
+        } else {
+            self.offset_y.target
+        }
+        .max(0.0);
+        let (width, height) =
+            self.clamp_pill_size_dip(HOME_SLIDE_WIDTH_DIP, HOME_SLIDE_HEIGHT_DIP, top);
+        let extension = if audio {
+            self.mixer_extension_for(width, height, top)
+        } else {
+            0.0
+        };
+        let total_w = (width + extension) * scale;
+        let left = (canvas_width - total_w) * 0.5;
+        let top_px = (top * scale).round();
+        PillRect {
+            left,
+            right: left + total_w,
+            top: top_px,
+            bottom: top_px + height * scale,
         }
     }
 
@@ -6182,6 +7837,46 @@ impl NotchState {
         }
     }
 
+    /// Smooth `[0.0, 1.0]` blend indicating how much the expanded header is in `NotchSlide::Home`
+    /// geometry (`1.0` on Home / any Home sub-view, `0.0` on productive tabs, smoothly eased during
+    /// slide transitions so Home / Search / Settings icons never jump or blink).
+    pub fn home_header_blend(&self) -> f32 {
+        let t = safe_clamp_f32(self.slide_anim_progress, 0.0, 1.0);
+        if let Some(prev) = self.prev_slide {
+            if t < 0.999 && prev != self.active_slide {
+                let eased = ease_out_cubic(t);
+                return if self.active_slide == NotchSlide::Home {
+                    eased
+                } else if prev == NotchSlide::Home {
+                    1.0 - eased
+                } else {
+                    0.0
+                };
+            }
+        }
+        if self.active_slide == NotchSlide::Home {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
+    pub fn home_corner_btn_rect(&self, pill: PillRect, dpi_scale: f32) -> PillRect {
+        home_corner_btn_rect_for_blend(pill, self.home_header_blend(), dpi_scale)
+    }
+
+    pub fn settings_corner_btn_rect(&self, pill: PillRect, dpi_scale: f32) -> PillRect {
+        settings_corner_btn_rect_for_blend(pill, self.home_header_blend(), dpi_scale)
+    }
+
+    pub fn spotlight_corner_btn_rect(&self, pill: PillRect, dpi_scale: f32) -> PillRect {
+        spotlight_corner_btn_rect_for_blend(pill, self.home_header_blend(), dpi_scale)
+    }
+
+    pub fn gemini_corner_btn_rect(&self, pill: PillRect, dpi_scale: f32) -> PillRect {
+        gemini_corner_btn_rect_for_blend(pill, self.home_header_blend(), dpi_scale)
+    }
+
     /// Returns `true` when the Home page is currently visible in the expanded notch
     /// (including during a slide transition away from or into Home).
     pub fn is_home_visible(&self) -> bool {
@@ -6190,6 +7885,258 @@ impl NotchState {
             && self.mode == NotchMode::MediaExpanded
             && (self.active_slide == NotchSlide::Home
                 || (self.prev_slide == Some(NotchSlide::Home) && self.slide_anim_progress < 0.999))
+    }
+
+    pub fn is_home_subview_open(&self) -> bool {
+        self.mode == NotchMode::MediaExpanded
+            && self.active_slide == NotchSlide::Home
+            && self.home_subview != HomeSubView::Root
+    }
+
+    pub fn is_home_subview_leaving_tab(&self) -> bool {
+        !self.is_home_subview_collapsing()
+            && self.home_subview != HomeSubView::Root
+            && ((self.prev_slide == Some(NotchSlide::Home)
+                && self.active_slide != NotchSlide::Home
+                && self.slide_anim_progress < 1.0)
+                || (self.mode == NotchMode::AskGemini
+                    && self.ask_gemini_from_expanded
+                    && self.active_slide == NotchSlide::Home
+                    && self.ask_gemini_progress < 1.0))
+    }
+
+    pub fn is_home_subview_collapsing(&self) -> bool {
+        self.home_collapse_from_height.is_some()
+    }
+
+    pub fn home_collapse_open_fraction(&self) -> Option<f32> {
+        let from = self.home_collapse_from_height?;
+        let range = (from - self.height.target).max(1.0);
+        Some(((self.height.value - self.height.target) / range).clamp(0.0, 1.0))
+    }
+
+    fn freeze_home_subview_for_exit(&mut self) {
+        // The pill spring owns the whole visible width. The outgoing Mixer keeps its own layout.
+        self.width.value = self.current_pill_rect(0.0, 1.0).width();
+        self.home_mixer_extension.target = self.home_mixer_extension.value;
+        self.home_mixer_extension.velocity = 0.0;
+        self.prev_home_subview = None;
+        self.home_subview_anim_progress = 1.0;
+    }
+
+    fn begin_home_subview_collapse(&mut self) {
+        self.home_collapse_from_height = Some(self.height.value);
+        self.freeze_home_subview_for_exit();
+        self.width.velocity = self.width.velocity.min(0.0);
+        self.prev_slide = None;
+        self.slide_anim_progress = 1.0;
+        self.slide_offset = self.active_slide.target_offset();
+        self.home_dragging_slider = None;
+        self.home_audio_drag = None;
+    }
+
+    fn finish_home_subview_exit(&mut self) {
+        self.home_collapse_from_height = None;
+        self.reset_home_subview();
+        self.home_mixer_extension.value = 0.0;
+        self.home_mixer_extension.velocity = 0.0;
+    }
+
+    /// Returns `true` when the inline Wi-Fi password input inside `HomeSubView::Wifi` holds focus.
+    /// Used by `NotchWindow` to hold hover-collapse while typing a Wi-Fi password.
+    pub fn is_home_text_input_focused(&self) -> bool {
+        self.is_home_subview_open()
+            && self.home_subview == HomeSubView::Wifi
+            && self.wifi_password_focused
+    }
+
+    pub fn home_mixer_progress(&self) -> f32 {
+        (self.home_mixer_extension.value / HOME_MIXER_EXTENSION_DIP).clamp(0.0, 1.0)
+    }
+
+    pub fn toggle_home_mixer(&mut self) {
+        self.home_mixer_open = !self.home_mixer_open;
+        self.update_home_mixer_target();
+    }
+
+    fn update_home_mixer_target(&mut self) {
+        self.home_mixer_extension
+            .set_target(if self.home_mixer_open {
+                HOME_MIXER_EXTENSION_DIP
+            } else {
+                0.0
+            });
+    }
+
+    fn reset_home_mixer(&mut self) {
+        self.home_mixer_open = false;
+        self.home_mixer_scroll_px = 0.0;
+        self.home_mixer_extension.set_target(0.0);
+        self.home_row_offsets.clear();
+    }
+
+    fn row_id(
+        qc: &QuickControlSnapshot,
+        view: HomeSubView,
+        idx: usize,
+    ) -> Option<QuickControlRowId> {
+        match view {
+            HomeSubView::AudioOutput => qc
+                .audio_devices
+                .get(idx)
+                .map(|d| QuickControlRowId::Audio(d.id.clone())),
+            HomeSubView::Wifi => qc
+                .wifi_networks
+                .get(idx)
+                .map(|n| QuickControlRowId::Wifi(n.ssid.clone())),
+            HomeSubView::Bluetooth => qc
+                .bt_devices
+                .get(idx)
+                .map(|d| QuickControlRowId::Bluetooth(d.address)),
+            HomeSubView::Root => None,
+        }
+    }
+
+    fn home_row_offset(&self, view: HomeSubView, idx: usize) -> f32 {
+        if self.home_row_offsets.is_empty() || view != self.home_subview {
+            return 0.0;
+        }
+        Self::row_id(&self.qc, view, idx)
+            .and_then(|id| self.home_row_offsets.get(&id))
+            .map_or(0.0, |offset| {
+                offset * (1.0 - ease_out_cubic(self.home_reorder_progress))
+            })
+    }
+
+    pub fn home_row_paint_order(
+        &self,
+        view: HomeSubView,
+        len: usize,
+    ) -> impl DoubleEndedIterator<Item = usize> {
+        // Paint the promoted row on top as it crosses the rows making room for it.
+        let first =
+            usize::from(len > 0 && view == self.home_subview && !self.home_row_offsets.is_empty());
+        (first..len).chain(0..first)
+    }
+
+    pub fn apply_quick_control_snapshot(
+        &mut self,
+        snap: QuickControlSnapshot,
+        layout: HomeSubViewLayout,
+    ) {
+        let view = self.home_subview;
+        let count = |qc: &QuickControlSnapshot| match view {
+            HomeSubView::AudioOutput => qc.audio_devices.len(),
+            HomeSubView::Wifi => qc.wifi_networks.len(),
+            HomeSubView::Bluetooth => qc.bt_devices.len(),
+            HomeSubView::Root => 0,
+        };
+        let ids = |qc: &QuickControlSnapshot| {
+            (0..count(qc))
+                .filter_map(|idx| Self::row_id(qc, view, idx))
+                .collect::<Vec<_>>()
+        };
+        let old_ids = ids(&self.qc);
+        let new_ids = ids(&snap);
+        if old_ids == new_ids || !self.is_home_visible() {
+            self.qc = snap;
+            return;
+        }
+
+        let old_positions: HashMap<_, _> = old_ids
+            .iter()
+            .cloned()
+            .zip(layout.home_row_positions(self).0)
+            .collect();
+        let active_at_top = match view {
+            HomeSubView::AudioOutput => snap.audio_devices.first().is_some_and(|d| d.is_default),
+            HomeSubView::Wifi => snap.wifi_networks.first().is_some_and(|n| n.connected),
+            HomeSubView::Bluetooth => snap.bt_devices.first().is_some_and(|d| d.connected),
+            HomeSubView::Root => false,
+        };
+        if active_at_top && new_ids.first() != old_ids.first() && !self.wifi_password_focused {
+            self.home_subview_scroll_px = 0.0;
+        }
+
+        self.qc = snap;
+        self.home_row_offsets.clear();
+        let (_, max_scroll) = layout.home_row_positions(self);
+        self.home_subview_scroll_px = self.home_subview_scroll_px.min(max_scroll);
+        let (new_positions, _) = layout.home_row_positions(self);
+        self.home_row_offsets = new_ids
+            .into_iter()
+            .zip(new_positions)
+            .filter_map(|(id, new_y)| {
+                let offset = (*old_positions.get(&id)? - new_y) / layout.scale;
+                (offset.abs() > 0.05).then_some((id, offset))
+            })
+            .collect();
+        self.home_reorder_progress = 0.0;
+        self.hovered_home_card = None;
+    }
+
+    /// Switches to a Home sub-view (`Root`, `Wifi`, `Bluetooth`, or `AudioOutput`) with a smooth
+    /// slide+fade transition, resetting scroll & transient Wi-Fi password / context menu state.
+    pub fn set_home_subview(&mut self, subview: HomeSubView) {
+        if self.home_subview != subview {
+            self.prev_home_subview = Some(self.home_subview);
+            self.home_subview_anim_dir = if subview == HomeSubView::Root { -1.0 } else { 1.0 };
+            self.home_subview_anim_progress = 0.0;
+            self.home_subview = subview;
+            self.home_subview_scroll_px = 0.0;
+            self.hovered_home_card = None;
+            self.home_dragging_slider = None;
+            self.home_audio_drag = None;
+            self.reset_home_mixer();
+            self.wifi_context_menu = None;
+            self.wifi_expanded_ssid = None;
+            self.wifi_password_input.clear();
+            self.wifi_password_focused = false;
+            self.wifi_password_revealed = false;
+            self.wifi_password_caret_visible = true;
+        }
+    }
+
+    /// Resets Home after its collapse settles or when navigating away from the slide.
+    pub fn reset_home_subview(&mut self) {
+        self.home_subview = HomeSubView::Root;
+        self.prev_home_subview = None;
+        self.home_subview_anim_progress = 1.0;
+        self.home_subview_scroll_px = 0.0;
+        self.home_dragging_slider = None;
+        self.home_audio_drag = None;
+        self.reset_home_mixer();
+        self.wifi_context_menu = None;
+        self.wifi_expanded_ssid = None;
+        self.wifi_password_input.clear();
+        self.wifi_password_focused = false;
+        self.wifi_password_revealed = false;
+        self.wifi_password_caret_visible = true;
+    }
+
+    #[inline]
+    pub fn target_qc_tile_fills(&self) -> (f32, f32, f32, f32) {
+        let wifi = if self.qc.wifi_radio_on { 1.0 } else { 0.0 };
+        let bt = if self.qc.bt_radio_on { 1.0 } else { 0.0 };
+        let dnd = if self.qc.dnd_enabled { 1.0 } else { 0.0 };
+        let power = if self.qc.power_mode != crate::win32::system_status::PowerPerformanceMode::Balanced
+            || self.battery.is_charging
+        {
+            1.0
+        } else {
+            0.0
+        };
+        (wifi, bt, dnd, power)
+    }
+
+    /// Snaps Quick Control tile fill levels directly to their current states (used on initial
+    /// sample hydration so opening Home for the first time does not flash a fake sweep).
+    pub fn snap_qc_tile_fills(&mut self) {
+        let (w, b, d, p) = self.target_qc_tile_fills();
+        self.qc_wifi_fill = w;
+        self.qc_bt_fill = b;
+        self.qc_dnd_fill = d;
+        self.qc_power_fill = p;
     }
 
     /// Returns `true` when the lightweight lyrics timeline sync timer should run.
@@ -6222,6 +8169,18 @@ impl NotchState {
         };
 
         self.width.step(clamped_dt);
+        self.home_mixer_extension.step(clamped_dt);
+        let home_leaving_tab = self.is_home_subview_leaving_tab();
+        if !self.is_home_subview_collapsing()
+            && !home_leaving_tab
+            && !self.home_row_offsets.is_empty()
+        {
+            self.home_reorder_progress =
+                (self.home_reorder_progress + clamped_dt / HOME_ROW_REORDER_SECS).min(1.0);
+            if self.home_reorder_progress >= 1.0 {
+                self.home_row_offsets.clear();
+            }
+        }
         self.height.step(clamped_dt);
         self.offset_y.step(clamped_dt);
         self.corner_radius.step(clamped_dt);
@@ -6230,6 +8189,41 @@ impl NotchState {
         if self.lyric_anim_progress < 1.0 && clamped_dt > 0.0 {
             self.lyric_anim_progress =
                 (self.lyric_anim_progress + clamped_dt / LYRIC_ANIM_DURATION_SECS).min(1.0);
+        }
+
+        if self.home_subview_anim_progress < 1.0 && clamped_dt > 0.0 {
+            self.home_subview_anim_progress = safe_clamp_f32(
+                self.home_subview_anim_progress + clamped_dt / HOME_SUBVIEW_ANIM_DURATION_SECS,
+                0.0,
+                1.0,
+            );
+            if self.home_subview_anim_progress >= 1.0 {
+                self.home_subview_anim_progress = 1.0;
+                self.prev_home_subview = None;
+            }
+        } else if self.home_subview_anim_progress >= 1.0 {
+            self.prev_home_subview = None;
+        }
+
+        if clamped_dt > 0.0 {
+            if !self.is_home_visible() {
+                self.snap_qc_tile_fills();
+            } else {
+                let (tw, tb, td, tp) = self.target_qc_tile_fills();
+                let step = clamped_dt / QC_TILE_FILL_DURATION_SECS;
+                let approach = |cur: &mut f32, target: f32| {
+                    let diff = target - *cur;
+                    if diff.abs() <= step {
+                        *cur = target;
+                    } else {
+                        *cur = safe_clamp_f32(*cur + diff.signum() * step, 0.0, 1.0);
+                    }
+                };
+                approach(&mut self.qc_wifi_fill, tw);
+                approach(&mut self.qc_bt_fill, tb);
+                approach(&mut self.qc_dnd_fill, td);
+                approach(&mut self.qc_power_fill, tp);
+            }
         }
 
         if clamped_dt > 0.0 {
@@ -6387,6 +8381,10 @@ impl NotchState {
             self.ask_gemini_progress = target_ask;
         }
 
+        if home_leaving_tab && !self.is_home_subview_leaving_tab() {
+            self.finish_home_subview_exit();
+        }
+
         let target_spot = if self.mode == NotchMode::Spotlight {
             1.0
         } else {
@@ -6495,13 +8493,76 @@ impl NotchState {
                     self.expanded_hover_alpha = target_hover_a;
                 }
             }
+
+            // Smooth fade for the 2-line Search & Gemini header tooltips.
+            let target_spot_tip =
+                if self.spotlight_corner_hovered && self.mode == NotchMode::MediaExpanded {
+                    1.0
+                } else {
+                    0.0
+                };
+            if (self.spotlight_tooltip_alpha - target_spot_tip).abs() > 0.003 {
+                let speed = if target_spot_tip > self.spotlight_tooltip_alpha {
+                    14.0
+                } else {
+                    12.0
+                };
+                let step = safe_clamp_f32(1.0 - (-speed * clamped_dt).exp(), 0.0, 1.0);
+                self.spotlight_tooltip_alpha = safe_clamp_f32(
+                    self.spotlight_tooltip_alpha
+                        + (target_spot_tip - self.spotlight_tooltip_alpha) * step,
+                    0.0,
+                    1.0,
+                );
+                if (self.spotlight_tooltip_alpha - target_spot_tip).abs() <= 0.003 {
+                    self.spotlight_tooltip_alpha = target_spot_tip;
+                }
+            }
+            let target_gem_tip =
+                if self.gemini_corner_hovered && self.mode == NotchMode::MediaExpanded {
+                    1.0
+                } else {
+                    0.0
+                };
+            if (self.gemini_tooltip_alpha - target_gem_tip).abs() > 0.003 {
+                let speed = if target_gem_tip > self.gemini_tooltip_alpha {
+                    14.0
+                } else {
+                    12.0
+                };
+                let step = safe_clamp_f32(1.0 - (-speed * clamped_dt).exp(), 0.0, 1.0);
+                self.gemini_tooltip_alpha = safe_clamp_f32(
+                    self.gemini_tooltip_alpha
+                        + (target_gem_tip - self.gemini_tooltip_alpha) * step,
+                    0.0,
+                    1.0,
+                );
+                if (self.gemini_tooltip_alpha - target_gem_tip).abs() <= 0.003 {
+                    self.gemini_tooltip_alpha = target_gem_tip;
+                }
+            }
         }
 
         self.width.snap_if_settled(SETTLE_EPSILON);
+        self.home_mixer_extension.snap_if_settled(SETTLE_EPSILON);
         self.height.snap_if_settled(SETTLE_EPSILON);
         self.offset_y.snap_if_settled(SETTLE_EPSILON);
         self.corner_radius.snap_if_settled(SETTLE_EPSILON);
         self.opacity.snap_if_settled(SETTLE_EPSILON);
+
+        if self.is_home_subview_collapsing()
+            && [
+                self.width,
+                self.height,
+                self.offset_y,
+                self.corner_radius,
+                self.opacity,
+            ]
+            .into_iter()
+            .all(|spring| spring.is_settled(SETTLE_EPSILON))
+        {
+            self.finish_home_subview_exit();
+        }
 
         self.is_animating()
     }
@@ -6547,18 +8608,43 @@ impl NotchState {
         } else {
             0.0
         };
-        let hover_hint_anim = (self.expanded_hover_alpha - target_hover_a).abs() > 0.003;
+        let target_spot_tip =
+            if self.spotlight_corner_hovered && self.mode == NotchMode::MediaExpanded {
+                1.0
+            } else {
+                0.0
+            };
+        let target_gem_tip =
+            if self.gemini_corner_hovered && self.mode == NotchMode::MediaExpanded {
+                1.0
+            } else {
+                0.0
+            };
+        let hover_hint_anim = (self.expanded_hover_alpha - target_hover_a).abs() > 0.003
+            || (self.spotlight_tooltip_alpha - target_spot_tip).abs() > 0.003
+            || (self.gemini_tooltip_alpha - target_gem_tip).abs() > 0.003;
         let target_week = if self.calendar_view_mode == CalendarViewMode::Week {
             1.0
         } else {
             0.0
         };
         let cal_week_anim = (self.calendar_week_progress - target_week).abs() > 0.002;
-        !self.width.is_settled(SETTLE_EPSILON)
+        let (tw, tb, td, tp) = self.target_qc_tile_fills();
+        let qc_fill_anim = self.is_home_visible()
+            && ((self.qc_wifi_fill - tw).abs() > 0.002
+                || (self.qc_bt_fill - tb).abs() > 0.002
+                || (self.qc_dnd_fill - td).abs() > 0.002
+                || (self.qc_power_fill - tp).abs() > 0.002);
+        self.is_home_subview_collapsing()
+            || !self.width.is_settled(SETTLE_EPSILON)
+            || !self.home_mixer_extension.is_settled(SETTLE_EPSILON)
+            || !self.home_row_offsets.is_empty()
             || !self.height.is_settled(SETTLE_EPSILON)
             || cal_week_anim
             || media_amb_anim
             || hover_hint_anim
+            || qc_fill_anim
+            || self.home_subview_anim_progress < 1.0
             || !self.offset_y.is_settled(SETTLE_EPSILON)
             || !self.corner_radius.is_settled(SETTLE_EPSILON)
             || !self.opacity.is_settled(SETTLE_EPSILON)
@@ -7452,6 +9538,62 @@ mod tests {
     }
 
     #[test]
+    fn home_root_layout_and_input_follow_the_live_pill() {
+        use super::{
+            HomeCardHit, HomePaneLayout, HomeSliderKind, NotchSlide, TOP_STATUS_STRIP_TOTAL_DIP,
+        };
+
+        let cfg = NotchConfig::default();
+        let mut state = NotchState::new(&cfg);
+        let scale = 1.5;
+        let canvas = 1500.0;
+        state.set_slide(NotchSlide::Home, &cfg);
+        assert!(
+            state
+                .home_root_frame(state.current_pill_rect(canvas, scale), scale)
+                .is_none()
+        );
+        state.set_mode(NotchMode::MediaExpanded, &cfg);
+        for _ in 0..9 {
+            state.tick(0.016);
+        }
+        let live = state.current_pill_rect(canvas, scale);
+        let frame = state.home_root_frame(live, scale).unwrap();
+        assert!(frame.scale_x < 1.0 && frame.scale_y < 1.0);
+        let header = TOP_STATUS_STRIP_TOTAL_DIP * scale;
+        let (left, top) = frame.map_point(0.0, header);
+        let (right, bottom) = frame.map_point(frame.layout_pill.right, frame.layout_pill.bottom);
+        assert!((left - live.left).abs() < 0.01 && (right - live.right).abs() < 0.01);
+        assert!((top - live.top - header).abs() < 0.01 && (bottom - live.bottom).abs() < 0.01);
+        let layout = HomePaneLayout::compute(frame.layout_pill, true, scale);
+        let (x, y) = layout.wifi_toggle_rect.center();
+        let (x, y) = frame.map_point(x, y);
+        let (x, y) = frame.layout_point(x.round() as i32, y.round() as i32);
+        assert_eq!(layout.hit_test(x, y), Some(HomeCardHit::WifiToggle));
+        let (x, y) = layout.volume_track_rect.center();
+        let (x, _) = frame.map_point(x, y);
+        let percent =
+            layout.slider_percent_for_x(HomeSliderKind::Volume, frame.layout_x(x.round() as i32));
+        assert!((49..=51).contains(&percent));
+
+        for _ in 0..180 {
+            state.tick(0.016);
+        }
+        let expanded = state
+            .home_root_frame(state.current_pill_rect(canvas, scale), scale)
+            .unwrap();
+        assert_eq!((expanded.scale_x, expanded.scale_y), (1.0, 1.0));
+        state.set_mode(NotchMode::Compact, &cfg);
+        for _ in 0..9 {
+            state.tick(0.016);
+        }
+        let closing = state
+            .home_root_frame(state.current_pill_rect(canvas, scale), scale)
+            .unwrap();
+        assert!(closing.scale_x < 1.0 && closing.scale_y < 1.0);
+    }
+
+    #[test]
     fn home_slide_greeting_date_layout_and_visibility() {
         assert_eq!(super::format_home_greeting_from_hour(6), "Good Morning");
         assert_eq!(super::format_home_greeting_from_hour(11), "Good Morning");
@@ -7496,11 +9638,452 @@ mod tests {
             layout.hit_test(qx as i32, qy as i32),
             Some(super::HomeCardHit::AskQuestion)
         );
-        assert!((layout.mascot_rect.bottom - layout.question_card.bottom).abs() < 0.01);
-        assert!((layout.mascot_rect.top - layout.greeting_rect.top).abs() < 0.01);
+        let (wx, wy) = layout.wifi_chevron_rect.center();
+        assert_eq!(
+            layout.hit_test(wx as i32, wy as i32),
+            Some(super::HomeCardHit::WifiChevron)
+        );
+        let (bx, by) = layout.bt_toggle_rect.center();
+        assert_eq!(
+            layout.hit_test(bx as i32, by as i32),
+            Some(super::HomeCardHit::BluetoothToggle)
+        );
+        let (sx, sy) = layout.settings_rect.center();
+        assert_eq!(
+            layout.hit_test(sx as i32, sy as i32),
+            Some(super::HomeCardHit::Settings)
+        );
+        assert!((layout.question_card.bottom - layout.settings_rect.bottom).abs() < 0.01);
+        assert_eq!(
+            layout.divider_x,
+            (layout.day_month_rect.right + layout.wifi_tile_rect.left) * 0.5
+        );
+        assert_eq!(layout.settings_rect.right, layout.bt_tile_rect.right);
+        assert!(layout.settings_rect.left > layout.wifi_tile_rect.left);
+        assert!(layout.settings_rect.height() <= 21.0);
+        assert!(layout.mascot_rect.right < layout.greeting_rect.left);
+        assert!(layout.mascot_rect.bottom < layout.clock_rect.top);
+        assert!(layout.clock_rect.bottom < layout.question_card.top);
+        assert_eq!(layout.clock_rect.left, layout.question_card.left);
+        assert_eq!(layout.day_month_rect.right, layout.nickname_rect.right);
+
+        // Enter Wi-Fi sub-view and verify auto-reset on collapse back to Root Home.
+        state.set_home_subview(super::HomeSubView::Wifi);
+        state.wifi_expanded_ssid = Some("TestNet".to_owned());
+        state.wifi_password_input = "secret".to_owned();
+        state.wifi_password_focused = true;
+        assert!(state.is_home_text_input_focused());
+        assert_eq!(state.width.target, super::HOME_SLIDE_WIDTH_DIP);
+        assert_eq!(state.height.target, super::HOME_SLIDE_HEIGHT_DIP);
 
         state.set_mode(NotchMode::Compact, &cfg);
         assert!(!state.is_home_visible());
+        assert_eq!(state.home_subview, super::HomeSubView::Wifi);
+        assert!(!state.is_home_text_input_focused());
+        for _ in 0..180 {
+            state.tick(0.016);
+        }
+        assert_eq!(state.home_subview, super::HomeSubView::Root);
+        assert!(!state.wifi_password_focused);
+        assert!(state.wifi_expanded_ssid.is_none());
+        assert!(state.wifi_password_input.is_empty());
+    }
+
+    #[test]
+    fn expanded_settings_and_search_do_not_overlap_tab_navigation() {
+        for (slide, width) in [
+            (super::NotchSlide::Home, super::HOME_SLIDE_WIDTH_DIP),
+            (
+                super::NotchSlide::Media,
+                super::MIN_EXPANDED_HEADER_WIDTH_DIP,
+            ),
+        ] {
+            let scale = 1.5;
+            let pill = super::PillRect {
+                left: 0.0,
+                top: 0.0,
+                right: width * scale,
+                bottom: 200.0 * scale,
+            };
+            let nav = super::SlideNavLayout::compute(pill, scale);
+            let home = super::home_corner_btn_rect_for_slide(pill, slide, scale);
+            let settings = super::settings_corner_btn_rect_for_slide(pill, slide, scale);
+            let search = super::spotlight_corner_btn_rect_for_slide(pill, slide, scale);
+            let gemini = super::gemini_corner_btn_rect_for_slide(pill, slide, scale);
+            assert!(pill.left < home.left);
+            assert!(home.right < settings.left);
+            assert!(settings.right < nav.prev_rect.left);
+            assert!(nav.next_rect.right < search.left);
+            assert!(search.right < gemini.left);
+            assert!(gemini.right < pill.right);
+            assert!(((home.left - pill.left) - (pill.right - gemini.right)).abs() < 0.01);
+            assert!(((settings.right - pill.left) - (pill.right - search.left)).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn home_audio_mixer_extends_right_with_independent_scroll_and_resets() {
+        use super::{HomeAudioRowKind, HomeCardHit, HomeSubView, HomeSubViewLayout, NotchSlide};
+        use crate::win32::system_status::{AudioAppSession, AudioOutputDevice, AudioSessionKey};
+
+        let cfg = NotchConfig::default();
+        let mut state = NotchState::new(&cfg);
+        state.set_mode(NotchMode::MediaExpanded, &cfg);
+        state.set_slide(NotchSlide::Home, &cfg);
+        state.set_home_subview(HomeSubView::AudioOutput);
+        for idx in 0..6 {
+            state.qc.audio_devices.push(AudioOutputDevice {
+                id: idx.to_string(),
+                name: format!("Output {idx}"),
+                is_default: idx == 0,
+            });
+            state.qc.audio_sessions.push(AudioAppSession {
+                key: AudioSessionKey {
+                    device_id: idx.to_string(),
+                    instance_id: "app".into(),
+                },
+                name: "App".into(),
+                pid: 123,
+                exe_path: None,
+                percent: 50,
+                muted: false,
+            });
+        }
+        let canvas = 1800.0;
+        let scale = 1.5;
+        let base = state.home_target_pill_rect(canvas, scale, true);
+        let closed = HomeSubViewLayout::compute(base, scale);
+        let (x, y) = closed.mixer_toggle_rect.center();
+        assert_eq!(
+            closed.hit_test(&state, x as i32, y as i32),
+            Some(HomeCardHit::AudioMixerToggle)
+        );
+        assert!(closed.audio_rows(&state, true).0.is_empty());
+        let left_width = closed.audio_columns(&state).0.width();
+
+        state.toggle_home_mixer();
+        state.tick(0.016);
+        let expanding = state.home_target_pill_rect(canvas, scale, true);
+        assert!(expanding.left < base.left);
+        assert!(expanding.right > base.right);
+        assert!(((expanding.left + expanding.right) * 0.5 - canvas * 0.5).abs() <= 1.0);
+        for _ in 0..120 {
+            state.tick(0.016);
+        }
+        let open = state.home_target_pill_rect(canvas, scale, true);
+        assert!(open.left < expanding.left);
+        assert!(open.right > expanding.right);
+        assert!(((open.left + open.right) * 0.5 - canvas * 0.5).abs() <= 1.0);
+        let live_pill = state.current_pill_rect(canvas, scale);
+        assert!(((live_pill.left + live_pill.right) * 0.5 - canvas * 0.5).abs() <= 1.0);
+        assert!(
+            (open.width() / scale - super::HOME_SLIDE_WIDTH_DIP - super::HOME_MIXER_EXTENSION_DIP)
+                .abs()
+                < 0.1
+        );
+        let layout = HomeSubViewLayout::compute(open, scale);
+        let nav = super::SlideNavLayout::compute(open, scale);
+        assert!((nav.capsule_rect.center().0 - canvas * 0.5).abs() < 0.01);
+        let home = super::home_corner_btn_rect_for_slide(open, NotchSlide::Home, scale);
+        let gemini = super::gemini_corner_btn_rect_for_slide(open, NotchSlide::Home, scale);
+        assert!(((home.left - open.left) - (open.right - gemini.right)).abs() < 0.01);
+        let (left, right) = layout.audio_columns(&state);
+        assert!(left.width() < left_width);
+        let right = right.unwrap();
+        assert!(right.left > left.right);
+        assert!(right.width() <= super::HOME_MIXER_PANEL_WIDTH_DIP * scale + 0.01);
+
+        let (rows, _) = layout.audio_rows(&state, false);
+        let first_output = rows[1].rect;
+        let (_, max_scroll) = layout.audio_rows(&state, true);
+        assert!(max_scroll > 0.0);
+        state.home_mixer_scroll_px = max_scroll;
+        let (rows, _) = layout.audio_rows(&state, true);
+        let session = rows
+            .into_iter()
+            .find(|row| matches!(row.kind, HomeAudioRowKind::Session(5)))
+            .unwrap();
+        let (mute, slider, track) = session.mixer_controls(layout.scale);
+        assert!((130.0..=170.0).contains(&(track.width() / scale)));
+        assert!((layout.toggle_rect.right - session.rect.right).abs() < 0.01);
+        let (x, y) = mute.center();
+        assert_eq!(
+            layout.hit_test(&state, x as i32, y as i32),
+            Some(HomeCardHit::AudioAppMute(5))
+        );
+        let (x, y) = slider.center();
+        assert_eq!(
+            layout.hit_test(&state, x as i32, y as i32),
+            Some(HomeCardHit::AudioAppVolume(5))
+        );
+        let (rows, _) = layout.audio_rows(&state, false);
+        assert_eq!(rows[1].rect, first_output);
+        let (x, y) = first_output.center();
+        assert_eq!(
+            layout.hit_test(&state, x as i32, y as i32),
+            Some(HomeCardHit::AudioOutputRow(0))
+        );
+
+        for destination in [HomeSubView::Root, HomeSubView::Wifi] {
+            state.set_home_subview(destination);
+            assert!(!state.home_mixer_open);
+            assert_eq!(state.home_mixer_scroll_px, 0.0);
+            assert_eq!(state.home_mixer_extension.target, 0.0);
+            state.set_home_subview(HomeSubView::AudioOutput);
+            state.toggle_home_mixer();
+        }
+        state.set_slide(NotchSlide::Media, &cfg);
+        assert!(state.home_mixer_open);
+        for _ in 0..60 {
+            state.tick(0.016);
+        }
+        assert!(!state.home_mixer_open);
+        state.set_slide(NotchSlide::Home, &cfg);
+        state.set_home_subview(HomeSubView::AudioOutput);
+        state.toggle_home_mixer();
+        state.set_mode(NotchMode::Compact, &cfg);
+        assert!(state.home_mixer_open);
+        for _ in 0..180 {
+            state.tick(0.016);
+        }
+        assert!(!state.home_mixer_open);
+    }
+
+    #[test]
+    fn home_subviews_survive_the_outgoing_tab_animation() {
+        use super::{HomeSubView, NotchSlide};
+
+        let cfg = NotchConfig::default();
+        for view in [
+            HomeSubView::Wifi,
+            HomeSubView::Bluetooth,
+            HomeSubView::AudioOutput,
+        ] {
+            let mut state = NotchState::new(&cfg);
+            state.set_mode(NotchMode::MediaExpanded, &cfg);
+            state.set_slide(NotchSlide::Home, &cfg);
+            state.set_home_subview(view);
+            if view == HomeSubView::AudioOutput {
+                state.toggle_home_mixer();
+            }
+            for _ in 0..180 {
+                state.tick(0.016);
+            }
+            let width = state.current_pill_rect(1200.0, 1.0).width();
+            let mixer = state.home_mixer_progress();
+            state.set_slide(NotchSlide::Notepad, &cfg);
+            assert_eq!(state.current_pill_rect(1200.0, 1.0).width(), width);
+            assert_eq!(state.home_subview, view);
+            assert_eq!(state.prev_slide, Some(NotchSlide::Home));
+            assert!(!state.is_home_subview_open());
+
+            state.tick(0.016);
+            assert!(state.is_home_subview_leaving_tab());
+            assert_eq!(state.home_subview, view);
+            assert_eq!(state.home_mixer_progress(), mixer);
+
+            for _ in 0..60 {
+                state.tick(0.016);
+            }
+            assert_eq!(state.prev_slide, None);
+            assert_eq!(state.home_subview, HomeSubView::Root);
+            assert_eq!(state.home_mixer_progress(), 0.0);
+        }
+    }
+
+    #[test]
+    fn home_subview_stays_visible_during_the_ask_gemini_crossfade() {
+        use super::{HomeSubView, NotchSlide};
+
+        let cfg = NotchConfig::default();
+        let mut state = NotchState::new(&cfg);
+        state.set_mode(NotchMode::MediaExpanded, &cfg);
+        state.set_slide(NotchSlide::Home, &cfg);
+        state.set_home_subview(HomeSubView::Bluetooth);
+        state.set_mode(NotchMode::AskGemini, &cfg);
+        state.tick(0.016);
+        assert!(state.is_home_subview_leaving_tab());
+        assert_eq!(state.home_subview, HomeSubView::Bluetooth);
+        for _ in 0..60 {
+            state.tick(0.016);
+        }
+        assert_eq!(state.home_subview, HomeSubView::Root);
+    }
+
+    #[test]
+    fn home_mixer_width_stays_continuous_when_reversing_a_tab_change() {
+        use super::{HomeSubView, NotchSlide};
+
+        let cfg = NotchConfig::default();
+        let mut state = NotchState::new(&cfg);
+        state.set_mode(NotchMode::MediaExpanded, &cfg);
+        state.set_slide(NotchSlide::Home, &cfg);
+        state.set_home_subview(HomeSubView::AudioOutput);
+        state.toggle_home_mixer();
+        for _ in 0..180 {
+            state.tick(0.016);
+        }
+        state.set_slide(NotchSlide::Timer, &cfg);
+        state.tick(0.016);
+        let width = state.current_pill_rect(1200.0, 1.0).width();
+        state.set_slide(NotchSlide::Home, &cfg);
+        assert!((state.current_pill_rect(1200.0, 1.0).width() - width).abs() < 0.01);
+        assert_eq!(state.home_subview, HomeSubView::AudioOutput);
+        assert!(state.home_mixer_open);
+    }
+
+    #[test]
+    fn home_subviews_keep_the_outgoing_view_until_collapse_settles() {
+        use super::{HiddenBehavior, HomeSubView, NotchSlide};
+
+        let cfg = NotchConfig::default();
+        for view in [
+            HomeSubView::Wifi,
+            HomeSubView::Bluetooth,
+            HomeSubView::AudioOutput,
+        ] {
+            for target in [NotchMode::Compact, NotchMode::Hidden] {
+                let mut state = NotchState::new(&cfg);
+                state.set_mode(NotchMode::MediaExpanded, &cfg);
+                state.set_slide(NotchSlide::Home, &cfg);
+                state.set_home_subview(view);
+                if view == HomeSubView::AudioOutput {
+                    state.toggle_home_mixer();
+                }
+                for _ in 0..180 {
+                    state.tick(0.016);
+                }
+                let open = state.current_pill_rect(1200.0, 1.0);
+                if target == NotchMode::Hidden {
+                    state.set_hidden_with_behavior(HiddenBehavior::CompletelyHidden, &cfg);
+                } else {
+                    state.set_mode(target, &cfg);
+                }
+                assert_eq!(state.mode, target);
+                assert_eq!(state.current_pill_rect(1200.0, 1.0), open);
+                assert!(!state.is_home_subview_open());
+                assert_eq!(state.home_subview, view);
+                state.tick(0.016);
+                assert!(state.is_home_subview_collapsing());
+                assert_eq!(state.home_subview, view);
+                assert!(state.current_pill_rect(1200.0, 1.0).width() < open.width());
+
+                for _ in 0..180 {
+                    state.tick(0.016);
+                    if state.is_home_subview_collapsing() {
+                        assert_eq!(state.home_subview, view);
+                    } else {
+                        assert_eq!(state.home_subview, HomeSubView::Root);
+                        assert_eq!(state.width.value, state.width.target);
+                        assert_eq!(state.height.value, state.height.target);
+                        break;
+                    }
+                }
+                assert!(!state.is_home_subview_collapsing());
+                assert_eq!(state.home_mixer_progress(), 0.0);
+                state.set_mode(NotchMode::MediaExpanded, &cfg);
+                assert_eq!(state.home_subview, HomeSubView::Root);
+            }
+        }
+    }
+
+    #[test]
+    fn home_subviews_hold_expansion_until_returning_to_root() {
+        use super::{HomeSubView, NotchSlide, WindowOcclusion};
+
+        let cfg = NotchConfig::default();
+        let mut state = NotchState::new(&cfg);
+        state.set_mode(NotchMode::MediaExpanded, &cfg);
+        state.set_slide(NotchSlide::Home, &cfg);
+        for view in [
+            HomeSubView::Wifi,
+            HomeSubView::Bluetooth,
+            HomeSubView::AudioOutput,
+        ] {
+            state.set_home_subview(view);
+            assert!(state.is_home_subview_open());
+            state.on_mouse_leave(&cfg, WindowOcclusion::None);
+            assert_eq!(state.mode, NotchMode::MediaExpanded);
+            assert_eq!(state.home_subview, view);
+        }
+        state.set_home_subview(HomeSubView::Root);
+        assert!(!state.is_home_subview_open());
+        state.on_mouse_leave(&cfg, WindowOcclusion::None);
+        assert_ne!(state.mode, NotchMode::MediaExpanded);
+    }
+
+    #[test]
+    fn home_device_rows_keep_old_positions_before_sliding_to_new_order() {
+        use super::{HomeSubView, HomeSubViewLayout, NotchSlide};
+        use crate::win32::system_status::{
+            AudioOutputDevice, BluetoothDeviceInfo, WifiNetworkInfo,
+        };
+
+        let cfg = NotchConfig::default();
+        for view in [
+            HomeSubView::AudioOutput,
+            HomeSubView::Wifi,
+            HomeSubView::Bluetooth,
+        ] {
+            let mut state = NotchState::new(&cfg);
+            state.set_mode(NotchMode::MediaExpanded, &cfg);
+            state.set_slide(NotchSlide::Home, &cfg);
+            state.set_home_subview(view);
+            state.qc.wifi_radio_on = true;
+            state.qc.bt_radio_on = true;
+            for idx in 0..2 {
+                state.qc.audio_devices.push(AudioOutputDevice {
+                    id: idx.to_string(),
+                    name: idx.to_string(),
+                    is_default: idx == 0,
+                });
+                state.qc.wifi_networks.push(WifiNetworkInfo {
+                    ssid: idx.to_string(),
+                    signal_quality: 80,
+                    secured: false,
+                    connected: idx == 0,
+                    has_profile: false,
+                    profile_name: String::new(),
+                    is_wpa3: false,
+                });
+                state.qc.bt_devices.push(BluetoothDeviceInfo {
+                    address: idx,
+                    name: idx.to_string(),
+                    connected: idx == 0,
+                    paired: true,
+                    class_of_device: 0,
+                });
+            }
+            let layout =
+                HomeSubViewLayout::compute(state.home_target_pill_rect(1500.0, 1.25, false), 1.25);
+            let (before, _) = layout.home_row_positions(&state);
+            let mut snap = state.qc.clone();
+            snap.audio_devices.swap(0, 1);
+            snap.audio_devices[0].is_default = true;
+            snap.audio_devices[1].is_default = false;
+            snap.wifi_networks.swap(0, 1);
+            snap.wifi_networks[0].connected = true;
+            snap.wifi_networks[1].connected = false;
+            let mut devices = snap.bt_devices.clone();
+            devices[1].connected = true;
+            snap.set_bluetooth_devices(devices, Some(1));
+
+            state.apply_quick_control_snapshot(snap, layout);
+            let (start, _) = layout.home_row_positions(&state);
+            assert_eq!(start, [before[1], before[0]]);
+            for _ in 0..5 {
+                state.tick(0.016);
+            }
+            let (mid, _) = layout.home_row_positions(&state);
+            assert!(before[0] < mid[0] && mid[0] < before[1]);
+            assert!(before[0] < mid[1] && mid[1] < before[1]);
+            for _ in 0..15 {
+                state.tick(0.016);
+            }
+            let (end, _) = layout.home_row_positions(&state);
+            assert_eq!(end, before);
+            assert!(state.home_row_offsets.is_empty());
+        }
     }
 
     #[test]

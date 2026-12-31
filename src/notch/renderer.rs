@@ -1,13 +1,13 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::Instant;
 
 use windows::Foundation::Numerics::{Matrix3x2, Vector2};
-use windows::Win32::Foundation::{FALSE, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{FALSE, GENERIC_READ, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT,
     D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
@@ -52,13 +52,17 @@ use windows::Win32::Graphics::Imaging::{
     WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+};
 use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, PostMessageW, WM_APP};
 use windows::core::{PCWSTR, w};
 
 /// Custom Win32 message posted by the background Lycoduck WebP decoder thread when a sheet is ready.
 pub const WM_APP_NOTCH_LYCODUCK_READY: u32 = WM_APP + 111;
+/// Custom Win32 message posted by the background Clipboard thumbnail worker when a preview is ready.
+pub const WM_APP_NOTCH_CLIP_THUMB_READY: u32 = WM_APP + 113;
 
 use crate::notch::activity::{ActivityRange, format_activity_duration};
 use crate::notch::chat::{ChatHit, ChatRole, ChatStatus};
@@ -73,16 +77,19 @@ use crate::notch::providers::power::{
 };
 use crate::notch::providers::{BatterySnapshot, DecodedBitmap};
 use crate::notch::state::{
-    AskGeminiLayout, ClipboardPaneLayout, ExpandedMediaLayout, HiddenBehavior, HomeCardHit,
-    HomePaneLayout, LycoduckMode, LyricsSplitLayout,
-    MediaButton, NotchMode, NotchSlide, NotchState, NotepadPaneLayout, PillRect,
+    AskGeminiLayout, ClipboardPaneLayout, ExpandedMediaLayout, FileShelfItem, HiddenBehavior,
+    HomeCardHit, HomeAudioRow, HomeAudioRowKind, HomePaneLayout, HomeSliderKind, HomeSubView,
+    HomeSubViewLayout, LycoduckMode,
+    LyricsSplitLayout, MediaButton, NotchMode, NotchSlide, NotchState, NotepadPaneLayout, PillRect,
     SCREEN_TIME_ICON_SIZES_DIP, SPOTLIGHT_INPUT_HEIGHT_DIP, SPOTLIGHT_MAX_VISIBLE_ROWS,
-    SPOTLIGHT_RESULTS_PAD_DIP, SPOTLIGHT_ROW_HEIGHT_DIP, ScreenTimePaneLayout,
-    SlideNavHit, SlideNavLayout, TIMER_ADJUST_DELTAS_SECS, TIMER_PRESETS_SECS,
-    TOP_STATUS_STRIP_HEIGHT_DIP, TOP_STATUS_STRIP_TOP_PAD_DIP, TasksPaneLayout, TimerHit, TimerPaneLayout, TranslatePaneLayout, URGENCY_PEEK_MAX_ROWS,
-    URGENCY_PEEK_WIDTH_DIP, UrgencyPeekHit, UrgencyPeekLayout, WHATSAPP_TOAST_BREATH_CYCLE_SECS,
-    compute_seek_ratio, ease_out_cubic, format_duration_ms,
+    SPOTLIGHT_RESULTS_PAD_DIP, SPOTLIGHT_ROW_HEIGHT_DIP, ScreenTimePaneLayout, SlideNavHit,
+    SlideNavLayout, TIMER_ADJUST_DELTAS_SECS, TIMER_PRESETS_SECS, TOP_STATUS_STRIP_HEIGHT_DIP,
+    TOP_STATUS_STRIP_TOP_PAD_DIP, TasksPaneLayout, TimerHit, TimerPaneLayout, TimerSegment,
+    TranslatePaneLayout, URGENCY_PEEK_MAX_ROWS, URGENCY_PEEK_WIDTH_DIP, UrgencyPeekHit,
+    UrgencyPeekLayout, WHATSAPP_TOAST_BREATH_CYCLE_SECS, compute_seek_ratio, ease_out_cubic,
+    file_shelf_path_key, format_duration_ms,
 };
+use crate::win32::system_status::{PowerPerformanceMode, WifiStatus};
 use crate::notch::tasks::{
     CalendarViewMode, TASK_COLOR_PALETTE, UrgencyPhase, format_ymd, month_label, parse_hex_rgb,
     today_wib_ymd, today_ymd,
@@ -179,9 +186,28 @@ struct CachedTextFormats {
     home_nickname: IDWriteTextFormat,
     home_clock: IDWriteTextFormat,
     home_weekday: IDWriteTextFormat,
+    #[allow(dead_code)]
     home_day_month: IDWriteTextFormat,
     home_question: IDWriteTextFormat,
     home_card_badge: IDWriteTextFormat,
+    clip_card_name: IDWriteTextFormat,
+}
+
+struct CachedClipThumb {
+    bitmap: ID2D1Bitmap1,
+    is_photo: bool,
+}
+
+struct ClipThumbReq {
+    key: String,
+    path: PathBuf,
+    is_image: bool,
+}
+
+struct DecodedClipThumb {
+    key: String,
+    bgra: Option<(Vec<u8>, u32, u32)>,
+    is_photo: bool,
 }
 
 /// Embedded transparent 2D grid WebP Lycoduck sprite sheets (16 cols, 256×256 per frame).
@@ -335,6 +361,10 @@ pub struct NotchRenderer {
     notify_hwnd_raw: isize,
     spotlight_icons: HashMap<String, Option<ID2D1Bitmap1>>,
     activity_icons: HashMap<String, Option<ID2D1Bitmap1>>,
+    clip_thumbs: HashMap<String, Option<CachedClipThumb>>,
+    clip_thumbs_pending: HashSet<String>,
+    clip_thumb_tx: Option<Sender<ClipThumbReq>>,
+    clip_thumb_rx: Option<Receiver<DecodedClipThumb>>,
     chat_action_hits: std::cell::RefCell<Vec<(ChatHit, PillRect)>>,
     chat_max_scroll_px: std::cell::Cell<f32>,
     notepad_layout_cache: std::cell::RefCell<Option<CachedNotepadLayout>>,
@@ -512,6 +542,10 @@ impl NotchRenderer {
             notify_hwnd_raw: hwnd.0 as isize,
             spotlight_icons: HashMap::new(),
             activity_icons: HashMap::new(),
+            clip_thumbs: HashMap::new(),
+            clip_thumbs_pending: HashSet::new(),
+            clip_thumb_tx: None,
+            clip_thumb_rx: None,
             chat_action_hits: std::cell::RefCell::new(Vec::new()),
             chat_max_scroll_px: std::cell::Cell::new(0.0),
             notepad_layout_cache: std::cell::RefCell::new(None),
@@ -652,6 +686,12 @@ impl NotchRenderer {
         self.sync_album_art_cache(state);
         self.sync_spotlight_icons(state);
         self.sync_activity_icons(state);
+        self.sync_audio_icons(state);
+        if state.active_slide == NotchSlide::Clipboard
+            || state.prev_slide == Some(NotchSlide::Clipboard)
+        {
+            self.sync_clip_thumbnails(&state.file_shelf);
+        }
         if state.is_home_visible() {
             self.ensure_lycoduck_asset(state.active_lycoduck_mode(), cfg.home_animation_enabled);
         }
@@ -827,7 +867,26 @@ impl NotchRenderer {
                     unsafe {
                         self.d2d_ctx.FillRoundedRectangle(&rounded, &self.fill_brush);
                     }
-                    self.draw_media_contents(state, cfg, pill, scale, body_opacity);
+                    if let Ok(clip_geo) =
+                        unsafe { self.gpu.d2d_factory.CreateRoundedRectangleGeometry(&rounded) }
+                    {
+                        let layer_params = D2D1_LAYER_PARAMETERS1 {
+                            contentBounds: to_d2d_rect(pill),
+                            geometricMask: std::mem::ManuallyDrop::new(Some(clip_geo.into())),
+                            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                            maskTransform: Matrix3x2::identity(),
+                            opacity: 1.0,
+                            opacityBrush: std::mem::ManuallyDrop::new(None),
+                            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                        };
+                        unsafe { self.d2d_ctx.PushLayer(&layer_params, None) };
+                        self.draw_media_contents(state, cfg, pill, scale, body_opacity);
+                        unsafe { self.d2d_ctx.PopLayer() };
+                        let mut mask_drop = layer_params.geometricMask;
+                        unsafe { std::mem::ManuallyDrop::drop(&mut mask_drop) };
+                    } else {
+                        self.draw_media_contents(state, cfg, pill, scale, body_opacity);
+                    }
                     unsafe {
                         self.d2d_ctx.DrawRoundedRectangle(
                             &rounded,
@@ -1139,31 +1198,31 @@ impl NotchRenderer {
         );
         let home_greeting_opt = create_trimmed_text_format(
             &self.dwrite_factory,
-            15.5 * dpi_scale,
+            12.4 * dpi_scale,
             DWRITE_FONT_WEIGHT_MEDIUM,
             false,
         );
         let home_nickname_opt = create_trimmed_text_format(
             &self.dwrite_factory,
-            15.5 * dpi_scale,
+            18.2 * dpi_scale,
             DWRITE_FONT_WEIGHT_BOLD,
             false,
         );
         let home_clock_opt = create_trimmed_text_format(
             &self.dwrite_factory,
-            42.0 * dpi_scale,
+            31.0 * dpi_scale,
             DWRITE_FONT_WEIGHT_BOLD,
             false,
         );
         let home_weekday_opt = create_trimmed_text_format(
             &self.dwrite_factory,
-            16.5 * dpi_scale,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            12.0 * dpi_scale,
+            DWRITE_FONT_WEIGHT_MEDIUM,
             false,
         );
         let home_day_month_opt = create_trimmed_text_format(
             &self.dwrite_factory,
-            14.2 * dpi_scale,
+            11.0 * dpi_scale,
             DWRITE_FONT_WEIGHT_NORMAL,
             false,
         );
@@ -1178,6 +1237,11 @@ impl NotchRenderer {
             10.5 * dpi_scale,
             DWRITE_FONT_WEIGHT_NORMAL,
             false,
+        );
+        let clip_card_name_opt = create_top_wrapped_trimmed_text_format(
+            &self.dwrite_factory,
+            9.8 * dpi_scale,
+            DWRITE_FONT_WEIGHT_NORMAL,
         );
 
         if let (
@@ -1219,6 +1283,7 @@ impl NotchRenderer {
             Some(home_day_month),
             Some(home_question),
             Some(home_card_badge),
+            Some(clip_card_name),
         ) = (
             title_opt,
             artist_opt,
@@ -1258,6 +1323,7 @@ impl NotchRenderer {
             home_day_month_opt,
             home_question_opt,
             home_card_badge_opt,
+            clip_card_name_opt,
         ) {
             self.text_formats = Some(CachedTextFormats {
                 dpi_scale_bits: bits,
@@ -1299,6 +1365,7 @@ impl NotchRenderer {
                 home_day_month,
                 home_question,
                 home_card_badge,
+                clip_card_name,
             });
         }
     }
@@ -1953,17 +2020,24 @@ impl NotchRenderer {
 
         // Urgency Peek Banner morph (`Compact <-> UrgencyPeek`): crossfades smoothly as height grows/shrinks.
         let compact_h = cfg.compact_height * scale;
+        let home_collapse_open = state.home_collapse_open_fraction();
         let is_urgency_peek_transition = state.mode == NotchMode::UrgencyPeek
-            || (matches!(state.mode, NotchMode::Compact | NotchMode::LyricsSingle)
+            || (home_collapse_open.is_none()
+                && matches!(state.mode, NotchMode::Compact | NotchMode::LyricsSingle)
                 && pill.height() > compact_h + 2.0 * scale
                 && pill.width() <= (URGENCY_PEEK_WIDTH_DIP + 20.0) * scale
                 && (!state.urgent_items_cache.is_empty()
                     || state.google_tasks_notice_remaining_ms > 0));
         if is_urgency_peek_transition {
-            let peek_target_h =
-                (state.urgency_peek_target_height_dip().max(cfg.compact_height + 12.0)) * scale;
-            let peek_t =
-                safe_clamp_f32((pill.height() - compact_h) / (peek_target_h - compact_h).max(1.0), 0.0, 1.0);
+            let peek_target_h = (state
+                .urgency_peek_target_height_dip()
+                .max(cfg.compact_height + 12.0))
+                * scale;
+            let peek_t = safe_clamp_f32(
+                (pill.height() - compact_h) / (peek_target_h - compact_h).max(1.0),
+                0.0,
+                1.0,
+            );
             let compact_fade = (1.0 - peek_t / 0.32).clamp(0.0, 1.0);
             if compact_fade > 0.01 {
                 let c_alpha = opacity * smoothstep(compact_fade);
@@ -1986,11 +2060,22 @@ impl NotchRenderer {
             return;
         }
 
-        let expanded_h = cfg.expanded_height * scale;
+        let expanded_h = if state.active_slide == NotchSlide::Home
+            || state.prev_slide == Some(NotchSlide::Home)
+        {
+            super::state::HOME_SLIDE_HEIGHT_DIP * scale
+        } else if state.active_slide == NotchSlide::Timer
+            || state.prev_slide == Some(NotchSlide::Timer)
+        {
+            super::state::TIMER_SLIDE_HEIGHT_DIP * scale
+        } else {
+            cfg.expanded_height * scale
+        };
         let denom = (expanded_h - compact_h).max(1.0);
-        let expand_t = ((pill.height() - compact_h) / denom).clamp(0.0, 1.0);
-        let compact_vis = ((pill.height() - 16.0 * scale) / (compact_h - 16.0 * scale).max(1.0))
-            .clamp(0.0, 1.0);
+        let expand_t = home_collapse_open
+            .unwrap_or_else(|| ((pill.height() - compact_h) / denom).clamp(0.0, 1.0));
+        let compact_vis =
+            ((pill.height() - 16.0 * scale) / (compact_h - 16.0 * scale).max(1.0)).clamp(0.0, 1.0);
         let is_expanding = matches!(
             state.mode,
             NotchMode::MediaExpanded
@@ -2081,6 +2166,134 @@ impl NotchRenderer {
         for path in paths {
             let bmp = self.extract_shell_icon_bitmap(&path);
             self.activity_icons.insert(path, bmp);
+        }
+    }
+
+    fn sync_audio_icons(&mut self, state: &NotchState) {
+        if !state.is_home_visible()
+            || state.home_subview != HomeSubView::AudioOutput
+            || !state.home_mixer_open
+        {
+            return;
+        }
+        for path in state
+            .qc
+            .audio_sessions
+            .iter()
+            .filter_map(|session| session.exe_path.as_ref())
+        {
+            if !self.activity_icons.contains_key(path) {
+                let bitmap = self.extract_shell_icon_bitmap(path);
+                self.activity_icons.insert(path.clone(), bitmap);
+            }
+        }
+    }
+
+    /// Releases all cached Clipboard file/image GPU thumbnails (called on Clear).
+    pub fn clear_clip_thumbs(&mut self) {
+        self.clip_thumbs.clear();
+        self.clip_thumbs_pending.clear();
+    }
+
+    /// Drains decoded Clipboard thumbnails produced by the background WIC worker and uploads them
+    /// as lightweight GPU `ID2D1Bitmap1`s. Returns `true` if any thumbnail became ready.
+    pub fn drain_clip_thumbnails(&mut self) -> bool {
+        let mut uploaded = false;
+        let mut drained = Vec::new();
+        if let Some(ref rx) = self.clip_thumb_rx {
+            while let Ok(item) = rx.try_recv() {
+                drained.push(item);
+            }
+        }
+        for item in drained {
+            self.clip_thumbs_pending.remove(&item.key);
+            let cached = item.bgra.and_then(|(bgra, w, h)| {
+                if w == 0 || h == 0 || bgra.len() < (w as usize) * (h as usize) * 4 {
+                    return None;
+                }
+                let props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                    ..Default::default()
+                };
+                let bmp = unsafe {
+                    self.d2d_ctx.CreateBitmap(
+                        D2D_SIZE_U {
+                            width: w,
+                            height: h,
+                        },
+                        Some(bgra.as_ptr().cast::<c_void>()),
+                        w * 4,
+                        &props,
+                    )
+                }
+                .ok()?;
+                Some(CachedClipThumb {
+                    bitmap: bmp,
+                    is_photo: item.is_photo,
+                })
+            });
+            self.clip_thumbs.insert(item.key, cached);
+            uploaded = true;
+        }
+        uploaded
+    }
+
+    /// Synchronizes the Clipboard thumbnail cache with `items`, pruning removed entries and
+    /// enqueuing missing image/icon decodes on the non-blocking background WIC worker.
+    pub fn sync_clip_thumbnails(&mut self, items: &[FileShelfItem]) {
+        self.drain_clip_thumbnails();
+        if items.is_empty() {
+            if !self.clip_thumbs.is_empty() || !self.clip_thumbs_pending.is_empty() {
+                self.clip_thumbs.clear();
+                self.clip_thumbs_pending.clear();
+            }
+            return;
+        }
+        let valid_keys: HashSet<String> = items
+            .iter()
+            .map(|it| file_shelf_path_key(&it.path))
+            .collect();
+        self.clip_thumbs.retain(|k, _| valid_keys.contains(k));
+        self.clip_thumbs_pending.retain(|k| valid_keys.contains(k));
+
+        let mut missing = Vec::new();
+        for item in items {
+            let key = file_shelf_path_key(&item.path);
+            if !self.clip_thumbs.contains_key(&key) && !self.clip_thumbs_pending.contains(&key) {
+                missing.push((key, item.path.clone(), item.is_image));
+            }
+        }
+        if missing.is_empty() {
+            return;
+        }
+        if self.clip_thumb_tx.is_none() {
+            let (req_tx, req_rx) = mpsc::channel::<ClipThumbReq>();
+            let (res_tx, res_rx) = mpsc::channel::<DecodedClipThumb>();
+            let notify_hwnd_raw = self.notify_hwnd_raw;
+            if std::thread::Builder::new()
+                .name("lyco-notch-clip-thumbs".to_owned())
+                .spawn(move || clip_thumb_worker_loop(notify_hwnd_raw, req_rx, res_tx))
+                .is_ok()
+            {
+                self.clip_thumb_tx = Some(req_tx);
+                self.clip_thumb_rx = Some(res_rx);
+            }
+        }
+        if let Some(ref tx) = self.clip_thumb_tx {
+            for (key, path, is_image) in missing {
+                self.clip_thumbs_pending.insert(key.clone());
+                let _ = tx.send(ClipThumbReq {
+                    key,
+                    path,
+                    is_image,
+                });
+            }
         }
     }
 
@@ -3114,7 +3327,7 @@ impl NotchRenderer {
         //   Line 1 (top):    `DD/MM/YYYY` (smaller, muted gray)
         //   Line 2 (bottom): full weekday e.g. `Saturday` (larger, full white, matches clock size)
         let home_btn = super::state::home_corner_btn_rect(pill, scale);
-        let left_bound_right = (home_btn.left - 10.0 * scale)
+        let left_bound_right = (home_btn.left - 8.0 * scale)
             .min(nav.prev_rect.left - 8.0 * scale)
             .max(pill.left + pad_x);
         if let Some(ref tf) = self.text_formats {
@@ -3167,8 +3380,9 @@ impl NotchRenderer {
         // Right: two-line right-aligned stack symmetric with left side (10 DIP gap after Spotlight button):
         //   Line 1 (top):    `100% [battery icon]` (matches date size & muted tone)
         //   Line 2 (bottom): `21.28` (`HH.mm` clock, exact same font/size/white as weekday)
-        let search_btn = super::state::spotlight_corner_btn_rect(pill, scale);
-        let right_bound_left = (search_btn.right + 10.0 * scale)
+        let gemini_btn =
+            super::state::gemini_corner_btn_rect_for_slide(pill, NotchSlide::Media, scale);
+        let right_bound_left = (gemini_btn.right + 8.0 * scale)
             .max(nav.next_rect.right + 8.0 * scale)
             .min(pill.right - pad_x);
         let right_edge = (pill.right - pad_x).max(right_bound_left);
@@ -3672,13 +3886,48 @@ impl NotchRenderer {
         };
 
         if !aura_disabled {
-            // Home: gentle warm Lycoduck gold glow (#FBBF24).
-            draw_slide_aura(
-                NotchSlide::Home,
-                [0xFB as f32 / 255.0, 0xBF as f32 / 255.0, 0x24 as f32 / 255.0],
-                0.15,
-                0.09,
-            );
+            // Home ambient auras:
+            // - Root Home: wide, ultra-soft warm yellow glow radiating from the Lycoduck mascot.
+            // - Sub-Views (Wi-Fi, Bluetooth, Audio): smooth top & bottom auras in user's accent
+            //   (`cfg.lyco_palet`, defaulting to Blue `#3B82F6`), cross-faded cleanly on transition.
+            let home_vis = slide_vis(NotchSlide::Home);
+            if home_vis > 0.01 {
+                let home_a = alpha * smoothstep(home_vis);
+                let subview_t = {
+                    let anim_eased =
+                        ease_out_cubic(safe_clamp_f32(state.home_subview_anim_progress, 0.0, 1.0));
+                    match (state.prev_home_subview, state.home_subview) {
+                        (Some(HomeSubView::Root), cur) if cur != HomeSubView::Root => anim_eased,
+                        (Some(prev), HomeSubView::Root) if prev != HomeSubView::Root => {
+                            1.0 - anim_eased
+                        }
+                        (_, HomeSubView::Root) => 0.0,
+                        _ => 1.0,
+                    }
+                };
+
+                let duck_a = home_a * (1.0 - subview_t);
+                if duck_a > 0.005
+                    && let Some(frame) = state.home_root_frame(pill, scale)
+                {
+                    let has_nickname = !cfg.effective_home_nickname().is_empty();
+                    let home_layout =
+                        HomePaneLayout::compute(frame.layout_pill, has_nickname, scale);
+                    let (mcx, mcy) = home_layout.mascot_rect.center();
+                    let (x, y) = frame.map_point(mcx + 4.0 * scale, mcy + 4.0 * scale);
+                    self.draw_home_duck_ambient_glow(cfg, pill, x, y, scale, duck_a);
+                }
+
+                let sub_a = home_a * subview_t;
+                if sub_a > 0.005 {
+                    let sub_rgb = solid_override.unwrap_or([
+                        0x3B as f32 / 255.0,
+                        0x82 as f32 / 255.0,
+                        0xF6 as f32 / 255.0,
+                    ]);
+                    self.draw_home_subview_top_bottom_aura(cfg, pill, sub_rgb, scale, sub_a);
+                }
+            }
 
             draw_slide_aura(NotchSlide::Tasks, tasks_default_rgb, 0.24, 0.15);
             draw_slide_aura(NotchSlide::Timer, timer_default_rgb, 0.24, 0.15);
@@ -3934,7 +4183,9 @@ impl NotchRenderer {
 
         self.draw_slide_nav_controls(state, cfg, pill, scale, alpha);
         self.draw_home_corner_button(state, cfg, pill, scale, alpha);
+        self.draw_settings_corner_button(state, cfg, pill, scale, alpha);
         self.draw_spotlight_corner_button(state, cfg, pill, scale, alpha);
+        self.draw_gemini_corner_button(state, cfg, pill, scale, alpha);
     }
 
     /// Minimal top-left Home icon button, exact horizontal mirror of `draw_spotlight_corner_button`.
@@ -3947,35 +4198,32 @@ impl NotchRenderer {
         alpha: f32,
     ) {
         let is_light = cfg.effective_theme() == NotchTheme::Light;
-        let btn = super::state::home_corner_btn_rect_for_slide(pill, state.active_slide, scale);
+        let btn = state.home_corner_btn_rect(pill, scale);
         let (cx, cy) = btn.center();
-        let active = state.active_slide == NotchSlide::Home;
+        let active_t = state.home_header_blend();
         let hovered = state.home_corner_hovered;
 
-        if active {
-            let rr = D2D1_ROUNDED_RECT {
-                rect: to_d2d_rect(btn),
-                radiusX: btn.height() * 0.5,
-                radiusY: btn.height() * 0.5,
-            };
+        let rr = D2D1_ROUNDED_RECT {
+            rect: to_d2d_rect(btn),
+            radiusX: btn.height() * 0.5,
+            radiusY: btn.height() * 0.5,
+        };
+        if hovered && active_t < 0.98 {
+            let hover_a = (if is_light { 0.08 } else { 0.12 }) * (1.0 - active_t) * alpha;
             if is_light {
-                self.set_raw_color(0.09, 0.10, 0.12, 0.94 * alpha);
+                self.set_raw_color(0.0, 0.0, 0.0, hover_a);
             } else {
-                self.set_raw_color(1.0, 1.0, 1.0, 0.96 * alpha);
+                self.set_raw_color(1.0, 1.0, 1.0, hover_a);
             }
             unsafe {
                 self.d2d_ctx.FillRoundedRectangle(&rr, &self.accent_brush);
             }
-        } else if hovered {
-            let rr = D2D1_ROUNDED_RECT {
-                rect: to_d2d_rect(btn),
-                radiusX: btn.height() * 0.5,
-                radiusY: btn.height() * 0.5,
-            };
+        }
+        if active_t > 0.005 {
             if is_light {
-                self.set_raw_color(0.0, 0.0, 0.0, 0.08 * alpha);
+                self.set_raw_color(0.09, 0.10, 0.12, 0.94 * active_t * alpha);
             } else {
-                self.set_raw_color(1.0, 1.0, 1.0, 0.12 * alpha);
+                self.set_raw_color(1.0, 1.0, 1.0, 0.96 * active_t * alpha);
             }
             unsafe {
                 self.d2d_ctx.FillRoundedRectangle(&rr, &self.accent_brush);
@@ -3983,20 +4231,18 @@ impl NotchRenderer {
         }
 
         let fg = self.palette.foreground;
-        let rgb = if active {
-            if is_light {
-                [1.0, 1.0, 1.0]
-            } else {
-                [0.08, 0.09, 0.11]
-            }
+        let active_rgb = if is_light {
+            [1.0, 1.0, 1.0]
         } else {
-            [fg[0], fg[1], fg[2]]
+            [0.08, 0.09, 0.11]
         };
-        let icon_a = if active {
-            0.98 * alpha
-        } else {
-            (if hovered { 0.96 } else { 0.50 }) * alpha
-        };
+        let rgb = [
+            fg[0] + (active_rgb[0] - fg[0]) * active_t,
+            fg[1] + (active_rgb[1] - fg[1]) * active_t,
+            fg[2] + (active_rgb[2] - fg[2]) * active_t,
+        ];
+        let base_inactive_a = if hovered { 0.96 } else { 0.50 };
+        let icon_a = (base_inactive_a + (0.98 - base_inactive_a) * active_t) * alpha;
         let stroke = (1.35 * scale).max(1.0);
         self.draw_slide_icon(NotchSlide::Home, cx, cy, scale * 0.94, stroke, rgb, icon_a);
     }
@@ -4012,7 +4258,7 @@ impl NotchRenderer {
         alpha: f32,
     ) {
         let is_light = cfg.effective_theme() == NotchTheme::Light;
-        let btn = super::state::spotlight_corner_btn_rect_for_slide(pill, state.active_slide, scale);
+        let btn = state.spotlight_corner_btn_rect(pill, scale);
         let (cx, cy) = btn.center();
         let hovered = state.spotlight_corner_hovered;
 
@@ -4072,9 +4318,57 @@ impl NotchRenderer {
             );
         }
 
+        if state.spotlight_tooltip_alpha > 0.004 {
+            self.draw_header_two_line_tooltip(
+                "Search",
+                "Alt + Space",
+                cx,
+                btn.bottom + 4.0 * scale,
+                pill,
+                is_light,
+                scale,
+                alpha * state.spotlight_tooltip_alpha,
+            );
+        }
+    }
+
+    fn draw_settings_corner_button(
+        &self,
+        state: &NotchState,
+        cfg: &NotchConfig,
+        pill: PillRect,
+        scale: f32,
+        alpha: f32,
+    ) {
+        let btn = state.settings_corner_btn_rect(pill, scale);
+        let (cx, cy) = btn.center();
+        let is_light = cfg.effective_theme() == NotchTheme::Light;
+        let hovered = state.settings_corner_hovered;
+        if hovered {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: to_d2d_rect(btn),
+                radiusX: btn.height() * 0.5,
+                radiusY: btn.height() * 0.5,
+            };
+            let tone = if is_light { 0.0 } else { 1.0 };
+            self.set_raw_color(
+                tone,
+                tone,
+                tone,
+                (if is_light { 0.08 } else { 0.12 }) * alpha,
+            );
+            unsafe { self.d2d_ctx.FillRoundedRectangle(&rr, &self.accent_brush) };
+        }
+        self.draw_qc_gear_icon(
+            cx,
+            cy,
+            scale * 1.12,
+            self.palette.foreground,
+            (if hovered { 0.96 } else { 0.50 }) * alpha,
+        );
         if hovered {
             self.draw_plain_tooltip(
-                "Alt + Space",
+                "Lyco Settings",
                 cx,
                 btn.bottom + 2.0 * scale,
                 pill,
@@ -4082,6 +4376,198 @@ impl NotchRenderer {
                 scale,
                 alpha,
             );
+        }
+    }
+
+    fn draw_gemini_corner_button(
+        &self,
+        state: &NotchState,
+        cfg: &NotchConfig,
+        pill: PillRect,
+        scale: f32,
+        alpha: f32,
+    ) {
+        let btn = state.gemini_corner_btn_rect(pill, scale);
+        let (cx, cy) = btn.center();
+        let is_light = cfg.effective_theme() == NotchTheme::Light;
+        let hovered = state.gemini_corner_hovered;
+        if hovered {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: to_d2d_rect(btn),
+                radiusX: btn.height() * 0.5,
+                radiusY: btn.height() * 0.5,
+            };
+            let tone = if is_light { 0.0 } else { 1.0 };
+            self.set_raw_color(
+                tone,
+                tone,
+                tone,
+                (if is_light { 0.08 } else { 0.12 }) * alpha,
+            );
+            unsafe { self.d2d_ctx.FillRoundedRectangle(&rr, &self.accent_brush) };
+        }
+        let sparkle_rgb = if hovered {
+            [0.32, 0.60, 1.0]
+        } else {
+            let fg = self.palette.foreground;
+            [fg[0], fg[1], fg[2]]
+        };
+        let sparkle_alpha = (if hovered { 0.96 } else { 0.52 }) * alpha;
+        self.draw_gemini_sparkle_icon(cx, cy, 5.6 * scale, sparkle_rgb, sparkle_alpha, true);
+        if state.gemini_tooltip_alpha > 0.004 {
+            self.draw_header_two_line_tooltip(
+                "Gemini",
+                "Ctrl + Alt + Space",
+                cx,
+                btn.bottom + 4.0 * scale,
+                pill,
+                is_light,
+                scale,
+                alpha * state.gemini_tooltip_alpha,
+            );
+        }
+    }
+
+    /// Renders a compact 2-line header tooltip (`title` + smaller muted `shortcut`)
+    /// anchored horizontally to `anchor_cx`, positioned below the button, with a subtle
+    /// translucent backdrop so text stays legible over any slide content. Clamped cleanly
+    /// inside `pill` bounds so it is never clipped by the right or bottom Notch edges.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_header_two_line_tooltip(
+        &self,
+        title: &str,
+        shortcut: &str,
+        anchor_cx: f32,
+        top_y: f32,
+        pill: PillRect,
+        is_light: bool,
+        scale: f32,
+        alpha: f32,
+    ) {
+        let Some(ref tf) = self.text_formats else {
+            return;
+        };
+        let a = safe_clamp_f32(alpha, 0.0, 1.0);
+        if a <= 0.004 {
+            return;
+        }
+        let title_u16: Vec<u16> = title.encode_utf16().collect();
+        let shortcut_u16: Vec<u16> = shortcut.encode_utf16().collect();
+
+        let title_h = 15.0 * scale;
+        let shortcut_h = 13.0 * scale;
+        let max_measure_w = 180.0 * scale;
+        let title_px = self
+            .measure_text_width_px(&title_u16, &tf.home_question, max_measure_w, title_h)
+            .unwrap_or(44.0 * scale);
+        let shortcut_px = self
+            .measure_text_width_px(
+                &shortcut_u16,
+                &tf.clip_card_name,
+                max_measure_w,
+                shortcut_h,
+            )
+            .unwrap_or(84.0 * scale);
+
+        let pad_x = 10.0 * scale;
+        let pad_y = 5.5 * scale;
+        let line_gap = 1.0 * scale;
+        let tip_w = (title_px.max(shortcut_px) + pad_x * 2.0)
+            .clamp(78.0 * scale, (pill.width() - 16.0 * scale).max(78.0 * scale));
+        let tip_h = pad_y * 2.0 + title_h + line_gap + shortcut_h;
+
+        let min_left = pill.left + 8.0 * scale;
+        let max_left = (pill.right - 8.0 * scale - tip_w).max(min_left);
+        let tip_left = (anchor_cx - tip_w * 0.5).clamp(min_left, max_left);
+        let slide_y = (1.0 - ease_out_cubic(a)) * (-3.0 * scale);
+        let min_top = pill.top + 4.0 * scale;
+        let max_top = (pill.bottom - 6.0 * scale - tip_h).max(min_top);
+        let tip_top = (top_y + slide_y).clamp(min_top, max_top);
+
+        let tip_rect = D2D_RECT_F {
+            left: tip_left,
+            top: tip_top,
+            right: tip_left + tip_w,
+            bottom: tip_top + tip_h,
+        };
+        let rr = D2D1_ROUNDED_RECT {
+            rect: tip_rect,
+            radiusX: 8.0 * scale,
+            radiusY: 8.0 * scale,
+        };
+        if is_light {
+            self.set_raw_color(0.97, 0.98, 1.0, 0.94 * a);
+        } else {
+            self.set_raw_color(0.09, 0.10, 0.13, 0.94 * a);
+        }
+        unsafe {
+            self.d2d_ctx.FillRoundedRectangle(&rr, &self.accent_brush);
+        }
+        if is_light {
+            self.set_raw_color(0.0, 0.0, 0.0, 0.10 * a);
+        } else {
+            self.set_raw_color(1.0, 1.0, 1.0, 0.13 * a);
+        }
+        unsafe {
+            self.d2d_ctx
+                .DrawRoundedRectangle(&rr, &self.accent_brush, (1.0 * scale).max(0.75), None);
+        }
+
+        let title_rc = D2D_RECT_F {
+            left: tip_left + 4.0 * scale,
+            top: tip_top + pad_y,
+            right: tip_left + tip_w - 4.0 * scale,
+            bottom: tip_top + pad_y + title_h,
+        };
+        let shortcut_rc = D2D_RECT_F {
+            left: tip_left + 4.0 * scale,
+            top: title_rc.bottom + line_gap,
+            right: tip_left + tip_w - 4.0 * scale,
+            bottom: title_rc.bottom + line_gap + shortcut_h,
+        };
+
+        // Line 1: title (standard size, medium weight, clean white / dark ink).
+        if is_light {
+            self.set_raw_color(0.08, 0.10, 0.14, 0.96 * a);
+        } else {
+            self.set_raw_color(0.98, 0.99, 1.0, 0.96 * a);
+        }
+        let prev_title_align = unsafe { tf.home_question.GetTextAlignment() };
+        unsafe {
+            let _ = tf
+                .home_question
+                .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            self.d2d_ctx.DrawText(
+                &title_u16,
+                &tf.home_question,
+                &title_rc,
+                &self.accent_brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+            let _ = tf.home_question.SetTextAlignment(prev_title_align);
+        }
+
+        // Line 2: shortcut (smaller size, regular weight, softer light gray / muted ink).
+        if is_light {
+            self.set_raw_color(0.24, 0.28, 0.35, 0.72 * a);
+        } else {
+            self.set_raw_color(0.78, 0.81, 0.87, 0.72 * a);
+        }
+        let prev_sub_align = unsafe { tf.clip_card_name.GetTextAlignment() };
+        unsafe {
+            let _ = tf
+                .clip_card_name
+                .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            self.d2d_ctx.DrawText(
+                &shortcut_u16,
+                &tf.clip_card_name,
+                &shortcut_rc,
+                &self.accent_brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+            let _ = tf.clip_card_name.SetTextAlignment(prev_sub_align);
         }
     }
 
@@ -4344,34 +4830,6 @@ impl NotchRenderer {
             let icon_alpha = (base_inactive_a + (0.98 - base_inactive_a) * activeness) * alpha;
             self.draw_slide_icon(*slide, cx, icon_cy, icon_scale, icon_stroke, rgb, icon_alpha);
         }
-
-        // Ask Gemini Sparkle tab icon at index 7 (right next to `Translate`).
-        let ask_rect = nav.ask_gemini_rect;
-        let ask_cx = (ask_rect.left + ask_rect.right) * 0.5;
-        let ask_cy = (ask_rect.top + ask_rect.bottom) * 0.5;
-        let ask_hovered = state.hovered_slide_nav == Some(SlideNavHit::AskGemini);
-        if ask_hovered {
-            let h_rr = D2D1_ROUNDED_RECT {
-                rect: to_d2d_rect(ask_rect),
-                radiusX: ask_rect.height() * 0.5,
-                radiusY: ask_rect.height() * 0.5,
-            };
-            if is_light {
-                self.set_raw_color(0.0, 0.0, 0.0, 0.06 * alpha);
-            } else {
-                self.set_raw_color(1.0, 1.0, 1.0, 0.08 * alpha);
-            }
-            unsafe {
-                self.d2d_ctx.FillRoundedRectangle(&h_rr, &self.accent_brush);
-            }
-        }
-        let sparkle_rgb = if ask_hovered {
-            [0.32, 0.60, 1.0]
-        } else {
-            inactive_rgb
-        };
-        let sparkle_alpha = (if ask_hovered { 0.96 } else { 0.58 }) * alpha;
-        self.draw_gemini_sparkle_icon(ask_cx, ask_cy, 5.6 * scale, sparkle_rgb, sparkle_alpha, true);
     }
 
     /// Thin-line monochrome vector glyphs for the top segmented-pill navigation row.
@@ -4544,43 +5002,235 @@ impl NotchRenderer {
         scale: f32,
         alpha: f32,
     ) {
+        if self.text_formats.is_none() {
+            return;
+        }
+        let t = safe_clamp_f32(state.home_subview_anim_progress, 0.0, 1.0);
+        let outgoing = state
+            .prev_home_subview
+            .filter(|&prev| t < 0.999 && prev != state.home_subview);
+        if state.home_subview == HomeSubView::Root && outgoing.is_none() {
+            // Root Home shares the outer pill mask and the carousel's clip and opacity.
+            self.draw_home_root_frame(state, cfg, pill, scale, 0.0, alpha);
+            return;
+        }
+
+        // Keep the Wi-Fi, Bluetooth and Audio layout stable during their own transitions.
+        let base_pill = state.home_target_pill_rect(self.width_px as f32, scale, false);
+        let audio_pill = state.home_target_pill_rect(self.width_px as f32, scale, true);
+        let target_w = base_pill.width();
+        let target_h = base_pill.height();
+
+        // Compute normalized expand/collapse progress `open_t` (`0.0` = compact, `1.0` = full Home).
+        let compact_w = cfg.compact_width * scale;
+        let compact_h = cfg.compact_height * scale;
+        let w_t = ((pill.width() - compact_w) / (target_w - compact_w).max(1.0)).clamp(0.0, 1.0);
+        let h_t = ((pill.height() - compact_h) / (target_h - compact_h).max(1.0)).clamp(0.0, 1.0);
+        let open_t = state
+            .home_collapse_open_fraction()
+            .unwrap_or_else(|| w_t.min(h_t));
+        let is_expanding = matches!(
+            state.mode,
+            NotchMode::MediaExpanded | NotchMode::LyricsSplit
+        ) && !state.is_home_subview_collapsing();
+
+        // Synchronized in/out curves:
+        // - Opening (`in`): staged opacity starting at `t ~ 0.28`, subtle scale `0.94 -> 1.0`,
+        //   and gentle downward settle `-6 DIP -> 0 DIP` anchored at top-center of Home content.
+        // - Closing (`out`): fast fade-out (`opacity -> 0` by `t = 0.62`) paired with subtle
+        //   scale-down (`1.0 -> 0.95`) and upward lift (`0 DIP -> -5 DIP`) so nothing gets pinched.
+        let (stage_alpha, content_scale, content_dy) = if is_expanding {
+            let fade_t = ((open_t - 0.28) / 0.54).clamp(0.0, 1.0);
+            let motion_t = ease_out_cubic(((open_t - 0.18) / 0.82).clamp(0.0, 1.0));
+            let s = 0.94 + 0.06 * motion_t;
+            let dy = -6.0 * scale * (1.0 - motion_t);
+            (smoothstep(fade_t), s, dy)
+        } else {
+            let fade_t = ((open_t - 0.62) / 0.36).clamp(0.0, 1.0);
+            let motion_t = ((open_t - 0.55) / 0.45).clamp(0.0, 1.0);
+            let s = 0.95 + 0.05 * motion_t;
+            let dy = -5.0 * scale * (1.0 - motion_t);
+            (smoothstep(fade_t), s, dy)
+        };
+
+        // Clip strictly to the live animated Notch rounded-rect geometry below the top tab bar
+        // so no Home element (duck, text, tiles, sliders) can ever leak outside the curved border.
+        let content_top = pill.top + super::state::TOP_STATUS_STRIP_TOTAL_DIP * scale;
+        if pill.bottom <= content_top + 1.0 || pill.width() <= 2.0 {
+            return;
+        }
+        let pill_r = (state.corner_radius.value.max(2.0) * scale)
+            .min(pill.height() * 0.5)
+            .min(pill.width() * 0.5);
+        let live_pill_rr = D2D1_ROUNDED_RECT {
+            rect: to_d2d_rect(pill),
+            radiusX: pill_r,
+            radiusY: pill_r,
+        };
+        let mut pushed_mask_layer = false;
+        let mut mask_drop_slot: Option<windows::Win32::Graphics::Direct2D::ID2D1Geometry> = None;
+        if let Ok(clip_geo) = unsafe {
+            self.gpu
+                .d2d_factory
+                .CreateRoundedRectangleGeometry(&live_pill_rr)
+        } {
+            let clip_geo_base: windows::Win32::Graphics::Direct2D::ID2D1Geometry = clip_geo.into();
+            let layer_params = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: D2D_RECT_F {
+                    left: pill.left,
+                    top: content_top,
+                    right: pill.right,
+                    bottom: pill.bottom,
+                },
+                geometricMask: std::mem::ManuallyDrop::new(Some(clip_geo_base.clone())),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            unsafe { self.d2d_ctx.PushLayer(&layer_params, None) };
+            pushed_mask_layer = true;
+            mask_drop_slot = std::mem::ManuallyDrop::into_inner(layer_params.geometricMask);
+        } else {
+            let fallback_clip = D2D_RECT_F {
+                left: pill.left,
+                top: content_top,
+                right: pill.right,
+                bottom: pill.bottom,
+            };
+            unsafe {
+                self.d2d_ctx
+                    .PushAxisAlignedClip(&fallback_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            }
+        }
+
+        let anchor_x = pill.center().0;
+        let anchor_y = content_top + (pill.bottom - content_top) * 0.25;
+        let draw_view = |view: HomeSubView, dx: f32, view_alpha: f32| {
+            if view == HomeSubView::Root {
+                if view_alpha > 0.005 {
+                    self.draw_home_root_frame(state, cfg, pill, scale, dx, view_alpha);
+                }
+                return;
+            }
+            let view_alpha = view_alpha * stage_alpha;
+            if view_alpha <= 0.005 {
+                return;
+            }
+            let target = if view == HomeSubView::AudioOutput {
+                audio_pill
+            } else {
+                base_pill
+            };
+            let use_motion = content_scale != 1.0 || content_dy != 0.0 || dx != 0.0;
+            let mut previous = Matrix3x2::identity();
+            if use_motion {
+                let motion = Matrix3x2 {
+                    m11: content_scale,
+                    m22: content_scale,
+                    m31: anchor_x * (1.0 - content_scale) + dx,
+                    m32: anchor_y * (1.0 - content_scale) + content_dy,
+                    ..Matrix3x2::identity()
+                };
+                unsafe {
+                    self.d2d_ctx.GetTransform(&mut previous);
+                    self.d2d_ctx.SetTransform(&(motion * previous));
+                }
+            }
+            self.draw_home_subview_for(view, state, cfg, target, scale, view_alpha);
+            if use_motion {
+                unsafe { self.d2d_ctx.SetTransform(&previous) };
+            }
+        };
+
+        if let Some(prev) = outgoing {
+            let eased = ease_out_cubic(t);
+            let dir = if state.home_subview_anim_dir < 0.0 {
+                -1.0
+            } else {
+                1.0
+            };
+            let slide_dist = 28.0 * scale;
+            let out_dx = -dir * eased * slide_dist;
+            let out_fade = smoothstep(safe_clamp_f32(1.0 - t / 0.52, 0.0, 1.0));
+            draw_view(prev, out_dx, alpha * out_fade);
+
+            let in_dx = dir * (1.0 - eased) * slide_dist;
+            let in_fade = smoothstep(safe_clamp_f32((t - 0.14) / 0.86, 0.0, 1.0));
+            draw_view(state.home_subview, in_dx, alpha * in_fade);
+        } else {
+            draw_view(state.home_subview, 0.0, alpha);
+        }
+
+        if pushed_mask_layer {
+            unsafe {
+                self.d2d_ctx.PopLayer();
+            }
+            drop(mask_drop_slot);
+        } else {
+            unsafe {
+                self.d2d_ctx.PopAxisAlignedClip();
+            }
+        }
+    }
+
+    fn draw_home_root_frame(
+        &self,
+        state: &NotchState,
+        cfg: &NotchConfig,
+        pill: PillRect,
+        scale: f32,
+        slide_dx: f32,
+        alpha: f32,
+    ) {
+        let Some(frame) = state.home_root_frame(pill, scale) else {
+            return;
+        };
+        // Fit both axes to the live body before applying the inherited carousel motion.
+        let transform = Matrix3x2 {
+            m11: frame.scale_x,
+            m22: frame.scale_y,
+            m31: frame.origin_x + slide_dx,
+            m32: frame.origin_y,
+            ..Matrix3x2::identity()
+        };
+        let mut previous = Matrix3x2::identity();
+        unsafe {
+            self.d2d_ctx.GetTransform(&mut previous);
+            self.d2d_ctx.SetTransform(&(transform * previous));
+        }
+        self.draw_home_root(state, cfg, frame.layout_pill, scale, alpha);
+        unsafe { self.d2d_ctx.SetTransform(&previous) };
+    }
+
+    fn draw_home_root(
+        &self,
+        state: &NotchState,
+        cfg: &NotchConfig,
+        layout_pill: PillRect,
+        scale: f32,
+        content_alpha: f32,
+    ) {
         let Some(ref tf) = self.text_formats else {
             return;
         };
+
         let nickname = cfg.effective_home_nickname();
         let has_nickname = !nickname.is_empty();
-        // Lock Home layout coordinates to the FINAL expanded target rect so elements never
-        // shift left/right or up/down while the outer notch spring is animating.
-        let target_w = super::state::HOME_SLIDE_WIDTH_DIP * scale;
-        let target_h = super::state::HOME_SLIDE_HEIGHT_DIP * scale;
-        let target_left = ((self.width_px as f32 - target_w) * 0.5).round();
-        let target_top = (state.offset_y.target.max(0.0) * scale).round();
-        let target_pill = PillRect {
-            left: target_left,
-            top: target_top,
-            right: target_left + target_w,
-            bottom: target_top + target_h,
-        };
-        let layout = HomePaneLayout::compute(target_pill, has_nickname, scale);
+        let layout = HomePaneLayout::compute(layout_pill, has_nickname, scale);
         let fg = self.palette.foreground;
         let sec = self.palette.secondary;
+        let is_light = cfg.effective_theme() == NotchTheme::Light;
+        let is_id = cfg.is_indonesian();
         let text_opts = D2D1_DRAW_TEXT_OPTIONS_CLIP;
         let active_mode = state.active_lycoduck_mode();
+        let clock_rgb = cfg.lyco_palet.solid_rgb().unwrap_or([
+            0xFB as f32 / 255.0,
+            0xBF as f32 / 255.0,
+            0x24 as f32 / 255.0,
+        ]);
 
-        // Entrance animation: pure fade-in (no vertical slide or stagger) with easeOutCubic,
-        // gated until the Notch has expanded >= 35% so content never looks cramped or jitters.
-        let open_frac = (pill.width() / target_w.max(1.0))
-            .min(pill.height() / target_h.max(1.0))
-            .clamp(0.0, 1.0);
-        let gate_t = ((open_frac - 0.35) / 0.50).clamp(0.0, 1.0);
-        let gate_alpha = 1.0 - (1.0 - gate_t).powi(3);
-        let elapsed_s = state.home_enter_started_at.elapsed().as_secs_f32();
-        let fade_t = (elapsed_s / 0.180).clamp(0.0, 1.0);
-        let fade_alpha = 1.0 - (1.0 - fade_t).powi(3);
-        let content_alpha = alpha * gate_alpha * fade_alpha;
-        if content_alpha <= 0.005 {
-            return;
-        }
         let round_rect = |r: PillRect| -> PillRect {
             PillRect {
                 left: r.left.round(),
@@ -4590,7 +5240,32 @@ impl NotchRenderer {
             }
         };
 
-        // ── Left Column: Lycoduck tightly matched to right info stack ──
+        // ── Subtle Vertical Column Divider ──
+        self.set_raw_color(
+            self.palette.divider[0],
+            self.palette.divider[1],
+            self.palette.divider[2],
+            (if is_light { 0.10 } else { 0.08 }) * content_alpha,
+        );
+        unsafe {
+            self.d2d_ctx.DrawLine(
+                Vector2 {
+                    x: layout.divider_x,
+                    y: layout.divider_top,
+                },
+                Vector2 {
+                    x: layout.divider_x,
+                    y: layout.divider_bottom,
+                },
+                &self.accent_brush,
+                (1.0 * scale).max(1.0),
+                None,
+            );
+        }
+
+        // ═══════════════════════════════════════════════════════════════════════
+        // LEFT COLUMN: Mascot, Greeting (+ Nickname), Clock + Date, Ask AI Hint
+        // ═══════════════════════════════════════════════════════════════════════
         if let Some(ref asset) = self.lycoduck_asset {
             if let Some((bmp, src_rect, fw, fh)) = asset.frame_at(
                 active_mode,
@@ -4618,8 +5293,6 @@ impl NotchRenderer {
             }
         }
 
-        // ── Right Column: Greeting (+ optional Nickname), Side-by-Side Clock + 2-line Day/Date, Quick Ask ──
-        let is_id = cfg.is_indonesian();
         let base_greeting = if state.home_lycoduck_override.is_some() {
             active_mode.greeting_for_lang(is_id)
         } else if is_id {
@@ -4628,69 +5301,43 @@ impl NotchRenderer {
             state.home_greeting.as_str()
         };
 
-        // Row 1: Single-line Greeting (`Selamat Sore, varzy!`) — equal font size (`15.5 DIP`),
-        // brighter gray greeting (`#C0C0C8` / 0.86 alpha) + bold pure white nickname.
         if !base_greeting.is_empty() {
             let greet_text = if has_nickname {
-                format!("{base_greeting}, ")
+                format!("{base_greeting},")
             } else {
                 base_greeting.to_owned()
             };
             let greet_w: Vec<u16> = greet_text.encode_utf16().collect();
-            let g_rect = round_rect(layout.greeting_rect);
-            let greet_px = self
-                .measure_text_width_px(
-                    &greet_w,
-                    &tf.home_greeting,
-                    g_rect.width().max(1.0),
-                    g_rect.height().max(1.0),
-                )
-                .unwrap_or(0.0);
-
             self.set_raw_color(sec[0], sec[1], sec[2], 0.86 * content_alpha);
             unsafe {
                 self.d2d_ctx.DrawText(
                     &greet_w,
                     &tf.home_greeting,
-                    &to_d2d_rect(g_rect),
+                    &to_d2d_rect(round_rect(layout.greeting_rect)),
                     &self.accent_brush,
                     text_opts,
                     DWRITE_MEASURING_MODE_NATURAL,
                 );
             }
-
-            if has_nickname && greet_px > 1.0 {
-                let nick_left = (g_rect.left + greet_px).round().min(g_rect.right);
-                if g_rect.right > nick_left + 4.0 * scale {
-                    let nick_rect = D2D_RECT_F {
-                        left: nick_left,
-                        top: g_rect.top,
-                        right: g_rect.right,
-                        bottom: g_rect.bottom,
-                    };
-                    let nick_w: Vec<u16> = format!("{nickname}!").encode_utf16().collect();
-                    self.set_raw_color(fg[0], fg[1], fg[2], 0.98 * content_alpha);
-                    unsafe {
-                        self.d2d_ctx.DrawText(
-                            &nick_w,
-                            &tf.home_nickname,
-                            &nick_rect,
-                            &self.accent_brush,
-                            text_opts,
-                            DWRITE_MEASURING_MODE_NATURAL,
-                        );
-                    }
+            if has_nickname && layout.nickname_rect.width() > 4.0 {
+                let nick_w: Vec<u16> = format!("{nickname}!").encode_utf16().collect();
+                self.set_raw_color(fg[0], fg[1], fg[2], 0.98 * content_alpha);
+                unsafe {
+                    self.d2d_ctx.DrawText(
+                        &nick_w,
+                        &tf.home_nickname,
+                        &to_d2d_rect(round_rect(layout.nickname_rect)),
+                        &self.accent_brush,
+                        text_opts,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
                 }
             }
         }
 
-        // Row 2: Clock (left) in active theme accent color + stacked 2-line Day/Date
+        // Middle Time Info Group: Clock + compact 1-line date (`Wed, 30 Dec`) directly beneath it
+        // on the exact same left-aligned axis (no forced edge-to-edge justify).
         if !state.clock_text.is_empty() {
-            let clock_rgb = cfg.lyco_palet.solid_rgb().unwrap_or([
-                0xFB as f32 / 255.0,
-                0xBF as f32 / 255.0,
-                0x24 as f32 / 255.0,
-            ]);
             let clock_w: Vec<u16> = state.clock_text.encode_utf16().collect();
             let c_rect = round_rect(layout.clock_rect);
             self.set_raw_color(
@@ -4716,35 +5363,35 @@ impl NotchRenderer {
         } else {
             state.header_weekday.as_str()
         };
-        if !weekday_str.is_empty() {
-            let day_w: Vec<u16> = weekday_str.encode_utf16().collect();
-            let wd_rect = round_rect(layout.weekday_rect);
-            self.set_raw_color(fg[0], fg[1], fg[2], 0.96 * content_alpha);
-            unsafe {
-                self.d2d_ctx.DrawText(
-                    &day_w,
-                    &tf.home_weekday,
-                    &to_d2d_rect(wd_rect),
-                    &self.accent_brush,
-                    text_opts,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
-            }
-        }
         let day_month_str = if is_id {
             state.home_day_month_id.as_str()
         } else {
             state.home_day_month.as_str()
         };
-        if !day_month_str.is_empty() {
-            let dm_w: Vec<u16> = day_month_str.encode_utf16().collect();
-            let dm_rect = round_rect(layout.day_month_rect);
-            self.set_raw_color(sec[0], sec[1], sec[2], 0.68 * content_alpha);
+        let short_weekday: String = weekday_str.chars().take(3).collect();
+        let compact_date = if !short_weekday.is_empty() && !day_month_str.is_empty() {
+            let mut parts = day_month_str.split_whitespace();
+            let day_part = parts.next().unwrap_or("");
+            let month_short: String = parts.next().unwrap_or("").chars().take(3).collect();
+            if !day_part.is_empty() && !month_short.is_empty() {
+                format!("{short_weekday}, {day_part} {month_short}")
+            } else {
+                format!("{short_weekday}, {day_month_str}")
+            }
+        } else if !day_month_str.is_empty() {
+            day_month_str.to_owned()
+        } else {
+            weekday_str.to_owned()
+        };
+        if !compact_date.is_empty() {
+            let date_w: Vec<u16> = compact_date.encode_utf16().collect();
+            let d_rc = round_rect(layout.weekday_rect);
+            self.set_raw_color(sec[0], sec[1], sec[2], 0.80 * content_alpha);
             unsafe {
                 self.d2d_ctx.DrawText(
-                    &dm_w,
-                    &tf.home_day_month,
-                    &to_d2d_rect(dm_rect),
+                    &date_w,
+                    &tf.home_weekday,
+                    &to_d2d_rect(d_rc),
                     &self.accent_brush,
                     text_opts,
                     DWRITE_MEASURING_MODE_NATURAL,
@@ -4752,62 +5399,1581 @@ impl NotchRenderer {
             }
         }
 
-        // Row 3: Single-line borderless plain text `Ada Pertanyaan?   Ctrl + Alt + Space`
+        // Bottom Left Clean Clickable 2-Line Trigger (no pill box):
+        // Line 1: `Have any question?` (larger, semi-bold)
+        // Line 2: `Ctrl + Alt + Space` (smaller, lighter)
         {
-            let q_rect = round_rect(layout.question_card);
             let hovered = state.hovered_home_card == Some(HomeCardHit::AskQuestion);
-            let question_label = if is_id {
-                "Ada Pertanyaan?"
-            } else {
-                "Have Any Question?"
-            };
-            let label_w: Vec<u16> = question_label.encode_utf16().collect();
-            let label_px = self
-                .measure_text_width_px(
-                    &label_w,
-                    &tf.home_question,
-                    q_rect.width().max(1.0),
-                    q_rect.height().max(1.0),
-                )
-                .unwrap_or(92.0 * scale);
-
-            self.set_raw_color(
-                fg[0],
-                fg[1],
-                fg[2],
-                (if hovered { 1.0 } else { 0.82 }) * content_alpha,
-            );
+            let q_title_str = tr(is_id, "Have any question?", "Ada pertanyaan?");
+            let q_title_w: Vec<u16> = q_title_str.encode_utf16().collect();
+            self.set_raw_color(fg[0], fg[1], fg[2], (if hovered { 0.98 } else { 0.90 }) * content_alpha);
             unsafe {
                 self.d2d_ctx.DrawText(
-                    &label_w,
-                    &tf.home_question,
-                    &to_d2d_rect(q_rect),
+                    &q_title_w,
+                    &tf.spotlight_title,
+                    &to_d2d_rect(round_rect(layout.question_title_rect)),
                     &self.accent_brush,
                     text_opts,
                     DWRITE_MEASURING_MODE_NATURAL,
                 );
             }
 
-            let shortcut_left = (q_rect.left + label_px + 11.0 * scale).round();
-            if q_rect.right > shortcut_left + 16.0 * scale {
-                let shortcut_rect = D2D_RECT_F {
-                    left: shortcut_left,
-                    top: (q_rect.top + 0.5 * scale).round(),
-                    right: q_rect.right,
-                    bottom: q_rect.bottom,
-                };
-                let shortcut_w: Vec<u16> = "Ctrl + Alt + Space".encode_utf16().collect();
-                self.set_raw_color(
-                    sec[0],
-                    sec[1],
-                    sec[2],
-                    (if hovered { 0.76 } else { 0.48 }) * content_alpha,
+            let shortcut_w: Vec<u16> = "Ctrl + Alt + Space".encode_utf16().collect();
+            self.set_raw_color(
+                sec[0],
+                sec[1],
+                sec[2],
+                (if hovered { 0.80 } else { 0.50 }) * content_alpha,
+            );
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &shortcut_w,
+                    &tf.home_card_badge,
+                    &to_d2d_rect(round_rect(layout.question_shortcut_rect)),
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
                 );
+            }
+        }
+
+        // ═══════════════════════════════════════════════════════════════════════
+        // RIGHT COLUMN: 2×2 Quick Control Grid + 2 Sliders + Settings Button
+        // ═══════════════════════════════════════════════════════════════════════
+        let qc = &state.qc;
+        let tile_radius = 9.0 * scale;
+
+        let fill_surface = |rect: PillRect, radius: f32, opacity: f32| {
+            let surface = D2D1_ROUNDED_RECT {
+                rect: to_d2d_rect(round_rect(rect)),
+                radiusX: radius,
+                radiusY: radius,
+            };
+            self.set_raw_color(fg[0], fg[1], fg[2], opacity * content_alpha);
+            unsafe {
+                self.d2d_ctx
+                    .FillRoundedRectangle(&surface, &self.accent_brush)
+            };
+        };
+        let draw_tile_bg = |rect: PillRect, fill: f32, hovered: bool| {
+            let inactive = if hovered { 0.11 } else { 0.06 };
+            let active = if hovered { 0.24 } else { 0.19 };
+            let blend = ease_out_cubic(fill.clamp(0.0, 1.0));
+            fill_surface(rect, tile_radius, inactive + (active - inactive) * blend);
+        };
+        let draw_split_chevron = |rect: PillRect, hovered: bool| {
+            if hovered {
+                fill_surface(
+                    PillRect {
+                        left: rect.left + 1.0 * scale,
+                        right: rect.right - 2.0 * scale,
+                        top: rect.top + 5.0 * scale,
+                        bottom: rect.bottom - 5.0 * scale,
+                    },
+                    7.0 * scale,
+                    0.11,
+                );
+            }
+            let (cx, cy) = rect.center();
+            let opacity = if hovered { 0.98 } else { 0.70 };
+            self.draw_qc_chevron(
+                cx,
+                cy,
+                3.6 * scale,
+                true,
+                sec,
+                opacity * content_alpha,
+                scale,
+            );
+        };
+
+        // 1) Wi-Fi Split Tile (strictly driven by Wi-Fi radio state, never wired Ethernet)
+        {
+            let wifi_on = qc.wifi_radio_on;
+            let wifi_signal = if wifi_on {
+                match qc.wifi_status {
+                    WifiStatus::Connected { signal_quality, .. } => signal_quality,
+                    _ => 0,
+                }
+            } else {
+                0
+            };
+            let hov_toggle = state.hovered_home_card == Some(HomeCardHit::WifiToggle);
+            let hov_chev = state.hovered_home_card == Some(HomeCardHit::WifiChevron);
+            draw_tile_bg(layout.wifi_tile_rect, state.qc_wifi_fill, hov_toggle);
+            draw_split_chevron(layout.wifi_chevron_rect, hov_chev);
+
+            let icon_cx = layout.wifi_toggle_rect.left + 15.0 * scale;
+            let icon_cy = layout.wifi_toggle_rect.center().1 + 1.0 * scale;
+            self.draw_qc_wifi_icon(
+                icon_cx,
+                icon_cy,
+                scale,
+                wifi_on,
+                wifi_signal,
+                if wifi_on { fg } else { sec },
+                content_alpha,
+            );
+
+            let text_left = layout.wifi_toggle_rect.left + 29.0 * scale;
+            let text_right = (layout.wifi_toggle_rect.right - 4.0 * scale).max(text_left + 10.0);
+            let mid_y = layout.wifi_toggle_rect.center().1;
+            let title_rc = PillRect {
+                left: text_left,
+                top: layout.wifi_toggle_rect.top + 4.0 * scale,
+                right: text_right,
+                bottom: mid_y + 1.0 * scale,
+            };
+            let sub_rc = PillRect {
+                left: text_left,
+                top: mid_y - 1.0 * scale,
+                right: text_right,
+                bottom: layout.wifi_toggle_rect.bottom - 4.0 * scale,
+            };
+            let w_title: Vec<u16> = "Wi-Fi".encode_utf16().collect();
+            let w_sub: Vec<u16> = qc.wifi_subtitle(is_id).encode_utf16().collect();
+            self.set_raw_color(
+                fg[0],
+                fg[1],
+                fg[2],
+                (if wifi_on { 0.98 } else { 0.78 }) * content_alpha,
+            );
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &w_title,
+                    &tf.home_question,
+                    &to_d2d_rect(title_rc),
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+            self.set_raw_color(
+                sec[0],
+                sec[1],
+                sec[2],
+                (if wifi_on { 0.84 } else { 0.56 }) * content_alpha,
+            );
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &w_sub,
+                    &tf.home_card_badge,
+                    &to_d2d_rect(sub_rc),
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+
+        // 2) Bluetooth Split Tile
+        {
+            let bt_on = qc.bt_radio_on;
+            let hov_toggle = state.hovered_home_card == Some(HomeCardHit::BluetoothToggle);
+            let hov_chev = state.hovered_home_card == Some(HomeCardHit::BluetoothChevron);
+            draw_tile_bg(layout.bt_tile_rect, state.qc_bt_fill, hov_toggle);
+            draw_split_chevron(layout.bt_chevron_rect, hov_chev);
+
+            let icon_cx = layout.bt_toggle_rect.left + 15.0 * scale;
+            let icon_cy = layout.bt_toggle_rect.center().1;
+            self.draw_qc_bt_icon(
+                icon_cx,
+                icon_cy,
+                scale,
+                if bt_on { fg } else { sec },
+                (if bt_on { 0.96 } else { 0.62 }) * content_alpha,
+            );
+
+            let text_left = layout.bt_toggle_rect.left + 29.0 * scale;
+            let text_right = (layout.bt_toggle_rect.right - 4.0 * scale).max(text_left + 10.0);
+            let mid_y = layout.bt_toggle_rect.center().1;
+            let title_rc = PillRect {
+                left: text_left,
+                top: layout.bt_toggle_rect.top + 4.0 * scale,
+                right: text_right,
+                bottom: mid_y + 1.0 * scale,
+            };
+            let sub_rc = PillRect {
+                left: text_left,
+                top: mid_y - 1.0 * scale,
+                right: text_right,
+                bottom: layout.bt_toggle_rect.bottom - 4.0 * scale,
+            };
+            let b_title: Vec<u16> = "Bluetooth".encode_utf16().collect();
+            let b_sub: Vec<u16> = qc.bluetooth_subtitle(is_id).encode_utf16().collect();
+            self.set_raw_color(
+                fg[0],
+                fg[1],
+                fg[2],
+                (if bt_on { 0.98 } else { 0.78 }) * content_alpha,
+            );
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &b_title,
+                    &tf.home_question,
+                    &to_d2d_rect(title_rc),
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+            self.set_raw_color(
+                sec[0],
+                sec[1],
+                sec[2],
+                (if bt_on { 0.84 } else { 0.56 }) * content_alpha,
+            );
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &b_sub,
+                    &tf.home_card_badge,
+                    &to_d2d_rect(sub_rc),
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+
+        // 3) DND Toggle Tile
+        {
+            let dnd_on = qc.dnd_enabled;
+            let hov = state.hovered_home_card == Some(HomeCardHit::DndToggle);
+            draw_tile_bg(layout.dnd_tile_rect, state.qc_dnd_fill, hov);
+
+            let icon_cx = layout.dnd_tile_rect.left + 15.0 * scale;
+            let icon_cy = layout.dnd_tile_rect.center().1;
+            self.draw_qc_dnd_icon(
+                icon_cx,
+                icon_cy,
+                scale,
+                if dnd_on { fg } else { sec },
+                (if dnd_on { 0.98 } else { 0.65 }) * content_alpha,
+            );
+
+            let text_left = layout.dnd_tile_rect.left + 29.0 * scale;
+            let text_right = (layout.dnd_tile_rect.right - 8.0 * scale).max(text_left + 10.0);
+            let mid_y = layout.dnd_tile_rect.center().1;
+            let title_rc = PillRect {
+                left: text_left,
+                top: layout.dnd_tile_rect.top + 4.0 * scale,
+                right: text_right,
+                bottom: mid_y + 1.0 * scale,
+            };
+            let sub_rc = PillRect {
+                left: text_left,
+                top: mid_y - 1.0 * scale,
+                right: text_right,
+                bottom: layout.dnd_tile_rect.bottom - 4.0 * scale,
+            };
+            let d_title: Vec<u16> = tr(is_id, "Do Not Disturb", "Jangan Ganggu")
+                .encode_utf16()
+                .collect();
+            let d_sub: Vec<u16> = if dnd_on {
+                tr(is_id, "On", "Aktif")
+            } else {
+                tr(is_id, "Off", "Mati")
+            }
+            .encode_utf16()
+            .collect();
+            self.set_raw_color(
+                fg[0],
+                fg[1],
+                fg[2],
+                (if dnd_on { 0.98 } else { 0.78 }) * content_alpha,
+            );
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &d_title,
+                    &tf.home_question,
+                    &to_d2d_rect(title_rc),
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+            self.set_raw_color(
+                sec[0],
+                sec[1],
+                sec[2],
+                (if dnd_on { 0.86 } else { 0.56 }) * content_alpha,
+            );
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &d_sub,
+                    &tf.home_card_badge,
+                    &to_d2d_rect(sub_rc),
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+
+        // 4) Battery / Performance Tile
+        {
+            let hov = state.hovered_home_card == Some(HomeCardHit::PowerModeCycle);
+            let mode = qc.power_mode;
+            let is_highlighted =
+                mode != PowerPerformanceMode::Balanced || state.battery.is_charging;
+            draw_tile_bg(layout.power_tile_rect, state.qc_power_fill, hov);
+
+            let icon_cx = layout.power_tile_rect.left + 15.0 * scale;
+            let icon_cy = layout.power_tile_rect.center().1;
+            self.draw_qc_power_icon(
+                icon_cx,
+                icon_cy,
+                scale,
+                state.battery,
+                if is_highlighted { fg } else { sec },
+                (if is_highlighted { 0.96 } else { 0.78 }) * content_alpha,
+            );
+
+            let text_left = layout.power_tile_rect.left + 30.0 * scale;
+            let text_right = (layout.power_tile_rect.right - 8.0 * scale).max(text_left + 10.0);
+            let mid_y = layout.power_tile_rect.center().1;
+            let title_rc = PillRect {
+                left: text_left,
+                top: layout.power_tile_rect.top + 4.0 * scale,
+                right: text_right,
+                bottom: mid_y + 1.0 * scale,
+            };
+            let sub_rc = PillRect {
+                left: text_left,
+                top: mid_y - 1.0 * scale,
+                right: text_right,
+                bottom: layout.power_tile_rect.bottom - 4.0 * scale,
+            };
+            let p_title_str = if state.battery.present {
+                if state.battery.is_charging {
+                    format!("{}% \u{26A1}\u{FE0E}", state.battery.percent)
+                } else {
+                    format!("{}%", state.battery.percent)
+                }
+            } else {
+                tr(is_id, "Power", "Daya").to_owned()
+            };
+            let p_title: Vec<u16> = p_title_str.encode_utf16().collect();
+            let p_sub: Vec<u16> = mode.label(is_id).encode_utf16().collect();
+            self.set_raw_color(fg[0], fg[1], fg[2], 0.94 * content_alpha);
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &p_title,
+                    &tf.home_question,
+                    &to_d2d_rect(title_rc),
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+            self.set_raw_color(sec[0], sec[1], sec[2], 0.78 * content_alpha);
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &p_sub,
+                    &tf.home_card_badge,
+                    &to_d2d_rect(sub_rc),
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+
+        // 5) Brightness Slider
+        {
+            let br_pct = qc.brightness_percent.min(100);
+            let br_hov = state.hovered_home_card == Some(HomeCardHit::BrightnessSlider)
+                || state.home_dragging_slider == Some(HomeSliderKind::Brightness);
+            let (icx, icy) = layout.brightness_icon_rect.center();
+            self.draw_qc_sun_icon(
+                icx,
+                icy,
+                scale,
+                fg,
+                (if br_hov { 0.96 } else { 0.74 }) * content_alpha,
+            );
+            self.draw_qc_slider_track(
+                layout.brightness_track_rect,
+                br_pct as f32 / 100.0,
+                br_hov,
+                sec,
+                is_light,
+                3.8 * scale,
+                content_alpha,
+            );
+            let pct_w: Vec<u16> = format!("{br_pct}%").encode_utf16().collect();
+            self.set_raw_color(
+                sec[0],
+                sec[1],
+                sec[2],
+                (if br_hov { 0.96 } else { 0.76 }) * content_alpha,
+            );
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &pct_w,
+                    &tf.seek_time_right,
+                    &to_d2d_rect(layout.brightness_pct_rect),
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+
+        // 6) Volume Slider
+        {
+            let vol_pct = if qc.volume_muted {
+                0
+            } else {
+                qc.volume_percent.min(100)
+            };
+            let vol_hov = state.hovered_home_card == Some(HomeCardHit::VolumeSlider)
+                || state.home_dragging_slider == Some(HomeSliderKind::Volume);
+            let mute_hov = state.hovered_home_card == Some(HomeCardHit::VolumeMuteToggle);
+            let (icx, icy) = layout.volume_mute_rect.center();
+            self.draw_qc_volume_icon(
+                icx,
+                icy,
+                scale,
+                qc.volume_muted || vol_pct == 0,
+                vol_pct,
+                if qc.volume_muted { sec } else { fg },
+                (if mute_hov || vol_hov { 0.98 } else { 0.76 }) * content_alpha,
+            );
+            self.draw_qc_slider_track(
+                layout.volume_track_rect,
+                vol_pct as f32 / 100.0,
+                vol_hov,
+                sec,
+                is_light,
+                3.8 * scale,
+                content_alpha,
+            );
+            let pct_str = if qc.volume_muted {
+                "Mute".to_owned()
+            } else {
+                format!("{vol_pct}%")
+            };
+            let pct_w: Vec<u16> = pct_str.encode_utf16().collect();
+            self.set_raw_color(
+                sec[0],
+                sec[1],
+                sec[2],
+                (if vol_hov { 0.96 } else { 0.76 }) * content_alpha,
+            );
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &pct_w,
+                    &tf.seek_time_right,
+                    &to_d2d_rect(layout.volume_pct_rect),
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+
+            // Quick Audio Output switcher chevron `>` at right end of Volume row
+            let vc_hov = state.hovered_home_card == Some(HomeCardHit::VolumeChevron);
+            if vc_hov {
+                fill_surface(
+                    layout.volume_chevron_rect,
+                    layout.volume_chevron_rect.height() * 0.5,
+                    0.11,
+                );
+            }
+            let (vcx, vcy) = layout.volume_chevron_rect.center();
+            self.draw_qc_chevron(
+                vcx,
+                vcy,
+                3.4 * scale,
+                true,
+                if vc_hov { fg } else { sec },
+                (if vc_hov { 0.98 } else { 0.74 }) * content_alpha,
+                scale,
+            );
+        }
+
+        // A compact footer action aligned with the right edge of the controls.
+        let settings = layout.settings_rect;
+        let hovered = state.hovered_home_card == Some(HomeCardHit::Settings);
+        if hovered {
+            fill_surface(settings, settings.height() * 0.5, 0.10);
+        }
+        let label: Vec<u16> = tr(is_id, "Windows Settings", "Pengaturan Windows")
+            .encode_utf16()
+            .collect();
+        let chevron_x = settings.right - 8.0 * scale;
+        let text_right = chevron_x - 8.0 * scale;
+        let text_min_left = settings.left + 23.0 * scale;
+        let text_max_width = (text_right - text_min_left).max(1.0);
+        let text_width = self
+            .measure_text_width_px(&label, &tf.home_question, text_max_width, settings.height())
+            .unwrap_or(text_max_width)
+            .min(text_max_width);
+        let text_left = text_right - text_width;
+        let y = settings.center().1;
+        let color = if hovered { fg } else { sec };
+        let opacity = (if hovered { 0.98 } else { 0.85 }) * content_alpha;
+        self.draw_qc_gear_icon(text_left - 10.0 * scale, y, scale * 0.9, color, opacity);
+        self.draw_qc_chevron(chevron_x, y, 2.7 * scale, true, color, opacity, scale);
+        self.set_raw_color(color[0], color[1], color[2], opacity);
+        let label_rect = PillRect {
+            left: text_left,
+            right: text_right,
+            ..settings
+        };
+        unsafe {
+            self.d2d_ctx.DrawText(
+                &label,
+                &tf.home_question,
+                &to_d2d_rect(label_rect),
+                &self.accent_brush,
+                text_opts,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
+    /// Reusable Full-Home-Swap sub-view renderer for Wi-Fi, Bluetooth, and Audio Output.
+    /// Occupies the entire area below the Notch tab bar while preserving the exact Home dimensions.
+    fn draw_home_subview_for(
+        &self,
+        subview: HomeSubView,
+        state: &NotchState,
+        cfg: &NotchConfig,
+        pill: PillRect,
+        scale: f32,
+        alpha: f32,
+    ) {
+        let Some(ref tf) = self.text_formats else {
+            return;
+        };
+        let layout = HomeSubViewLayout::compute(pill, scale);
+        let fg = self.palette.foreground;
+        let sec = self.palette.secondary;
+        let is_light = cfg.effective_theme() == NotchTheme::Light;
+        let is_id = cfg.is_indonesian();
+        let text_opts = D2D1_DRAW_TEXT_OPTIONS_CLIP;
+        let accent_rgb = cfg.lyco_palet.solid_rgb().unwrap_or([
+            0x38 as f32 / 255.0,
+            0xBD as f32 / 255.0,
+            0xF8 as f32 / 255.0,
+        ]);
+        let is_wifi = subview == HomeSubView::Wifi;
+        let is_audio = subview == HomeSubView::AudioOutput;
+        let radio_on = match subview {
+            HomeSubView::Wifi => state.qc.wifi_radio_on,
+            HomeSubView::Bluetooth => state.qc.bt_radio_on,
+            HomeSubView::AudioOutput => !state.qc.volume_muted,
+            HomeSubView::Root => true,
+        };
+
+        // ── 1. Header (1 Row): Back `‹` + Title (Left), Refresh + On/Off Switch (Right) ──
+        {
+            let back_hov = state.hovered_home_card == Some(HomeCardHit::SubViewBack);
+            if back_hov {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: to_d2d_rect(layout.back_rect),
+                    radiusX: 7.0 * scale,
+                    radiusY: 7.0 * scale,
+                };
+                self.set_raw_color(fg[0], fg[1], fg[2], 0.12 * alpha);
+                unsafe {
+                    self.d2d_ctx.FillRoundedRectangle(&rr, &self.accent_brush);
+                }
+            }
+            let (bcx, bcy) = layout.back_rect.center();
+            self.draw_qc_chevron(
+                bcx,
+                bcy,
+                4.2 * scale,
+                false,
+                fg,
+                (if back_hov { 0.98 } else { 0.80 }) * alpha,
+                scale,
+            );
+
+            let title_str = match subview {
+                HomeSubView::Wifi => "Wi-Fi",
+                HomeSubView::Bluetooth => "Bluetooth",
+                HomeSubView::AudioOutput => "Audio",
+                HomeSubView::Root => "",
+            };
+            let title_w: Vec<u16> = title_str.encode_utf16().collect();
+            self.set_raw_color(fg[0], fg[1], fg[2], 0.98 * alpha);
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &title_w,
+                    &tf.spotlight_title,
+                    &to_d2d_rect(layout.title_rect),
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+
+            if is_audio {
+                let button = layout.mixer_toggle_rect;
+                let hover = state.hovered_home_card == Some(HomeCardHit::AudioMixerToggle);
+                let color = if state.home_mixer_open {
+                    accent_rgb
+                } else {
+                    fg
+                };
+                if hover || state.home_mixer_open {
+                    let r = D2D1_ROUNDED_RECT {
+                        rect: to_d2d_rect(button),
+                        radiusX: 6.0 * scale,
+                        radiusY: 6.0 * scale,
+                    };
+                    self.set_raw_color(color[0], color[1], color[2], 0.16 * alpha);
+                    unsafe { self.d2d_ctx.FillRoundedRectangle(&r, &self.accent_brush) };
+                }
+                self.set_raw_color(
+                    color[0],
+                    color[1],
+                    color[2],
+                    (if hover { 1.0 } else { 0.83 }) * alpha,
+                );
+                let (cx, cy) = button.center();
+                for (dx, dy) in [(-4.0, 1.5), (0.0, -2.0), (4.0, 0.5)] {
+                    let x = cx + dx * scale;
+                    let y = cy + dy * scale;
+                    unsafe {
+                        self.d2d_ctx.DrawLine(
+                            Vector2 {
+                                x,
+                                y: cy - 5.0 * scale,
+                            },
+                            Vector2 {
+                                x,
+                                y: cy + 5.0 * scale,
+                            },
+                            &self.accent_brush,
+                            scale,
+                            self.round_stroke_style.as_ref(),
+                        );
+                        self.d2d_ctx.DrawLine(
+                            Vector2 {
+                                x: x - 1.5 * scale,
+                                y,
+                            },
+                            Vector2 {
+                                x: x + 1.5 * scale,
+                                y,
+                            },
+                            &self.accent_brush,
+                            1.5 * scale,
+                            self.round_stroke_style.as_ref(),
+                        );
+                    }
+                }
+            }
+
+            // Subtle refresh icon button
+            let ref_hov = state.hovered_home_card == Some(HomeCardHit::SubViewRefresh);
+            if ref_hov {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: to_d2d_rect(layout.refresh_rect),
+                    radiusX: 6.0 * scale,
+                    radiusY: 6.0 * scale,
+                };
+                self.set_raw_color(fg[0], fg[1], fg[2], 0.11 * alpha);
+                unsafe {
+                    self.d2d_ctx.FillRoundedRectangle(&rr, &self.accent_brush);
+                }
+            }
+            let (rcx, rcy) = layout.refresh_rect.center();
+            self.draw_qc_refresh_icon(
+                rcx,
+                rcy,
+                scale,
+                if state.qc.wifi_scanning && is_wifi {
+                    accent_rgb
+                } else {
+                    sec
+                },
+                (if ref_hov || (state.qc.wifi_scanning && is_wifi) {
+                    0.95
+                } else {
+                    0.65
+                }) * alpha,
+            );
+
+            // On/Off Toggle Switch
+            let tog_hov = state.hovered_home_card == Some(HomeCardHit::SubViewToggle);
+            let tr = layout.toggle_rect;
+            let track_rr = D2D1_ROUNDED_RECT {
+                rect: to_d2d_rect(tr),
+                radiusX: tr.height() * 0.5,
+                radiusY: tr.height() * 0.5,
+            };
+            if radio_on {
+                self.set_raw_color(
+                    accent_rgb[0],
+                    accent_rgb[1],
+                    accent_rgb[2],
+                    (if tog_hov { 0.96 } else { 0.84 }) * alpha,
+                );
+            } else {
+                self.set_raw_color(
+                    fg[0],
+                    fg[1],
+                    fg[2],
+                    (if tog_hov { 0.24 } else { 0.16 }) * alpha,
+                );
+            }
+            unsafe {
+                self.d2d_ctx.FillRoundedRectangle(&track_rr, &self.accent_brush);
+            }
+            let knob_r = tr.height() * 0.5 - 2.5 * scale;
+            let knob_cx = if radio_on {
+                tr.right - knob_r - 2.5 * scale
+            } else {
+                tr.left + knob_r + 2.5 * scale
+            };
+            let knob_cy = tr.center().1;
+            self.set_raw_color(1.0, 1.0, 1.0, 0.98 * alpha);
+            unsafe {
+                self.d2d_ctx.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 {
+                            x: knob_cx,
+                            y: knob_cy,
+                        },
+                        radiusX: knob_r,
+                        radiusY: knob_r,
+                    },
+                    &self.accent_brush,
+                );
+            }
+
+            // Header divider
+            self.set_raw_color(
+                self.palette.divider[0],
+                self.palette.divider[1],
+                self.palette.divider[2],
+                (if is_light { 0.10 } else { 0.08 }) * alpha,
+            );
+            unsafe {
+                self.d2d_ctx.DrawLine(
+                    Vector2 {
+                        x: layout.body_rect.left,
+                        y: layout.header_divider_y,
+                    },
+                    Vector2 {
+                        x: layout.body_rect.right,
+                        y: layout.header_divider_y,
+                    },
+                    &self.accent_brush,
+                    (1.0 * scale).max(1.0),
+                    None,
+                );
+            }
+        }
+
+        // ── 2. Scrollable Body (Clipped) ──
+        let (rows, max_scroll) = layout.compute_rows_for(state, subview);
+
+        unsafe {
+            self.d2d_ctx.PushAxisAlignedClip(
+                &to_d2d_rect(layout.body_rect),
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            );
+        }
+
+        if !radio_on && !is_audio {
+            let msg = if is_wifi {
+                tr(is_id, "Wi-Fi is turned off", "Wi-Fi dimatikan")
+            } else {
+                tr(is_id, "Bluetooth is turned off", "Bluetooth dimatikan")
+            };
+            let msg_w: Vec<u16> = msg.encode_utf16().collect();
+            self.set_raw_color(sec[0], sec[1], sec[2], 0.72 * alpha);
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &msg_w,
+                    &tf.lyric_status,
+                    &to_d2d_rect(layout.body_rect),
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        } else if is_wifi {
+            if state.qc.wifi_networks.is_empty() {
+                let msg = if state.qc.wifi_scanning {
+                    tr(is_id, "Scanning Wi-Fi networks...", "Memindai jaringan Wi-Fi...")
+                } else {
+                    tr(is_id, "No Wi-Fi networks found", "Tidak ada jaringan Wi-Fi")
+                };
+                let msg_w: Vec<u16> = msg.encode_utf16().collect();
+                self.set_raw_color(sec[0], sec[1], sec[2], 0.72 * alpha);
                 unsafe {
                     self.d2d_ctx.DrawText(
-                        &shortcut_w,
+                        &msg_w,
+                        &tf.lyric_status,
+                        &to_d2d_rect(layout.body_rect),
+                        &self.accent_brush,
+                        text_opts,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            } else {
+                for idx in state.home_row_paint_order(subview, rows.len()) {
+                    let (net, r) = (&state.qc.wifi_networks[idx], &rows[idx]);
+                    if r.row_rect.bottom < layout.body_rect.top
+                        || r.row_rect.top > layout.body_rect.bottom
+                    {
+                        continue;
+                    }
+                    let expanded = r.password_input_rect.is_some();
+                    let row_hov = matches!(
+                        state.hovered_home_card,
+                        Some(HomeCardHit::WifiRow(i)) if i == idx
+                    );
+                    let row_rr = D2D1_ROUNDED_RECT {
+                        rect: to_d2d_rect(r.row_rect),
+                        radiusX: 8.0 * scale,
+                        radiusY: 8.0 * scale,
+                    };
+                    if net.connected {
+                        self.set_raw_color(
+                            accent_rgb[0],
+                            accent_rgb[1],
+                            accent_rgb[2],
+                            (if row_hov { 0.22 } else { 0.16 }) * alpha,
+                        );
+                        unsafe {
+                            self.d2d_ctx.FillRoundedRectangle(&row_rr, &self.accent_brush);
+                        }
+                    } else if expanded || row_hov {
+                        self.set_raw_color(
+                            fg[0],
+                            fg[1],
+                            fg[2],
+                            (if expanded { 0.095 } else { 0.075 }) * alpha,
+                        );
+                        unsafe {
+                            self.d2d_ctx.FillRoundedRectangle(&row_rr, &self.accent_brush);
+                        }
+                    }
+
+                    // Wi-Fi signal icon (+ tiny lock badge when secured)
+                    let icx = r.main_rect.left + 16.0 * scale;
+                    let icy = r.main_rect.center().1 + 1.0 * scale;
+                    self.draw_qc_wifi_icon(
+                        icx,
+                        icy,
+                        scale,
+                        true,
+                        net.signal_quality,
+                        if net.connected { accent_rgb } else { fg },
+                        (if net.connected { 0.98 } else { 0.80 }) * alpha,
+                    );
+                    if net.secured {
+                        self.draw_qc_lock_icon(
+                            icx + 7.5 * scale,
+                            icy + 3.5 * scale,
+                            scale * 0.85,
+                            sec,
+                            0.78 * alpha,
+                        );
+                    }
+
+                    let text_left = r.main_rect.left + 34.0 * scale;
+                    let text_right = r
+                        .action_rect
+                        .map(|a| a.left - 6.0 * scale)
+                        .or_else(|| r.info_rect.map(|ir| ir.left - 6.0 * scale))
+                        .unwrap_or(r.main_rect.right - 10.0 * scale)
+                        .max(text_left + 20.0 * scale);
+                    let mid_y = r.main_rect.center().1;
+                    let name_rc = PillRect {
+                        left: text_left,
+                        top: r.main_rect.top + 3.0 * scale,
+                        right: text_right,
+                        bottom: mid_y + 1.0 * scale,
+                    };
+                    let sub_rc = PillRect {
+                        left: text_left,
+                        top: mid_y - 1.0 * scale,
+                        right: text_right,
+                        bottom: r.main_rect.bottom - 3.0 * scale,
+                    };
+
+                    let ssid_w: Vec<u16> = net.ssid.encode_utf16().collect();
+                    self.set_raw_color(fg[0], fg[1], fg[2], 0.96 * alpha);
+                    unsafe {
+                        self.d2d_ctx.DrawText(
+                            &ssid_w,
+                            &tf.home_question,
+                            &to_d2d_rect(name_rc),
+                            &self.accent_brush,
+                            text_opts,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+
+                    let is_connecting = state
+                        .qc
+                        .wifi_connecting_ssid
+                        .as_deref()
+                        .is_some_and(|s| s == net.ssid);
+                    let err_msg = state
+                        .qc
+                        .wifi_error
+                        .as_ref()
+                        .and_then(|(s, m)| (s == &net.ssid).then_some(m.as_str()));
+                    let (sub_str, sub_col) = if let Some(err) = err_msg {
+                        (err.to_owned(), COLOR_CRITICAL_RED_RGB)
+                    } else if is_connecting {
+                        (tr(is_id, "Connecting...", "Menghubungkan...").to_owned(), accent_rgb)
+                    } else if net.connected {
+                        (tr(is_id, "Connected", "Terhubung").to_owned(), accent_rgb)
+                    } else if net.secured {
+                        if net.has_profile {
+                            (tr(is_id, "Saved • Secured", "Tersimpan • Aman").to_owned(), sec)
+                        } else {
+                            (tr(is_id, "Secured", "Terproteksi").to_owned(), sec)
+                        }
+                    } else {
+                        (tr(is_id, "Open", "Terbuka").to_owned(), sec)
+                    };
+                    let sub_w: Vec<u16> = sub_str.encode_utf16().collect();
+                    self.set_raw_color(sub_col[0], sub_col[1], sub_col[2], 0.86 * alpha);
+                    unsafe {
+                        self.d2d_ctx.DrawText(
+                            &sub_w,
+                            &tf.home_card_badge,
+                            &to_d2d_rect(sub_rc),
+                            &self.accent_brush,
+                            text_opts,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+
+                    // Connected row `Disconnect` button
+                    if let Some(act_rc) = r.action_rect {
+                        let disc_hov = matches!(
+                            state.hovered_home_card,
+                            Some(HomeCardHit::WifiDisconnect(i)) if i == idx
+                        );
+                        let act_rr = D2D1_ROUNDED_RECT {
+                            rect: to_d2d_rect(act_rc),
+                            radiusX: 6.0 * scale,
+                            radiusY: 6.0 * scale,
+                        };
+                        self.set_raw_color(
+                            fg[0],
+                            fg[1],
+                            fg[2],
+                            (if disc_hov { 0.22 } else { 0.12 }) * alpha,
+                        );
+                        unsafe {
+                            self.d2d_ctx.FillRoundedRectangle(&act_rr, &self.accent_brush);
+                        }
+                        let disc_w: Vec<u16> = tr(is_id, "Disconnect", "Putuskan")
+                            .encode_utf16()
+                            .collect();
+                        self.set_raw_color(fg[0], fg[1], fg[2], 0.94 * alpha);
+                        unsafe {
+                            self.d2d_ctx.DrawText(
+                                &disc_w,
+                                &tf.spotlight_badge,
+                                &to_d2d_rect(act_rc),
+                                &self.accent_brush,
+                                text_opts,
+                                DWRITE_MEASURING_MODE_NATURAL,
+                            );
+                        }
+                    }
+
+                    // Info `(i)` button on right side of every Wi-Fi row
+                    if let Some(info_rc) = r.info_rect {
+                        let info_hov = matches!(
+                            state.hovered_home_card,
+                            Some(HomeCardHit::WifiInfo(i)) if i == idx
+                        );
+                        let menu_open_here = state
+                            .wifi_context_menu
+                            .as_ref()
+                            .is_some_and(|m| m.ssid == net.ssid);
+                        if info_hov || menu_open_here {
+                            let ir = D2D1_ROUNDED_RECT {
+                                rect: to_d2d_rect(info_rc),
+                                radiusX: info_rc.height() * 0.5,
+                                radiusY: info_rc.height() * 0.5,
+                            };
+                            self.set_raw_color(fg[0], fg[1], fg[2], 0.14 * alpha);
+                            unsafe {
+                                self.d2d_ctx.FillRoundedRectangle(&ir, &self.accent_brush);
+                            }
+                        }
+                        let (ix, iy) = info_rc.center();
+                        self.draw_qc_info_icon(
+                            ix,
+                            iy,
+                            scale,
+                            if info_hov || menu_open_here { accent_rgb } else { sec },
+                            (if info_hov || menu_open_here { 0.98 } else { 0.64 }) * alpha,
+                        );
+                    }
+
+                    // Inline Password Input + Eye Toggle + Connect Button (when expanded)
+                    if let (Some(inp_rc), Some(rev_rc), Some(conn_rc)) = (
+                        r.password_input_rect,
+                        r.password_reveal_rect,
+                        r.password_connect_rect,
+                    ) {
+                        let inp_rr = D2D1_ROUNDED_RECT {
+                            rect: to_d2d_rect(inp_rc),
+                            radiusX: 6.0 * scale,
+                            radiusY: 6.0 * scale,
+                        };
+                        self.set_raw_color(
+                            if is_light { 1.0 } else { 0.0 },
+                            if is_light { 1.0 } else { 0.0 },
+                            if is_light { 1.0 } else { 0.0 },
+                            (if is_light { 0.65 } else { 0.34 }) * alpha,
+                        );
+                        unsafe {
+                            self.d2d_ctx.FillRoundedRectangle(&inp_rr, &self.accent_brush);
+                        }
+                        if state.wifi_password_focused {
+                            self.set_raw_color(
+                                accent_rgb[0],
+                                accent_rgb[1],
+                                accent_rgb[2],
+                                0.85 * alpha,
+                            );
+                        } else {
+                            self.set_raw_color(
+                                self.palette.divider[0],
+                                self.palette.divider[1],
+                                self.palette.divider[2],
+                                0.18 * alpha,
+                            );
+                        }
+                        unsafe {
+                            self.d2d_ctx.DrawRoundedRectangle(
+                                &inp_rr,
+                                &self.accent_brush,
+                                (1.2 * scale).max(1.0),
+                                None,
+                            );
+                        }
+
+                        // Masked / plaintext password text + blinking caret
+                        let txt_rc = PillRect {
+                            left: inp_rc.left + 8.0 * scale,
+                            top: inp_rc.top,
+                            right: (rev_rc.left - 4.0 * scale).max(inp_rc.left + 16.0 * scale),
+                            bottom: inp_rc.bottom,
+                        };
+                        let display_text = if state.wifi_password_input.is_empty() {
+                            None
+                        } else if state.wifi_password_revealed {
+                            Some(state.wifi_password_input.clone())
+                        } else {
+                            Some(
+                                "\u{2022}"
+                                    .repeat(state.wifi_password_input.chars().count()),
+                            )
+                        };
+                        if let Some(ref shown) = display_text {
+                            let shown_w: Vec<u16> = shown.encode_utf16().collect();
+                            self.set_raw_color(fg[0], fg[1], fg[2], 0.96 * alpha);
+                            unsafe {
+                                self.d2d_ctx.DrawText(
+                                    &shown_w,
+                                    &tf.home_question,
+                                    &to_d2d_rect(txt_rc),
+                                    &self.accent_brush,
+                                    text_opts,
+                                    DWRITE_MEASURING_MODE_NATURAL,
+                                );
+                            }
+                            if state.wifi_password_focused && state.wifi_password_caret_visible {
+                                let text_w = self
+                                    .measure_text_width_px(
+                                        &shown_w,
+                                        &tf.home_question,
+                                        txt_rc.width(),
+                                        txt_rc.height(),
+                                    )
+                                    .unwrap_or(0.0);
+                                let cx = (txt_rc.left + text_w + 1.5 * scale)
+                                    .min(txt_rc.right - 1.0 * scale);
+                                self.set_raw_color(accent_rgb[0], accent_rgb[1], accent_rgb[2], 0.95 * alpha);
+                                unsafe {
+                                    self.d2d_ctx.DrawLine(
+                                        Vector2 {
+                                            x: cx,
+                                            y: inp_rc.top + 6.0 * scale,
+                                        },
+                                        Vector2 {
+                                            x: cx,
+                                            y: inp_rc.bottom - 6.0 * scale,
+                                        },
+                                        &self.accent_brush,
+                                        (1.4 * scale).max(1.0),
+                                        None,
+                                    );
+                                }
+                            }
+                        } else {
+                            let ph_w: Vec<u16> =
+                                tr(is_id, "Enter password...", "Masukkan kata sandi...")
+                                    .encode_utf16()
+                                    .collect();
+                            self.set_raw_color(sec[0], sec[1], sec[2], 0.56 * alpha);
+                            unsafe {
+                                self.d2d_ctx.DrawText(
+                                    &ph_w,
+                                    &tf.home_card_badge,
+                                    &to_d2d_rect(txt_rc),
+                                    &self.accent_brush,
+                                    text_opts,
+                                    DWRITE_MEASURING_MODE_NATURAL,
+                                );
+                            }
+                            if state.wifi_password_focused && state.wifi_password_caret_visible {
+                                let cx = txt_rc.left + 1.0 * scale;
+                                self.set_raw_color(accent_rgb[0], accent_rgb[1], accent_rgb[2], 0.95 * alpha);
+                                unsafe {
+                                    self.d2d_ctx.DrawLine(
+                                        Vector2 {
+                                            x: cx,
+                                            y: inp_rc.top + 6.0 * scale,
+                                        },
+                                        Vector2 {
+                                            x: cx,
+                                            y: inp_rc.bottom - 6.0 * scale,
+                                        },
+                                        &self.accent_brush,
+                                        (1.4 * scale).max(1.0),
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+
+                        // Reveal eye icon
+                        let rev_hov =
+                            state.hovered_home_card == Some(HomeCardHit::WifiPasswordReveal);
+                        let (ecx, ecy) = rev_rc.center();
+                        self.draw_qc_eye_icon(
+                            ecx,
+                            ecy,
+                            scale,
+                            state.wifi_password_revealed,
+                            if rev_hov { fg } else { sec },
+                            (if rev_hov { 0.95 } else { 0.68 }) * alpha,
+                        );
+
+                        // Connect button
+                        let conn_hov =
+                            state.hovered_home_card == Some(HomeCardHit::WifiPasswordConnect);
+                        let can_connect = !state.wifi_password_input.is_empty();
+                        let conn_rr = D2D1_ROUNDED_RECT {
+                            rect: to_d2d_rect(conn_rc),
+                            radiusX: 6.0 * scale,
+                            radiusY: 6.0 * scale,
+                        };
+                        if can_connect {
+                            self.set_raw_color(
+                                accent_rgb[0],
+                                accent_rgb[1],
+                                accent_rgb[2],
+                                (if conn_hov { 0.98 } else { 0.84 }) * alpha,
+                            );
+                        } else {
+                            self.set_raw_color(fg[0], fg[1], fg[2], 0.12 * alpha);
+                        }
+                        unsafe {
+                            self.d2d_ctx.FillRoundedRectangle(&conn_rr, &self.accent_brush);
+                        }
+                        let conn_w: Vec<u16> = tr(is_id, "Connect", "Sambung")
+                            .encode_utf16()
+                            .collect();
+                        if can_connect {
+                            self.set_raw_color(0.06, 0.08, 0.10, 0.96 * alpha);
+                        } else {
+                            self.set_raw_color(sec[0], sec[1], sec[2], 0.56 * alpha);
+                        }
+                        unsafe {
+                            self.d2d_ctx.DrawText(
+                                &conn_w,
+                                &tf.spotlight_badge,
+                                &to_d2d_rect(conn_rc),
+                                &self.accent_brush,
+                                text_opts,
+                                DWRITE_MEASURING_MODE_NATURAL,
+                            );
+                        }
+                    }
+                }
+            }
+        } else if subview == HomeSubView::Bluetooth {
+            // Bluetooth paired devices list
+            if state.qc.bt_devices.is_empty() {
+                let msg = tr(
+                    is_id,
+                    "No paired Bluetooth devices",
+                    "Belum ada perangkat Bluetooth terpasang",
+                );
+                let msg_w: Vec<u16> = msg.encode_utf16().collect();
+                self.set_raw_color(sec[0], sec[1], sec[2], 0.72 * alpha);
+                unsafe {
+                    self.d2d_ctx.DrawText(
+                        &msg_w,
+                        &tf.lyric_status,
+                        &to_d2d_rect(layout.body_rect),
+                        &self.accent_brush,
+                        text_opts,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            } else {
+                let bt_tint = [0x3B as f32 / 255.0, 0x82 as f32 / 255.0, 0xF6 as f32 / 255.0];
+                for idx in state.home_row_paint_order(subview, rows.len()) {
+                    let (dev, r) = (&state.qc.bt_devices[idx], &rows[idx]);
+                    if r.row_rect.bottom < layout.body_rect.top
+                        || r.row_rect.top > layout.body_rect.bottom
+                    {
+                        continue;
+                    }
+                    let row_hov = matches!(
+                        state.hovered_home_card,
+                        Some(HomeCardHit::BluetoothRow(i)) if i == idx
+                    );
+                    let row_rr = D2D1_ROUNDED_RECT {
+                        rect: to_d2d_rect(r.row_rect),
+                        radiusX: 8.0 * scale,
+                        radiusY: 8.0 * scale,
+                    };
+                    if dev.connected {
+                        self.set_raw_color(
+                            bt_tint[0],
+                            bt_tint[1],
+                            bt_tint[2],
+                            (if row_hov { 0.24 } else { 0.16 }) * alpha,
+                        );
+                        unsafe {
+                            self.d2d_ctx.FillRoundedRectangle(&row_rr, &self.accent_brush);
+                        }
+                    } else if row_hov {
+                        self.set_raw_color(fg[0], fg[1], fg[2], 0.08 * alpha);
+                        unsafe {
+                            self.d2d_ctx.FillRoundedRectangle(&row_rr, &self.accent_brush);
+                        }
+                    }
+
+                    let icx = r.main_rect.left + 16.0 * scale;
+                    let icy = r.main_rect.center().1;
+                    self.draw_qc_bt_icon(
+                        icx,
+                        icy,
+                        scale,
+                        if dev.connected { bt_tint } else { sec },
+                        (if dev.connected { 0.98 } else { 0.72 }) * alpha,
+                    );
+
+                    let badge_w = 72.0 * scale;
+                    let text_left = r.main_rect.left + 32.0 * scale;
+                    let text_right = (r.main_rect.right - badge_w - 10.0 * scale).max(text_left + 20.0 * scale);
+                    let mid_y = r.main_rect.center().1;
+                    let name_rc = PillRect {
+                        left: text_left,
+                        top: r.main_rect.top + 3.0 * scale,
+                        right: text_right,
+                        bottom: mid_y + 1.0 * scale,
+                    };
+                    let sub_rc = PillRect {
+                        left: text_left,
+                        top: mid_y - 1.0 * scale,
+                        right: text_right,
+                        bottom: r.main_rect.bottom - 3.0 * scale,
+                    };
+                    let name_w: Vec<u16> = dev.name.encode_utf16().collect();
+                    self.set_raw_color(fg[0], fg[1], fg[2], 0.96 * alpha);
+                    unsafe {
+                        self.d2d_ctx.DrawText(
+                            &name_w,
+                            &tf.home_question,
+                            &to_d2d_rect(name_rc),
+                            &self.accent_brush,
+                            text_opts,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+
+                    let is_busy = state.qc.bt_busy_addr == Some(dev.address);
+                    let (sub_str, sub_col) = if is_busy {
+                        (tr(is_id, "Updating...", "Memproses...").to_owned(), bt_tint)
+                    } else if dev.connected {
+                        (tr(is_id, "Connected", "Terhubung").to_owned(), bt_tint)
+                    } else {
+                        (tr(is_id, "Paired", "Terpasang").to_owned(), sec)
+                    };
+                    let sub_w: Vec<u16> = sub_str.encode_utf16().collect();
+                    self.set_raw_color(sub_col[0], sub_col[1], sub_col[2], 0.84 * alpha);
+                    unsafe {
+                        self.d2d_ctx.DrawText(
+                            &sub_w,
+                            &tf.home_card_badge,
+                            &to_d2d_rect(sub_rc),
+                            &self.accent_brush,
+                            text_opts,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+
+                    // Right action pill (`Disconnect` / `Connect`)
+                    let act_h = 22.0 * scale;
+                    let act_rc = PillRect {
+                        left: r.main_rect.right - 8.0 * scale - badge_w,
+                        top: mid_y - act_h * 0.5,
+                        right: r.main_rect.right - 8.0 * scale,
+                        bottom: mid_y + act_h * 0.5,
+                    };
+                    let act_rr = D2D1_ROUNDED_RECT {
+                        rect: to_d2d_rect(act_rc),
+                        radiusX: 6.0 * scale,
+                        radiusY: 6.0 * scale,
+                    };
+                    self.set_raw_color(
+                        fg[0],
+                        fg[1],
+                        fg[2],
+                        (if row_hov { 0.16 } else { 0.09 }) * alpha,
+                    );
+                    unsafe {
+                        self.d2d_ctx.FillRoundedRectangle(&act_rr, &self.accent_brush);
+                    }
+                    let act_label = if dev.connected {
+                        tr(is_id, "Disconnect", "Putuskan")
+                    } else {
+                        tr(is_id, "Connect", "Sambung")
+                    };
+                    let act_w: Vec<u16> = act_label.encode_utf16().collect();
+                    self.set_raw_color(fg[0], fg[1], fg[2], 0.90 * alpha);
+                    unsafe {
+                        self.d2d_ctx.DrawText(
+                            &act_w,
+                            &tf.spotlight_badge,
+                            &to_d2d_rect(act_rc),
+                            &self.accent_brush,
+                            text_opts,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+                }
+            }
+        } else if is_audio {
+            let (outputs, mixer) = layout.audio_columns(state);
+            for (body, is_mixer) in [(Some(outputs), false), (mixer, true)] {
+                let Some(body) = body else { continue };
+                unsafe {
+                    self.d2d_ctx
+                        .PushAxisAlignedClip(&to_d2d_rect(body), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                }
+                let (audio_rows, max_scroll) = layout.audio_rows(state, is_mixer);
+                let scroll = if is_mixer {
+                    state.home_mixer_scroll_px
+                } else {
+                    state.home_subview_scroll_px
+                };
+                let pane_alpha = if is_mixer {
+                    alpha * state.home_mixer_progress()
+                } else {
+                    alpha
+                };
+                let (heading, items) = audio_rows.split_at(1);
+                self.draw_home_audio_row(state, cfg, heading[0], scale, pane_alpha, accent_rgb);
+                let view = if is_mixer { HomeSubView::Root } else { subview };
+                for idx in state.home_row_paint_order(view, items.len()) {
+                    let row = items[idx];
+                    if row.rect.bottom > body.top && row.rect.top < body.bottom {
+                        self.draw_home_audio_row(state, cfg, row, scale, pane_alpha, accent_rgb);
+                    }
+                }
+                self.draw_home_list_scrollbar(body, max_scroll, scroll, scale, pane_alpha);
+                unsafe { self.d2d_ctx.PopAxisAlignedClip() };
+            }
+            if let Some(mixer) = mixer {
+                let x = (outputs.right + mixer.left) * 0.5;
+                self.set_raw_color(
+                    fg[0],
+                    fg[1],
+                    fg[2],
+                    0.12 * alpha * state.home_mixer_progress(),
+                );
+                unsafe {
+                    self.d2d_ctx.DrawLine(
+                        Vector2 { x, y: outputs.top },
+                        Vector2 {
+                            x,
+                            y: outputs.bottom,
+                        },
+                        &self.accent_brush,
+                        scale,
+                        None,
+                    );
+                }
+            }
+        }
+
+        if !is_audio {
+            self.draw_home_list_scrollbar(
+                layout.body_rect,
+                max_scroll,
+                state.home_subview_scroll_px,
+                scale,
+                alpha,
+            );
+        }
+
+        unsafe {
+            self.d2d_ctx.PopAxisAlignedClip();
+        }
+
+        // Floating Wi-Fi Info / Context Menu popover (`Forget` & `Properties`)
+        if is_wifi && subview == state.home_subview {
+            if let Some(ref menu) = state.wifi_context_menu {
+                let m = layout.wifi_context_menu_rects(menu);
+                let menu_rr = D2D1_ROUNDED_RECT {
+                    rect: to_d2d_rect(m.menu_rect),
+                    radiusX: 9.0 * scale,
+                    radiusY: 9.0 * scale,
+                };
+                if is_light {
+                    self.set_raw_color(0.98, 0.98, 0.99, 0.98 * alpha);
+                } else {
+                    self.set_raw_color(0.11, 0.12, 0.15, 0.98 * alpha);
+                }
+                unsafe {
+                    self.d2d_ctx.FillRoundedRectangle(&menu_rr, &self.accent_brush);
+                }
+                self.set_raw_color(
+                    self.palette.divider[0],
+                    self.palette.divider[1],
+                    self.palette.divider[2],
+                    (if is_light { 0.16 } else { 0.18 }) * alpha,
+                );
+                unsafe {
+                    self.d2d_ctx.DrawRoundedRectangle(
+                        &menu_rr,
+                        &self.accent_brush,
+                        (1.0 * scale).max(1.0),
+                        None,
+                    );
+                }
+
+                let ssid_w: Vec<u16> = menu.ssid.encode_utf16().collect();
+                self.set_raw_color(fg[0], fg[1], fg[2], 0.98 * alpha);
+                unsafe {
+                    self.d2d_ctx.DrawText(
+                        &ssid_w,
+                        &tf.home_question,
+                        &to_d2d_rect(m.header_rect),
+                        &self.accent_brush,
+                        text_opts,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+
+                let sec_label = if !menu.secured {
+                    "Open"
+                } else if menu.is_wpa3 {
+                    "WPA3"
+                } else {
+                    "WPA2"
+                };
+                let det_str = format!("{}% \u{2022} {sec_label}", menu.signal_quality);
+                let det_w: Vec<u16> = det_str.encode_utf16().collect();
+                self.set_raw_color(sec[0], sec[1], sec[2], 0.78 * alpha);
+                unsafe {
+                    self.d2d_ctx.DrawText(
+                        &det_w,
                         &tf.home_card_badge,
-                        &shortcut_rect,
+                        &to_d2d_rect(m.detail_rect),
+                        &self.accent_brush,
+                        text_opts,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+
+                if let Some(forget_rc) = m.forget_rect {
+                    let f_hov = state.hovered_home_card == Some(HomeCardHit::WifiContextForget);
+                    let f_rr = D2D1_ROUNDED_RECT {
+                        rect: to_d2d_rect(forget_rc),
+                        radiusX: 6.0 * scale,
+                        radiusY: 6.0 * scale,
+                    };
+                    self.set_raw_color(
+                        COLOR_CRITICAL_RED_RGB[0],
+                        COLOR_CRITICAL_RED_RGB[1],
+                        COLOR_CRITICAL_RED_RGB[2],
+                        (if f_hov { 0.24 } else { 0.10 }) * alpha,
+                    );
+                    unsafe {
+                        self.d2d_ctx.FillRoundedRectangle(&f_rr, &self.accent_brush);
+                    }
+                    let f_txt = PillRect {
+                        left: forget_rc.left + 8.0 * scale,
+                        ..forget_rc
+                    };
+                    let f_w: Vec<u16> = tr(is_id, "Forget network", "Lupakan jaringan")
+                        .encode_utf16()
+                        .collect();
+                    self.set_raw_color(
+                        COLOR_CRITICAL_RED_RGB[0],
+                        COLOR_CRITICAL_RED_RGB[1],
+                        COLOR_CRITICAL_RED_RGB[2],
+                        0.96 * alpha,
+                    );
+                    unsafe {
+                        self.d2d_ctx.DrawText(
+                            &f_w,
+                            &tf.home_question,
+                            &to_d2d_rect(f_txt),
+                            &self.accent_brush,
+                            text_opts,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+                }
+
+                let p_hov = state.hovered_home_card == Some(HomeCardHit::WifiContextProperties);
+                let p_rr = D2D1_ROUNDED_RECT {
+                    rect: to_d2d_rect(m.properties_rect),
+                    radiusX: 6.0 * scale,
+                    radiusY: 6.0 * scale,
+                };
+                self.set_raw_color(
+                    fg[0],
+                    fg[1],
+                    fg[2],
+                    (if p_hov { 0.14 } else { 0.06 }) * alpha,
+                );
+                unsafe {
+                    self.d2d_ctx.FillRoundedRectangle(&p_rr, &self.accent_brush);
+                }
+                let p_txt = PillRect {
+                    left: m.properties_rect.left + 8.0 * scale,
+                    ..m.properties_rect
+                };
+                let p_w: Vec<u16> = tr(is_id, "Properties \u{203A}", "Properti \u{203A}")
+                    .encode_utf16()
+                    .collect();
+                self.set_raw_color(fg[0], fg[1], fg[2], 0.94 * alpha);
+                unsafe {
+                    self.d2d_ctx.DrawText(
+                        &p_w,
+                        &tf.home_question,
+                        &to_d2d_rect(p_txt),
                         &self.accent_brush,
                         text_opts,
                         DWRITE_MEASURING_MODE_NATURAL,
@@ -4815,9 +6981,1060 @@ impl NotchRenderer {
                 }
             }
         }
+
+        // ── 3. Footer (1 Thin Row): `Open Network / Bluetooth / Sound Settings ›` ──
+        let footer_hov = state.hovered_home_card == Some(HomeCardHit::SubViewFooterSettings);
+        let footer_text = match subview {
+            HomeSubView::Wifi => tr(
+                is_id,
+                "Open Network Settings \u{203A}",
+                "Buka Pengaturan Jaringan \u{203A}",
+            ),
+            HomeSubView::Bluetooth => tr(
+                is_id,
+                "Open Bluetooth Settings \u{203A}",
+                "Buka Pengaturan Bluetooth \u{203A}",
+            ),
+            HomeSubView::AudioOutput => tr(
+                is_id,
+                "Open Sound Settings \u{203A}",
+                "Buka Pengaturan Suara \u{203A}",
+            ),
+            HomeSubView::Root => "",
+        };
+        let footer_w: Vec<u16> = footer_text.encode_utf16().collect();
+        self.set_raw_color(
+            if footer_hov { accent_rgb[0] } else { sec[0] },
+            if footer_hov { accent_rgb[1] } else { sec[1] },
+            if footer_hov { accent_rgb[2] } else { sec[2] },
+            (if footer_hov { 0.98 } else { 0.74 }) * alpha,
+        );
+        unsafe {
+            self.d2d_ctx.DrawText(
+                &footer_w,
+                &tf.home_card_badge,
+                &to_d2d_rect(layout.footer_link_rect),
+                &self.accent_brush,
+                text_opts,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
+    // ── Quick Control Vector Icons & Slider Track Helpers ─────────────────────
+
+    fn draw_home_list_scrollbar(
+        &self,
+        body: PillRect,
+        max_scroll: f32,
+        scroll: f32,
+        scale: f32,
+        alpha: f32,
+    ) {
+        if max_scroll <= 1.0 {
+            return;
+        }
+        let height = body.height();
+        let thumb_height = (height * height / (height + max_scroll))
+            .clamp(0.0, height)
+            .max((18.0 * scale).min(height));
+        let y = body.top + (height - thumb_height) * (scroll / max_scroll).clamp(0.0, 1.0);
+        let bar_width = 2.6 * scale;
+        let rect = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: body.right - bar_width,
+                right: body.right,
+                top: y,
+                bottom: y + thumb_height,
+            },
+            radiusX: bar_width * 0.5,
+            radiusY: bar_width * 0.5,
+        };
+        let fg = self.palette.foreground;
+        self.set_raw_color(fg[0], fg[1], fg[2], 0.24 * alpha);
+        unsafe { self.d2d_ctx.FillRoundedRectangle(&rect, &self.accent_brush) };
+    }
+
+    fn draw_home_audio_row(
+        &self,
+        state: &NotchState,
+        cfg: &NotchConfig,
+        row: HomeAudioRow,
+        scale: f32,
+        alpha: f32,
+        accent: [f32; 3],
+    ) {
+        let Some(tf) = &self.text_formats else { return };
+        let is_id = cfg.is_indonesian();
+        let is_light = cfg.effective_theme() == NotchTheme::Light;
+        let fg = self.palette.foreground;
+        let secondary = self.palette.secondary;
+        let r = row.rect;
+        let cy = r.center().1;
+        let text =
+            |label: &str, format: &IDWriteTextFormat, rect: PillRect, rgb: [f32; 3], opacity| {
+                let label: Vec<u16> = label.encode_utf16().collect();
+                self.set_raw_color(rgb[0], rgb[1], rgb[2], alpha * opacity);
+                unsafe {
+                    self.d2d_ctx.DrawText(
+                        &label,
+                        format,
+                        &to_d2d_rect(rect),
+                        &self.accent_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            };
+        let fill = |rect: PillRect, rgb: [f32; 3], opacity| {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: to_d2d_rect(rect),
+                radiusX: 7.0 * scale,
+                radiusY: 7.0 * scale,
+            };
+            self.set_raw_color(rgb[0], rgb[1], rgb[2], opacity * alpha);
+            unsafe { self.d2d_ctx.FillRoundedRectangle(&rr, &self.accent_brush) };
+        };
+        match row.kind {
+            HomeAudioRowKind::Outputs => {
+                text(
+                    tr(is_id, "Output Devices", "Perangkat Output"),
+                    &tf.home_question,
+                    r,
+                    fg,
+                    0.94,
+                );
+                if state.qc.audio_switch_failed {
+                    let status = PillRect {
+                        left: r.right - 160.0 * scale,
+                        ..r
+                    };
+                    text(
+                        tr(is_id, "Could not switch output", "Gagal mengganti output"),
+                        &tf.home_card_badge,
+                        status,
+                        COLOR_CRITICAL_RED_RGB,
+                        0.95,
+                    );
+                }
+            }
+            HomeAudioRowKind::Mixer => {
+                text(
+                    tr(is_id, "App Mixer", "Mixer Aplikasi"),
+                    &tf.home_question,
+                    r,
+                    fg,
+                    0.94,
+                );
+            }
+            HomeAudioRowKind::NoOutputs | HomeAudioRowKind::NoSessions => {
+                let label = match row.kind {
+                    HomeAudioRowKind::NoOutputs => {
+                        tr(is_id, "No output devices", "Tidak ada perangkat output")
+                    }
+                    _ => tr(
+                        is_id,
+                        "No open audio sessions",
+                        "Tidak ada sesi audio terbuka",
+                    ),
+                };
+                text(label, &tf.home_card_badge, r, secondary, 0.85);
+            }
+            HomeAudioRowKind::Output(idx) => {
+                let device = &state.qc.audio_devices[idx];
+                let hover = state.hovered_home_card == Some(HomeCardHit::AudioOutputRow(idx));
+                if device.is_default {
+                    fill(r, accent, if hover { 0.23 } else { 0.15 });
+                } else if hover {
+                    fill(r, fg, 0.08);
+                }
+                self.draw_qc_volume_icon(
+                    r.left + 16.0 * scale,
+                    cy,
+                    scale,
+                    device.is_default && state.qc.volume_muted,
+                    if device.is_default {
+                        state.qc.volume_percent
+                    } else {
+                        70
+                    },
+                    if device.is_default { accent } else { secondary },
+                    0.86 * alpha,
+                );
+                let name = PillRect {
+                    left: r.left + 32.0 * scale,
+                    right: r.right - 73.0 * scale,
+                    ..r
+                };
+                text(&device.name, &tf.home_question, name, fg, 0.94);
+                let busy = state.qc.audio_busy_id.as_deref() == Some(device.id.as_str());
+                let label = if busy {
+                    tr(is_id, "Switching...", "Mengganti...")
+                } else if device.is_default {
+                    tr(is_id, "Default", "Bawaan")
+                } else {
+                    tr(is_id, "Select", "Pilih")
+                };
+                let badge = PillRect {
+                    left: name.right,
+                    ..r
+                };
+                text(
+                    label,
+                    &tf.spotlight_badge,
+                    badge,
+                    if busy || device.is_default {
+                        accent
+                    } else {
+                        secondary
+                    },
+                    0.96,
+                );
+            }
+            HomeAudioRowKind::Session(idx) => {
+                let session = &state.qc.audio_sessions[idx];
+                let (mute, _, track) = row.mixer_controls(scale);
+                let mute_hover = state.hovered_home_card == Some(HomeCardHit::AudioAppMute(idx));
+                let slider_hover = state.hovered_home_card
+                    == Some(HomeCardHit::AudioAppVolume(idx))
+                    || state.home_audio_drag.as_ref() == Some(&session.key);
+                if mute_hover || slider_hover {
+                    fill(r, fg, 0.05);
+                }
+                if mute_hover || session.muted {
+                    fill(mute, fg, if mute_hover { 0.14 } else { 0.08 });
+                }
+                self.draw_qc_slider_track(
+                    track,
+                    f32::from(session.percent) / 100.0,
+                    slider_hover,
+                    if session.muted { secondary } else { accent },
+                    is_light,
+                    5.0 * scale,
+                    alpha,
+                );
+
+                let (mx, _) = mute.center();
+                let icon = PillRect {
+                    left: mx - 7.5 * scale,
+                    right: mx + 7.5 * scale,
+                    top: cy - 7.5 * scale,
+                    bottom: cy + 7.5 * scale,
+                };
+                let bitmap = session
+                    .exe_path
+                    .as_ref()
+                    .and_then(|path| self.activity_icons.get(path))
+                    .and_then(Option::as_ref);
+                if let Some(bitmap) = bitmap {
+                    unsafe {
+                        self.d2d_ctx.DrawBitmap(
+                            bitmap,
+                            Some(&to_d2d_rect(icon)),
+                            if session.muted { alpha * 0.43 } else { alpha },
+                            D2D1_INTERPOLATION_MODE_LINEAR,
+                            None,
+                            None,
+                        );
+                    }
+                } else {
+                    let (ix, iy) = icon.center();
+                    self.draw_qc_volume_icon(
+                        ix,
+                        iy,
+                        scale * 0.9,
+                        session.muted,
+                        session.percent,
+                        secondary,
+                        alpha,
+                    );
+                }
+                if session.muted {
+                    self.set_raw_color(
+                        COLOR_CRITICAL_RED_RGB[0],
+                        COLOR_CRITICAL_RED_RGB[1],
+                        COLOR_CRITICAL_RED_RGB[2],
+                        alpha,
+                    );
+                    unsafe {
+                        self.d2d_ctx.DrawLine(
+                            Vector2 {
+                                x: icon.left,
+                                y: icon.bottom,
+                            },
+                            Vector2 {
+                                x: icon.right,
+                                y: icon.top,
+                            },
+                            &self.accent_brush,
+                            1.4 * scale,
+                            self.round_stroke_style.as_ref(),
+                        );
+                    }
+                }
+                let name = PillRect {
+                    left: mute.right + 4.0 * scale,
+                    right: track.left - 5.0 * scale,
+                    ..r
+                };
+                if name.width() >= 28.0 * scale {
+                    text(&session.name, &tf.home_question, name, fg, 0.96);
+                }
+                let value = PillRect {
+                    left: track.right + 4.0 * scale,
+                    ..r
+                };
+                text(
+                    &format!("{}%", session.percent),
+                    &tf.seek_time_right,
+                    value,
+                    secondary,
+                    0.96,
+                );
+            }
+        }
+    }
+
+    fn draw_qc_slider_track(
+        &self,
+        track: PillRect,
+        ratio: f32,
+        hovered: bool,
+        accent_rgb: [f32; 3],
+        is_light: bool,
+        thumb_radius: f32,
+        alpha: f32,
+    ) {
+        let frac = ratio.clamp(0.0, 1.0);
+        let r = track.height() * 0.5;
+        let bg_rr = D2D1_ROUNDED_RECT {
+            rect: to_d2d_rect(track),
+            radiusX: r,
+            radiusY: r,
+        };
+        self.set_raw_color(
+            if is_light { 0.0 } else { 1.0 },
+            if is_light { 0.0 } else { 1.0 },
+            if is_light { 0.0 } else { 1.0 },
+            (if is_light { 0.12 } else { 0.14 }) * alpha,
+        );
+        unsafe {
+            self.d2d_ctx.FillRoundedRectangle(&bg_rr, &self.accent_brush);
+        }
+
+        let fill_w = (track.width() * frac).max(if frac > 0.01 { track.height() } else { 0.0 });
+        if fill_w > 0.5 {
+            let fill_rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: track.left,
+                    top: track.top,
+                    right: (track.left + fill_w).min(track.right),
+                    bottom: track.bottom,
+                },
+                radiusX: r,
+                radiusY: r,
+            };
+            self.set_raw_color(
+                accent_rgb[0],
+                accent_rgb[1],
+                accent_rgb[2],
+                (if hovered { 0.98 } else { 0.86 }) * alpha,
+            );
+            unsafe {
+                self.d2d_ctx.FillRoundedRectangle(&fill_rr, &self.accent_brush);
+            }
+        }
+
+        let thumb_r = if hovered {
+            thumb_radius * 1.2
+        } else {
+            thumb_radius
+        };
+        let thumb_x = (track.left + track.width() * frac).clamp(track.left + r, track.right - r);
+        let thumb_y = track.center().1;
+        self.set_raw_color(1.0, 1.0, 1.0, 0.98 * alpha);
+        unsafe {
+            self.d2d_ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 {
+                        x: thumb_x,
+                        y: thumb_y,
+                    },
+                    radiusX: thumb_r,
+                    radiusY: thumb_r,
+                },
+                &self.accent_brush,
+            );
+        }
+    }
+
+    fn draw_qc_chevron(
+        &self,
+        cx: f32,
+        cy: f32,
+        half_h: f32,
+        right: bool,
+        rgb: [f32; 3],
+        alpha: f32,
+        scale: f32,
+    ) {
+        let dx = if right { half_h * 0.55 } else { -half_h * 0.55 };
+        let stroke = (1.45 * scale).max(1.0);
+        let st = self.round_stroke_style.as_ref();
+        self.set_raw_color(rgb[0], rgb[1], rgb[2], alpha);
+        unsafe {
+            self.d2d_ctx.DrawLine(
+                Vector2 {
+                    x: cx - dx,
+                    y: cy - half_h,
+                },
+                Vector2 {
+                    x: cx + dx,
+                    y: cy,
+                },
+                &self.accent_brush,
+                stroke,
+                st,
+            );
+            self.d2d_ctx.DrawLine(
+                Vector2 {
+                    x: cx + dx,
+                    y: cy,
+                },
+                Vector2 {
+                    x: cx - dx,
+                    y: cy + half_h,
+                },
+                &self.accent_brush,
+                stroke,
+                st,
+            );
+        }
+    }
+
+    fn draw_qc_wifi_icon(
+        &self,
+        cx: f32,
+        cy: f32,
+        scale: f32,
+        enabled: bool,
+        signal: u8,
+        rgb: [f32; 3],
+        alpha: f32,
+    ) {
+        let base_y = cy + 3.8 * scale;
+        let dot_r = 1.25 * scale;
+        let stroke = (1.35 * scale).max(1.0);
+        let st = self.round_stroke_style.as_ref();
+        let active_bars = if !enabled {
+            0
+        } else if signal >= 70 {
+            3
+        } else if signal >= 35 {
+            2
+        } else if signal > 0 {
+            1
+        } else {
+            3
+        };
+
+        self.set_raw_color(rgb[0], rgb[1], rgb[2], (if enabled { 0.96 } else { 0.45 }) * alpha);
+        unsafe {
+            self.d2d_ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 { x: cx, y: base_y },
+                    radiusX: dot_r,
+                    radiusY: dot_r,
+                },
+                &self.accent_brush,
+            );
+        }
+
+        let radii = [3.6 * scale, 6.2 * scale, 8.8 * scale];
+        let angle = std::f32::consts::FRAC_PI_4; // ±45° upward fan
+        for (i, rad) in radii.iter().enumerate() {
+            let bar_a = if !enabled {
+                0.35
+            } else if i < active_bars {
+                0.95
+            } else {
+                0.28
+            };
+            self.set_raw_color(rgb[0], rgb[1], rgb[2], bar_a * alpha);
+            let dx = rad * angle.sin();
+            let dy = rad * angle.cos();
+            let start = Vector2 {
+                x: cx - dx,
+                y: base_y - dy,
+            };
+            let end = Vector2 {
+                x: cx + dx,
+                y: base_y - dy,
+            };
+            if let Ok(geom) = unsafe { self.gpu.d2d_factory.CreatePathGeometry() } {
+                if let Ok(sink) = unsafe { geom.Open() } {
+                    unsafe {
+                        sink.BeginFigure(start, D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddArc(&D2D1_ARC_SEGMENT {
+                            point: end,
+                            size: D2D_SIZE_F {
+                                width: *rad,
+                                height: *rad,
+                            },
+                            rotationAngle: 0.0,
+                            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                            arcSize: D2D1_ARC_SIZE_SMALL,
+                        });
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        let _ = sink.Close();
+                        self.d2d_ctx.DrawGeometry(&geom, &self.accent_brush, stroke, st);
+                    }
+                }
+            }
+        }
+        if !enabled {
+            self.set_raw_color(rgb[0], rgb[1], rgb[2], 0.72 * alpha);
+            unsafe {
+                self.d2d_ctx.DrawLine(
+                    Vector2 {
+                        x: cx - 5.5 * scale,
+                        y: cy - 5.0 * scale,
+                    },
+                    Vector2 {
+                        x: cx + 5.5 * scale,
+                        y: cy + 5.0 * scale,
+                    },
+                    &self.accent_brush,
+                    stroke,
+                    st,
+                );
+            }
+        }
+    }
+
+    fn draw_qc_bt_icon(&self, cx: f32, cy: f32, scale: f32, rgb: [f32; 3], alpha: f32) {
+        let stroke = (1.3 * scale).max(1.0);
+        let st = self.round_stroke_style.as_ref();
+        let h = 5.4 * scale;
+        let w = 3.4 * scale;
+        self.set_raw_color(rgb[0], rgb[1], rgb[2], alpha);
+        let pts = [
+            Vector2 { x: cx - w * 0.8, y: cy - h * 0.45 },
+            Vector2 { x: cx + w, y: cy + h * 0.45 },
+            Vector2 { x: cx, y: cy + h },
+            Vector2 { x: cx, y: cy - h },
+            Vector2 { x: cx + w, y: cy - h * 0.45 },
+            Vector2 { x: cx - w * 0.8, y: cy + h * 0.45 },
+        ];
+        for pair in pts.windows(2) {
+            unsafe {
+                self.d2d_ctx
+                    .DrawLine(pair[0], pair[1], &self.accent_brush, stroke, st);
+            }
+        }
+    }
+
+    fn draw_qc_dnd_icon(&self, cx: f32, cy: f32, scale: f32, rgb: [f32; 3], alpha: f32) {
+        let stroke = (1.35 * scale).max(1.0);
+        let st = self.round_stroke_style.as_ref();
+        let r = 5.2 * scale;
+        self.set_raw_color(rgb[0], rgb[1], rgb[2], alpha);
+        if let Ok(geom) = unsafe { self.gpu.d2d_factory.CreatePathGeometry() } {
+            if let Ok(sink) = unsafe { geom.Open() } {
+                // Crisp crescent moon via two arcs
+                let top = Vector2 {
+                    x: cx + 1.0 * scale,
+                    y: cy - r,
+                };
+                let bot = Vector2 {
+                    x: cx + 4.4 * scale,
+                    y: cy + 2.6 * scale,
+                };
+                unsafe {
+                    sink.BeginFigure(top, D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddArc(&D2D1_ARC_SEGMENT {
+                        point: bot,
+                        size: D2D_SIZE_F { width: r, height: r },
+                        rotationAngle: 0.0,
+                        sweepDirection: windows::Win32::Graphics::Direct2D::D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                        arcSize: D2D1_ARC_SIZE_LARGE,
+                    });
+                    sink.AddArc(&D2D1_ARC_SEGMENT {
+                        point: top,
+                        size: D2D_SIZE_F {
+                            width: r * 0.82,
+                            height: r * 0.82,
+                        },
+                        rotationAngle: 0.0,
+                        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                        arcSize: D2D1_ARC_SIZE_SMALL,
+                    });
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    let _ = sink.Close();
+                    self.d2d_ctx.DrawGeometry(&geom, &self.accent_brush, stroke, st);
+                }
+            }
+        }
+    }
+
+    fn draw_qc_power_icon(
+        &self,
+        cx: f32,
+        cy: f32,
+        scale: f32,
+        battery: BatterySnapshot,
+        rgb: [f32; 3],
+        alpha: f32,
+    ) {
+        let stroke = (1.3 * scale).max(1.0);
+        self.set_raw_color(rgb[0], rgb[1], rgb[2], alpha);
+        if battery.present {
+            let bw = 13.0 * scale;
+            let bh = 7.6 * scale;
+            let body = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: cx - bw * 0.5 - 1.0 * scale,
+                    top: cy - bh * 0.5,
+                    right: cx + bw * 0.5 - 1.0 * scale,
+                    bottom: cy + bh * 0.5,
+                },
+                radiusX: 2.0 * scale,
+                radiusY: 2.0 * scale,
+            };
+            unsafe {
+                self.d2d_ctx
+                    .DrawRoundedRectangle(&body, &self.accent_brush, stroke, None);
+            }
+            // Positive terminal cap
+            let cap = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: body.rect.right + 1.0 * scale,
+                    top: cy - 1.8 * scale,
+                    right: body.rect.right + 2.6 * scale,
+                    bottom: cy + 1.8 * scale,
+                },
+                radiusX: 0.8 * scale,
+                radiusY: 0.8 * scale,
+            };
+            unsafe {
+                self.d2d_ctx.FillRoundedRectangle(&cap, &self.accent_brush);
+            }
+            let frac = (battery.percent.min(100) as f32) / 100.0;
+            let pad = 1.8 * scale;
+            let inner_w = ((bw - pad * 2.0) * frac).max(if frac > 0.02 { 1.5 * scale } else { 0.0 });
+            if inner_w > 0.4 {
+                let fill = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: body.rect.left + pad,
+                        top: body.rect.top + pad,
+                        right: body.rect.left + pad + inner_w,
+                        bottom: body.rect.bottom - pad,
+                    },
+                    radiusX: 1.0 * scale,
+                    radiusY: 1.0 * scale,
+                };
+                unsafe {
+                    self.d2d_ctx.FillRoundedRectangle(&fill, &self.accent_brush);
+                }
+            }
+        } else {
+            // Desktop: crisp lightning bolt
+            let st = self.round_stroke_style.as_ref();
+            let pts = [
+                Vector2 { x: cx + 1.0 * scale, y: cy - 5.5 * scale },
+                Vector2 { x: cx - 3.2 * scale, y: cy + 0.5 * scale },
+                Vector2 { x: cx + 0.6 * scale, y: cy + 0.5 * scale },
+                Vector2 { x: cx - 1.0 * scale, y: cy + 5.5 * scale },
+            ];
+            for pair in pts.windows(2) {
+                unsafe {
+                    self.d2d_ctx
+                        .DrawLine(pair[0], pair[1], &self.accent_brush, stroke, st);
+                }
+            }
+        }
+    }
+
+    fn draw_qc_sun_icon(&self, cx: f32, cy: f32, scale: f32, rgb: [f32; 3], alpha: f32) {
+        let stroke = (1.25 * scale).max(1.0);
+        let st = self.round_stroke_style.as_ref();
+        let r = 2.6 * scale;
+        self.set_raw_color(rgb[0], rgb[1], rgb[2], alpha);
+        unsafe {
+            self.d2d_ctx.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 { x: cx, y: cy },
+                    radiusX: r,
+                    radiusY: r,
+                },
+                &self.accent_brush,
+                stroke,
+                None,
+            );
+        }
+        let r_in = 4.2 * scale;
+        let r_out = 5.6 * scale;
+        for i in 0..8 {
+            let a = (i as f32) * std::f32::consts::FRAC_PI_4;
+            let (sa, ca) = a.sin_cos();
+            unsafe {
+                self.d2d_ctx.DrawLine(
+                    Vector2 {
+                        x: cx + ca * r_in,
+                        y: cy + sa * r_in,
+                    },
+                    Vector2 {
+                        x: cx + ca * r_out,
+                        y: cy + sa * r_out,
+                    },
+                    &self.accent_brush,
+                    stroke,
+                    st,
+                );
+            }
+        }
+    }
+
+    fn draw_qc_volume_icon(
+        &self,
+        cx: f32,
+        cy: f32,
+        scale: f32,
+        muted: bool,
+        percent: u8,
+        rgb: [f32; 3],
+        alpha: f32,
+    ) {
+        let stroke = (1.3 * scale).max(1.0);
+        let st = self.round_stroke_style.as_ref();
+        self.set_raw_color(rgb[0], rgb[1], rgb[2], alpha);
+        // Speaker cone
+        if let Ok(geom) = unsafe { self.gpu.d2d_factory.CreatePathGeometry() } {
+            if let Ok(sink) = unsafe { geom.Open() } {
+                let x0 = cx - 5.2 * scale;
+                let x1 = cx - 2.6 * scale;
+                let x2 = cx + 0.4 * scale;
+                unsafe {
+                    sink.BeginFigure(
+                        Vector2 { x: x0, y: cy - 2.0 * scale },
+                        D2D1_FIGURE_BEGIN_FILLED,
+                    );
+                    sink.AddLine(Vector2 { x: x1, y: cy - 2.0 * scale });
+                    sink.AddLine(Vector2 { x: x2, y: cy - 4.4 * scale });
+                    sink.AddLine(Vector2 { x: x2, y: cy + 4.4 * scale });
+                    sink.AddLine(Vector2 { x: x1, y: cy + 2.0 * scale });
+                    sink.AddLine(Vector2 { x: x0, y: cy + 2.0 * scale });
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    let _ = sink.Close();
+                    self.d2d_ctx.FillGeometry(&geom, &self.accent_brush, None);
+                }
+            }
+        }
+
+        if muted {
+            let x_l = cx + 2.4 * scale;
+            let x_r = cx + 6.0 * scale;
+            let dy = 2.0 * scale;
+            unsafe {
+                self.d2d_ctx.DrawLine(
+                    Vector2 { x: x_l, y: cy - dy },
+                    Vector2 { x: x_r, y: cy + dy },
+                    &self.accent_brush,
+                    stroke,
+                    st,
+                );
+                self.d2d_ctx.DrawLine(
+                    Vector2 { x: x_r, y: cy - dy },
+                    Vector2 { x: x_l, y: cy + dy },
+                    &self.accent_brush,
+                    stroke,
+                    st,
+                );
+            }
+        } else {
+            let wave_count = if percent > 55 { 2 } else { 1 };
+            for i in 0..wave_count {
+                let rad = (2.6 + i as f32 * 2.2) * scale;
+                let wx = cx + 1.8 * scale + i as f32 * 1.4 * scale;
+                if let Ok(geom) = unsafe { self.gpu.d2d_factory.CreatePathGeometry() } {
+                    if let Ok(sink) = unsafe { geom.Open() } {
+                        unsafe {
+                            sink.BeginFigure(
+                                Vector2 { x: wx, y: cy - rad * 0.72 },
+                                D2D1_FIGURE_BEGIN_HOLLOW,
+                            );
+                            sink.AddArc(&D2D1_ARC_SEGMENT {
+                                point: Vector2 { x: wx, y: cy + rad * 0.72 },
+                                size: D2D_SIZE_F { width: rad, height: rad },
+                                rotationAngle: 0.0,
+                                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                                arcSize: D2D1_ARC_SIZE_SMALL,
+                            });
+                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                            let _ = sink.Close();
+                            self.d2d_ctx.DrawGeometry(&geom, &self.accent_brush, stroke, st);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw_qc_gear_icon(&self, cx: f32, cy: f32, scale: f32, rgb: [f32; 3], alpha: f32) {
+        let stroke = (1.25 * scale).max(1.0);
+        let st = self.round_stroke_style.as_ref();
+        let r = 3.0 * scale;
+        self.set_raw_color(rgb[0], rgb[1], rgb[2], alpha);
+        unsafe {
+            self.d2d_ctx.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 { x: cx, y: cy },
+                    radiusX: r,
+                    radiusY: r,
+                },
+                &self.accent_brush,
+                stroke,
+                None,
+            );
+        }
+        let r_in = 3.4 * scale;
+        let r_out = 5.0 * scale;
+        for i in 0..6 {
+            let a = (i as f32) * std::f32::consts::FRAC_PI_3;
+            let (sa, ca) = a.sin_cos();
+            unsafe {
+                self.d2d_ctx.DrawLine(
+                    Vector2 {
+                        x: cx + ca * r_in,
+                        y: cy + sa * r_in,
+                    },
+                    Vector2 {
+                        x: cx + ca * r_out,
+                        y: cy + sa * r_out,
+                    },
+                    &self.accent_brush,
+                    stroke,
+                    st,
+                );
+            }
+        }
+    }
+
+    fn draw_qc_lock_icon(&self, cx: f32, cy: f32, scale: f32, rgb: [f32; 3], alpha: f32) {
+        let stroke = (1.1 * scale).max(0.9);
+        self.set_raw_color(rgb[0], rgb[1], rgb[2], alpha);
+        let body = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: cx - 2.6 * scale,
+                top: cy - 0.6 * scale,
+                right: cx + 2.6 * scale,
+                bottom: cy + 3.2 * scale,
+            },
+            radiusX: 1.0 * scale,
+            radiusY: 1.0 * scale,
+        };
+        unsafe {
+            self.d2d_ctx.FillRoundedRectangle(&body, &self.accent_brush);
+        }
+        let shackle = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: cx - 1.6 * scale,
+                top: cy - 3.2 * scale,
+                right: cx + 1.6 * scale,
+                bottom: cy + 0.4 * scale,
+            },
+            radiusX: 1.6 * scale,
+            radiusY: 1.6 * scale,
+        };
+        unsafe {
+            self.d2d_ctx
+                .DrawRoundedRectangle(&shackle, &self.accent_brush, stroke, None);
+        }
+    }
+
+    fn draw_qc_eye_icon(
+        &self,
+        cx: f32,
+        cy: f32,
+        scale: f32,
+        revealed: bool,
+        rgb: [f32; 3],
+        alpha: f32,
+    ) {
+        let stroke = (1.2 * scale).max(1.0);
+        let st = self.round_stroke_style.as_ref();
+        self.set_raw_color(rgb[0], rgb[1], rgb[2], alpha);
+        unsafe {
+            self.d2d_ctx.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 { x: cx, y: cy },
+                    radiusX: 5.2 * scale,
+                    radiusY: 3.0 * scale,
+                },
+                &self.accent_brush,
+                stroke,
+                None,
+            );
+            self.d2d_ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 { x: cx, y: cy },
+                    radiusX: 1.5 * scale,
+                    radiusY: 1.5 * scale,
+                },
+                &self.accent_brush,
+            );
+            if !revealed {
+                self.d2d_ctx.DrawLine(
+                    Vector2 {
+                        x: cx - 4.8 * scale,
+                        y: cy - 3.8 * scale,
+                    },
+                    Vector2 {
+                        x: cx + 4.8 * scale,
+                        y: cy + 3.8 * scale,
+                    },
+                    &self.accent_brush,
+                    stroke,
+                    st,
+                );
+            }
+        }
+    }
+
+    fn draw_qc_refresh_icon(&self, cx: f32, cy: f32, scale: f32, rgb: [f32; 3], alpha: f32) {
+        let stroke = (1.3 * scale).max(1.0);
+        let st = self.round_stroke_style.as_ref();
+        let r = 4.4 * scale;
+        self.set_raw_color(rgb[0], rgb[1], rgb[2], alpha);
+        if let Ok(geom) = unsafe { self.gpu.d2d_factory.CreatePathGeometry() } {
+            if let Ok(sink) = unsafe { geom.Open() } {
+                let start = Vector2 {
+                    x: cx + r * 0.75,
+                    y: cy - r * 0.65,
+                };
+                let end = Vector2 {
+                    x: cx + r * 0.95,
+                    y: cy + r * 0.25,
+                };
+                unsafe {
+                    sink.BeginFigure(end, D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddArc(&D2D1_ARC_SEGMENT {
+                        point: start,
+                        size: D2D_SIZE_F { width: r, height: r },
+                        rotationAngle: 0.0,
+                        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                        arcSize: D2D1_ARC_SIZE_LARGE,
+                    });
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    let _ = sink.Close();
+                    self.d2d_ctx.DrawGeometry(&geom, &self.accent_brush, stroke, st);
+                }
+            }
+        }
+        // Tiny arrowhead at top-right
+        let tip = Vector2 {
+            x: cx + r * 0.85,
+            y: cy - r * 0.55,
+        };
+        unsafe {
+            self.d2d_ctx.DrawLine(
+                Vector2 {
+                    x: tip.x - 2.6 * scale,
+                    y: tip.y - 0.3 * scale,
+                },
+                tip,
+                &self.accent_brush,
+                stroke,
+                st,
+            );
+            self.d2d_ctx.DrawLine(
+                Vector2 {
+                    x: tip.x + 0.2 * scale,
+                    y: tip.y - 2.7 * scale,
+                },
+                tip,
+                &self.accent_brush,
+                stroke,
+                st,
+            );
+        }
+    }
+
+    fn draw_qc_info_icon(&self, cx: f32, cy: f32, scale: f32, rgb: [f32; 3], alpha: f32) {
+        let stroke = (1.2 * scale).max(1.0);
+        let st = self.round_stroke_style.as_ref();
+        let r = 5.2 * scale;
+        self.set_raw_color(rgb[0], rgb[1], rgb[2], alpha);
+        unsafe {
+            self.d2d_ctx.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 { x: cx, y: cy },
+                    radiusX: r,
+                    radiusY: r,
+                },
+                &self.accent_brush,
+                stroke,
+                None,
+            );
+            // Dot of 'i'
+            self.d2d_ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 {
+                        x: cx,
+                        y: cy - 2.3 * scale,
+                    },
+                    radiusX: 0.85 * scale,
+                    radiusY: 0.85 * scale,
+                },
+                &self.accent_brush,
+            );
+            // Stem of 'i'
+            self.d2d_ctx.DrawLine(
+                Vector2 {
+                    x: cx,
+                    y: cy - 0.4 * scale,
+                },
+                Vector2 {
+                    x: cx,
+                    y: cy + 2.8 * scale,
+                },
+                &self.accent_brush,
+                stroke,
+                st,
+            );
+        }
     }
 
     fn draw_timer_slide(
+        &self,
+        state: &NotchState,
+        is_id: bool,
+        pill: PillRect,
+        scale: f32,
+        alpha: f32,
+    ) {
+        let Some(frame) = state.timer_slide_frame(pill, scale) else {
+            return;
+        };
+        // Fit both axes to the live animated body below the top header (same native
+        // open/close behavior as Root Home) while composing with any carousel slide `dx`.
+        let transform = Matrix3x2 {
+            m11: frame.scale_x,
+            m22: frame.scale_y,
+            m31: frame.origin_x,
+            m32: frame.origin_y,
+            ..Matrix3x2::identity()
+        };
+        let mut previous = Matrix3x2::identity();
+        unsafe {
+            self.d2d_ctx.GetTransform(&mut previous);
+            self.d2d_ctx.SetTransform(&(transform * previous));
+        }
+        self.draw_timer_slide_contents(state, is_id, frame.layout_pill, scale, alpha);
+        unsafe { self.d2d_ctx.SetTransform(&previous) };
+    }
+
+    fn draw_timer_slide_contents(
         &self,
         state: &NotchState,
         is_id: bool,
@@ -4864,22 +8081,100 @@ impl NotchRenderer {
             }
         }
 
-        // Big clean `MM:SS` (or `H:MM:SS`) countdown.
-        let time_w: Vec<u16> = state.timer_display_text().encode_utf16().collect();
-        if state.timer_finished {
-            self.set_accent(1.0, 0.44 + 0.36 * pulse, 0.38 + 0.32 * pulse, (0.55 + 0.45 * pulse) * alpha);
-        } else {
-            self.set_accent(1.0, 1.0, 1.0, 0.96 * alpha);
+        // Big clean `HH : MM : SS` countdown with clickable inline-editable segments when stopped.
+        let (hrs, mins, secs) = state.timer_display_hms();
+        let seg_vals = [hrs, mins, secs];
+        let can_edit = !state.timer_running;
+        let is_editing = state.timer_edit_segment.is_some();
+        for (idx, seg) in TimerSegment::ALL.into_iter().enumerate() {
+            let rect = layout.segment_rects[idx];
+            let active = state.timer_edit_segment == Some(seg);
+            let hovered = can_edit && state.hovered_timer_btn == Some(TimerHit::Segment(seg));
+            if active || hovered {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: to_d2d_rect(rect),
+                    radiusX: 8.0 * scale,
+                    radiusY: 8.0 * scale,
+                };
+                self.set_accent(1.0, 1.0, 1.0, (if active { 0.11 } else { 0.05 }) * alpha);
+                unsafe {
+                    self.d2d_ctx.FillRoundedRectangle(&rr, &self.accent_brush);
+                }
+            }
+            if active {
+                let ul_pad = 10.0 * scale;
+                let ul_h = (2.0 * scale).max(1.5);
+                let ul = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: rect.left + ul_pad,
+                        top: rect.bottom - ul_h - 2.0 * scale,
+                        right: rect.right - ul_pad,
+                        bottom: rect.bottom - 2.0 * scale,
+                    },
+                    radiusX: ul_h * 0.5,
+                    radiusY: ul_h * 0.5,
+                };
+                self.set_accent(0.96, 0.72, 0.34, 0.92 * alpha);
+                unsafe {
+                    self.d2d_ctx.FillRoundedRectangle(&ul, &self.accent_brush);
+                }
+            }
+
+            let text = if active && state.timer_edit_buf.len() == 1 {
+                format!("0{}", state.timer_edit_buf)
+            } else {
+                format!("{:02}", seg_vals[idx])
+            };
+            let text_w: Vec<u16> = text.encode_utf16().collect();
+            if state.timer_finished {
+                self.set_accent(
+                    1.0,
+                    0.44 + 0.36 * pulse,
+                    0.38 + 0.32 * pulse,
+                    (0.55 + 0.45 * pulse) * alpha,
+                );
+            } else if seg == TimerSegment::Hours && hrs == 0 && !active && !hovered && !is_editing {
+                self.set_accent(1.0, 1.0, 1.0, 0.38 * alpha);
+            } else if active {
+                self.set_accent(1.0, 0.96, 0.86, 0.99 * alpha);
+            } else {
+                self.set_accent(1.0, 1.0, 1.0, 0.96 * alpha);
+            }
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &text_w,
+                    &tf.timer_display,
+                    &to_d2d_rect(rect),
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
         }
-        unsafe {
-            self.d2d_ctx.DrawText(
-                &time_w,
-                &tf.timer_display,
-                &to_d2d_rect(layout.display_rect),
-                &self.accent_brush,
-                text_opts,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
+        let colon_w: [u16; 1] = [b':' as u16];
+        for (idx, rect) in layout.colon_rects.iter().enumerate() {
+            if state.timer_finished {
+                self.set_accent(
+                    1.0,
+                    0.44 + 0.36 * pulse,
+                    0.38 + 0.32 * pulse,
+                    (0.55 + 0.45 * pulse) * alpha,
+                );
+            } else if idx == 0 && hrs == 0 && !is_editing {
+                self.set_accent(1.0, 1.0, 1.0, 0.36 * alpha);
+            } else {
+                self.set_accent(1.0, 1.0, 1.0, 0.82 * alpha);
+            }
+            unsafe {
+                self.d2d_ctx.DrawText(
+                    &colon_w,
+                    &tf.timer_display,
+                    &to_d2d_rect(*rect),
+                    &self.accent_brush,
+                    text_opts,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
         }
 
         // Thin elapsed-progress line under the display.
@@ -5682,28 +8977,24 @@ impl NotchRenderer {
         }
 
         if drag_active && !state.file_shelf.is_empty() {
-            // Soft blue outline around the populated shelf while a drop is imminent.
-            let shelf_bottom = layout
-                .file_row_rects
-                .last()
-                .map(|(_, rect)| rect.bottom)
-                .unwrap_or(layout.file_shelf_label_rect.bottom);
+            // Soft blue outline around the populated tile grid while a drop is imminent.
+            let grid = layout.file_shelf_grid_rect;
             let highlight = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
-                    left: layout.file_shelf_label_rect.left - 3.0 * scale,
-                    top: layout.file_shelf_label_rect.top - 2.0 * scale,
-                    right: layout.file_shelf_label_rect.right + 3.0 * scale,
-                    bottom: shelf_bottom + 2.0 * scale,
+                    left: grid.left - 4.0 * scale,
+                    top: grid.top - 4.0 * scale,
+                    right: grid.right + 4.0 * scale,
+                    bottom: grid.bottom + 4.0 * scale,
                 },
-                radiusX: 7.0 * scale,
-                radiusY: 7.0 * scale,
+                radiusX: 11.0 * scale,
+                radiusY: 11.0 * scale,
             };
-            self.set_accent(0.46, 0.72, 1.0, 0.70 * alpha);
+            self.set_accent(0.46, 0.72, 1.0, 0.72 * alpha);
             unsafe {
                 self.d2d_ctx.DrawRoundedRectangle(
                     &highlight,
                     &self.accent_brush,
-                    (1.0 * scale).max(1.0),
+                    (1.2 * scale).max(1.0),
                     None,
                 );
             }
@@ -5783,7 +9074,7 @@ impl NotchRenderer {
             }
         }
 
-        for ((idx, rect), (_, remove_rect)) in layout
+        for ((idx, card), (_, remove_rect)) in layout
             .file_row_rects
             .iter()
             .zip(layout.file_remove_rects.iter())
@@ -5792,94 +9083,283 @@ impl NotchRenderer {
                 continue;
             };
             let hovered = state.file_shelf_hovered == Some(*idx);
-            let row_rr = D2D1_ROUNDED_RECT {
-                rect: to_d2d_rect(*rect),
-                radiusX: 6.0 * scale,
-                radiusY: 6.0 * scale,
+            let rm_hovered = state.file_shelf_remove_hovered == Some(*idx);
+            let card_rr = D2D1_ROUNDED_RECT {
+                rect: to_d2d_rect(*card),
+                radiusX: 10.0 * scale,
+                radiusY: 10.0 * scale,
             };
-            self.set_accent(1.0, 1.0, 1.0, (if hovered { 0.12 } else { 0.055 }) * alpha);
-            unsafe { self.d2d_ctx.FillRoundedRectangle(&row_rr, &self.accent_brush) };
-
-            let exists = item.path.exists();
-            let mut label = if item.is_folder {
-                format!("[Folder] {}", item.name)
+            if is_light_clip {
+                self.set_raw_color(0.0, 0.0, 0.0, (if hovered { 0.095 } else { 0.05 }) * alpha);
             } else {
-                item.name.clone()
-            };
-            if !exists {
-                label.push_str(tr(is_id, "  (missing)", "  (hilang)"));
-            } else if let Some(size) = item.size_bytes {
-                label.push_str(&format!("  {} B", size));
+                self.set_raw_color(1.0, 1.0, 1.0, (if hovered { 0.115 } else { 0.06 }) * alpha);
             }
-            let label_w: Vec<u16> = label.encode_utf16().collect();
-            let label_rect = D2D_RECT_F {
-                left: rect.left + 9.0 * scale,
-                top: rect.top,
-                right: remove_rect.left - 4.0 * scale,
-                bottom: rect.bottom,
+            unsafe {
+                self.d2d_ctx
+                    .FillRoundedRectangle(&card_rr, &self.accent_brush);
+            }
+
+            // Preview area (top portion of the card).
+            let pad = 5.0 * scale;
+            let preview_h = 58.0 * scale;
+            let preview_rect = PillRect {
+                left: card.left + pad,
+                top: card.top + pad,
+                right: card.right - pad,
+                bottom: (card.top + pad + preview_h).min(card.bottom - 24.0 * scale),
             };
-            self.set_accent(1.0, 1.0, 1.0, (if exists { 0.84 } else { 0.42 }) * alpha);
+            let preview_r = 7.0 * scale;
+            let preview_rr = D2D1_ROUNDED_RECT {
+                rect: to_d2d_rect(preview_rect),
+                radiusX: preview_r,
+                radiusY: preview_r,
+            };
+            if is_light_clip {
+                self.set_raw_color(0.0, 0.0, 0.0, 0.055 * alpha);
+            } else {
+                self.set_raw_color(0.0, 0.0, 0.0, 0.24 * alpha);
+            }
+            unsafe {
+                self.d2d_ctx
+                    .FillRoundedRectangle(&preview_rr, &self.accent_brush);
+            }
+
+            let path_key = file_shelf_path_key(&item.path);
+            let cached = self.clip_thumbs.get(&path_key).and_then(|opt| opt.as_ref());
+            if let Some(thumb) = cached {
+                if thumb.is_photo {
+                    // Aspect-fill crop with smooth rounded-rectangle clipping.
+                    let bmp_sz = unsafe { thumb.bitmap.GetSize() };
+                    let bw = bmp_sz.width.max(1.0);
+                    let bh = bmp_sz.height.max(1.0);
+                    let dst_w = preview_rect.width().max(1.0);
+                    let dst_h = preview_rect.height().max(1.0);
+                    let src_aspect = bw / bh;
+                    let dst_aspect = dst_w / dst_h;
+                    let src_rect = if src_aspect > dst_aspect {
+                        let crop_w = bh * dst_aspect;
+                        let dx = (bw - crop_w) * 0.5;
+                        D2D_RECT_F {
+                            left: dx,
+                            top: 0.0,
+                            right: dx + crop_w,
+                            bottom: bh,
+                        }
+                    } else {
+                        let crop_h = bw / dst_aspect;
+                        let dy = (bh - crop_h) * 0.5;
+                        D2D_RECT_F {
+                            left: 0.0,
+                            top: dy,
+                            right: bw,
+                            bottom: dy + crop_h,
+                        }
+                    };
+                    if let Ok(geom) = unsafe {
+                        self.gpu
+                            .d2d_factory
+                            .CreateRoundedRectangleGeometry(&preview_rr)
+                    } {
+                        let layer_params = D2D1_LAYER_PARAMETERS1 {
+                            contentBounds: to_d2d_rect(preview_rect),
+                            geometricMask: std::mem::ManuallyDrop::new(Some(geom.into())),
+                            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                            maskTransform: Matrix3x2::identity(),
+                            opacity: alpha,
+                            opacityBrush: std::mem::ManuallyDrop::new(None),
+                            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                        };
+                        unsafe {
+                            self.d2d_ctx.PushLayer(&layer_params, None);
+                            self.d2d_ctx.DrawBitmap(
+                                &thumb.bitmap,
+                                Some(&to_d2d_rect(preview_rect)),
+                                1.0,
+                                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                                Some(&src_rect),
+                                None,
+                            );
+                            self.d2d_ctx.PopLayer();
+                            let _ = std::mem::ManuallyDrop::into_inner(layer_params.geometricMask);
+                            let _ = std::mem::ManuallyDrop::into_inner(layer_params.opacityBrush);
+                        }
+                    } else {
+                        unsafe {
+                            self.d2d_ctx.DrawBitmap(
+                                &thumb.bitmap,
+                                Some(&to_d2d_rect(preview_rect)),
+                                alpha,
+                                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                                Some(&src_rect),
+                                None,
+                            );
+                        }
+                    }
+                } else {
+                    // Non-image local shell icon centered nicely inside the preview well.
+                    let icon_sz = (32.0 * scale).min(preview_rect.height() - 10.0 * scale);
+                    let (pcx, pcy) = preview_rect.center();
+                    let icon_rc = D2D_RECT_F {
+                        left: pcx - icon_sz * 0.5,
+                        top: pcy - icon_sz * 0.5 - 1.0 * scale,
+                        right: pcx + icon_sz * 0.5,
+                        bottom: pcy + icon_sz * 0.5 - 1.0 * scale,
+                    };
+                    unsafe {
+                        self.d2d_ctx.DrawBitmap(
+                            &thumb.bitmap,
+                            Some(&icon_rc),
+                            alpha,
+                            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                            None,
+                            None,
+                        );
+                    }
+                }
+            } else {
+                // Clean procedural Direct2D document / folder glyph while loading or when shell icon unavailable.
+                let (pcx, pcy) = preview_rect.center();
+                self.draw_clip_file_fallback_glyph(pcx, pcy - 1.0 * scale, item.is_folder, scale, alpha);
+            }
+
+            // Format badge pill pinned to bottom-right of the preview area (e.g. `.mp4`, `.exe`, `.png`, `.winmd`).
+            let badge_str = if item.is_folder {
+                Some("dir")
+            } else {
+                item.ext_badge.as_deref()
+            };
+            if let Some(badge) = badge_str {
+                let badge_w_u16: Vec<u16> = badge.encode_utf16().collect();
+                let measured = self
+                    .measure_text_width_px(
+                        &badge_w_u16,
+                        &tf.compact_date_small,
+                        preview_rect.width(),
+                        14.0 * scale,
+                    )
+                    .unwrap_or(badge.len() as f32 * 5.0 * scale);
+                let pill_w = (measured + 8.0 * scale).min(preview_rect.width() - 6.0 * scale);
+                let pill_h = 13.5 * scale;
+                let b_pad = 3.5 * scale;
+                let badge_rc = D2D_RECT_F {
+                    left: preview_rect.right - b_pad - pill_w,
+                    top: preview_rect.bottom - b_pad - pill_h,
+                    right: preview_rect.right - b_pad,
+                    bottom: preview_rect.bottom - b_pad,
+                };
+                let badge_rr = D2D1_ROUNDED_RECT {
+                    rect: badge_rc,
+                    radiusX: 4.0 * scale,
+                    radiusY: 4.0 * scale,
+                };
+                self.set_raw_color(0.05, 0.06, 0.09, 0.80 * alpha);
+                unsafe {
+                    self.d2d_ctx
+                        .FillRoundedRectangle(&badge_rr, &self.accent_brush);
+                }
+                self.set_raw_color(0.95, 0.97, 1.0, 0.94 * alpha);
+                unsafe {
+                    self.d2d_ctx.DrawText(
+                        &badge_w_u16,
+                        &tf.compact_date_small,
+                        &badge_rc,
+                        &self.accent_brush,
+                        text_opts,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
+
+            // Filename below preview (1–2 lines, wrapped with ellipsis).
+            let name_w: Vec<u16> = item.name.encode_utf16().collect();
+            let name_rect = D2D_RECT_F {
+                left: card.left + 6.0 * scale,
+                top: preview_rect.bottom + 4.0 * scale,
+                right: card.right - 6.0 * scale,
+                bottom: card.bottom - 3.0 * scale,
+            };
+            self.set_accent(1.0, 1.0, 1.0, (if hovered { 0.94 } else { 0.78 }) * alpha);
             unsafe {
                 self.d2d_ctx.DrawText(
-                    &label_w,
-                    &tf.artist,
-                    &label_rect,
+                    &name_w,
+                    &tf.clip_card_name,
+                    &name_rect,
                     &self.accent_brush,
                     text_opts,
                     DWRITE_MEASURING_MODE_NATURAL,
                 );
             }
 
-            let remove_w: Vec<u16> = "x".encode_utf16().collect();
-            let remove_text_rect = D2D_RECT_F {
-                left: remove_rect.left,
-                top: remove_rect.top,
-                right: remove_rect.right,
-                bottom: remove_rect.bottom,
-            };
-            self.set_accent(1.0, 1.0, 1.0, 0.62 * alpha);
-            unsafe {
-                self.d2d_ctx.DrawText(
-                    &remove_w,
-                    &tf.compact_date_centered,
-                    &remove_text_rect,
-                    &self.accent_brush,
-                    text_opts,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
+            // Hover-only subtle delete button (`×`) in top-right corner of the card.
+            if hovered {
+                let rm_rr = D2D1_ROUNDED_RECT {
+                    rect: to_d2d_rect(*remove_rect),
+                    radiusX: remove_rect.height() * 0.5,
+                    radiusY: remove_rect.height() * 0.5,
+                };
+                if rm_hovered {
+                    self.set_raw_color(0.86, 0.24, 0.24, 0.90 * alpha);
+                } else {
+                    self.set_raw_color(0.06, 0.07, 0.10, 0.80 * alpha);
+                }
+                unsafe {
+                    self.d2d_ctx
+                        .FillRoundedRectangle(&rm_rr, &self.accent_brush);
+                }
+                let (rx, ry) = remove_rect.center();
+                let d = 3.2 * scale;
+                let st = self.round_stroke_style.as_ref();
+                self.set_raw_color(1.0, 1.0, 1.0, 0.92 * alpha);
+                unsafe {
+                    self.d2d_ctx.DrawLine(
+                        Vector2 { x: rx - d, y: ry - d },
+                        Vector2 { x: rx + d, y: ry + d },
+                        &self.accent_brush,
+                        (1.3 * scale).max(1.0),
+                        st,
+                    );
+                    self.d2d_ctx.DrawLine(
+                        Vector2 { x: rx + d, y: ry - d },
+                        Vector2 { x: rx - d, y: ry + d },
+                        &self.accent_brush,
+                        (1.3 * scale).max(1.0),
+                        st,
+                    );
+                }
             }
         }
 
         if state.clipboard_history.is_empty() {
-            // The shelf empty state already advertises dropped files, so only the
-            // clipboard list itself needs a placeholder here.
-            let hint_text = tr(
-                is_id,
-                "No clipboard text yet",
-                "Belum ada riwayat papan klip",
-            );
-            let hint: Vec<u16> = hint_text.encode_utf16().collect();
+            // Only show the empty text hint if there is room below the file grid (e.g. <= 1 row).
             let hint_top = if state.file_shelf.is_empty() {
                 layout.file_shelf_empty_rect.bottom + 8.0 * scale
             } else {
-                layout.file_shelf_label_rect.bottom + 55.0 * scale
+                layout.file_shelf_grid_rect.bottom + 10.0 * scale
             };
-            let hint_rect = D2D_RECT_F {
-                left: pill.left + 36.0 * scale,
-                top: hint_top,
-                right: pill.right - 36.0 * scale,
-                bottom: pill.bottom - 32.0 * scale,
-            };
-            self.set_accent(1.0, 1.0, 1.0, 0.35 * alpha);
-            unsafe {
-                self.d2d_ctx.DrawText(
-                    &hint,
-                    &tf.artist,
-                    &hint_rect,
-                    &self.accent_brush,
-                    text_opts,
-                    DWRITE_MEASURING_MODE_NATURAL,
+            if pill.bottom - hint_top >= 24.0 * scale {
+                let hint_text = tr(
+                    is_id,
+                    "No clipboard text yet",
+                    "Belum ada riwayat papan klip",
                 );
+                let hint: Vec<u16> = hint_text.encode_utf16().collect();
+                let hint_rect = D2D_RECT_F {
+                    left: pill.left + 36.0 * scale,
+                    top: hint_top,
+                    right: pill.right - 36.0 * scale,
+                    bottom: (pill.bottom - 14.0 * scale).max(hint_top + 16.0 * scale),
+                };
+                self.set_accent(1.0, 1.0, 1.0, 0.35 * alpha);
+                unsafe {
+                    self.d2d_ctx.DrawText(
+                        &hint,
+                        &tf.artist,
+                        &hint_rect,
+                        &self.accent_brush,
+                        text_opts,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
             }
             return;
         }
@@ -9090,6 +12570,203 @@ impl NotchRenderer {
         }
     }
 
+    /// Wide, ultra-soft warm yellow ambient radial glows for Root Home:
+    /// 1) Centered on the Lycoduck mascot on the left, and
+    /// 2) Complementary soft glow radiating from the right corner (6-stop smooth falloff to `0.0`).
+    fn draw_home_duck_ambient_glow(
+        &self,
+        cfg: &NotchConfig,
+        pill: PillRect,
+        cx: f32,
+        cy: f32,
+        scale: f32,
+        alpha: f32,
+    ) {
+        let is_light = cfg.effective_theme() == NotchTheme::Light;
+        let rgb = [0xFB as f32 / 255.0, 0xBF as f32 / 255.0, 0x24 as f32 / 255.0];
+        let ear_pad = (24.0 * scale).max(pill.width() * 0.14);
+        let glow_rect = D2D_RECT_F {
+            left: pill.left - ear_pad,
+            top: pill.top,
+            right: pill.right + ear_pad,
+            bottom: pill.bottom,
+        };
+
+        let draw_soft_radial = |gx: f32, gy: f32, rx: f32, ry: f32, peak_alpha: f32| {
+            if peak_alpha <= 0.002 {
+                return;
+            }
+            let stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: D2D1_COLOR_F { r: rgb[0], g: rgb[1], b: rgb[2], a: peak_alpha },
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.20,
+                    color: D2D1_COLOR_F { r: rgb[0], g: rgb[1], b: rgb[2], a: peak_alpha * 0.68 },
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.42,
+                    color: D2D1_COLOR_F { r: rgb[0], g: rgb[1], b: rgb[2], a: peak_alpha * 0.38 },
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.64,
+                    color: D2D1_COLOR_F { r: rgb[0], g: rgb[1], b: rgb[2], a: peak_alpha * 0.17 },
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.84,
+                    color: D2D1_COLOR_F { r: rgb[0], g: rgb[1], b: rgb[2], a: peak_alpha * 0.05 },
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: D2D1_COLOR_F { r: rgb[0], g: rgb[1], b: rgb[2], a: 0.0 },
+                },
+            ];
+            let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                center: Vector2 { x: gx, y: gy },
+                gradientOriginOffset: Vector2 { x: 0.0, y: 0.0 },
+                radiusX: rx,
+                radiusY: ry,
+            };
+            if let Ok(stop_collection) = unsafe {
+                ID2D1RenderTarget::CreateGradientStopCollection(
+                    &self.d2d_ctx,
+                    &stops,
+                    D2D1_GAMMA_2_2,
+                    D2D1_EXTEND_MODE_CLAMP,
+                )
+            } {
+                if let Ok(radial_brush) = unsafe {
+                    self.d2d_ctx
+                        .CreateRadialGradientBrush(&props, None, &stop_collection)
+                } {
+                    unsafe {
+                        self.d2d_ctx.FillRectangle(&glow_rect, &radial_brush);
+                    }
+                }
+            }
+        };
+
+        // 1) Warm duck glow on the left
+        draw_soft_radial(
+            cx,
+            cy,
+            (pill.width() * 0.56).max(150.0 * scale),
+            (pill.height() * 1.15).max(130.0 * scale),
+            (if is_light { 0.10 } else { 0.16 }) * alpha,
+        );
+
+        // 2) Complementary warm yellow glow radiating softly from the right corner
+        draw_soft_radial(
+            pill.right - 14.0 * scale,
+            pill.bottom - 18.0 * scale,
+            (pill.width() * 0.54).max(150.0 * scale),
+            (pill.height() * 0.96).max(115.0 * scale),
+            (if is_light { 0.09 } else { 0.14 }) * alpha,
+        );
+    }
+
+    /// Smooth top & bottom ambient auras for Home sub-views (Wi-Fi, Bluetooth, Audio),
+    /// defaulting to Blue (`#3B82F6`) and automatically tracking `cfg.lyco_palet` from `lyco-settings`.
+    fn draw_home_subview_top_bottom_aura(
+        &self,
+        cfg: &NotchConfig,
+        pill: PillRect,
+        rgb: [f32; 3],
+        scale: f32,
+        alpha: f32,
+    ) {
+        let is_light = cfg.effective_theme() == NotchTheme::Light;
+        let cx = (pill.left + pill.right) * 0.5;
+        let ear_pad = (24.0 * scale).max(pill.width() * 0.14);
+
+        let draw_edge_glow = |cy: f32, rx: f32, ry: f32, peak: f32, top: f32, bottom: f32| {
+            let peak_alpha = peak * alpha;
+            if peak_alpha <= 0.002 {
+                return;
+            }
+            let stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: D2D1_COLOR_F { r: rgb[0], g: rgb[1], b: rgb[2], a: peak_alpha },
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.22,
+                    color: D2D1_COLOR_F { r: rgb[0], g: rgb[1], b: rgb[2], a: peak_alpha * 0.68 },
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.46,
+                    color: D2D1_COLOR_F { r: rgb[0], g: rgb[1], b: rgb[2], a: peak_alpha * 0.37 },
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.70,
+                    color: D2D1_COLOR_F { r: rgb[0], g: rgb[1], b: rgb[2], a: peak_alpha * 0.15 },
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.88,
+                    color: D2D1_COLOR_F { r: rgb[0], g: rgb[1], b: rgb[2], a: peak_alpha * 0.04 },
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: D2D1_COLOR_F { r: rgb[0], g: rgb[1], b: rgb[2], a: 0.0 },
+                },
+            ];
+            let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                center: Vector2 { x: cx, y: cy },
+                gradientOriginOffset: Vector2 { x: 0.0, y: 0.0 },
+                radiusX: rx,
+                radiusY: ry,
+            };
+            if let Ok(stop_collection) = unsafe {
+                ID2D1RenderTarget::CreateGradientStopCollection(
+                    &self.d2d_ctx,
+                    &stops,
+                    D2D1_GAMMA_2_2,
+                    D2D1_EXTEND_MODE_CLAMP,
+                )
+            } {
+                if let Ok(radial_brush) = unsafe {
+                    self.d2d_ctx
+                        .CreateRadialGradientBrush(&props, None, &stop_collection)
+                } {
+                    let glow_rect = D2D_RECT_F {
+                        left: pill.left - ear_pad,
+                        top,
+                        right: pill.right + ear_pad,
+                        bottom,
+                    };
+                    unsafe {
+                        self.d2d_ctx.FillRectangle(&glow_rect, &radial_brush);
+                    }
+                }
+            }
+        };
+
+        // Top ambient glow (brighter yet smooth)
+        let top_rx = (pill.width() * 0.68).max(96.0 * scale);
+        let top_ry = (pill.height() * 0.56).max(56.0 * scale);
+        draw_edge_glow(
+            pill.top - 8.0 * scale,
+            top_rx,
+            top_ry,
+            if is_light { 0.13 } else { 0.20 },
+            pill.top,
+            (pill.top + top_ry).min(pill.bottom),
+        );
+
+        // Bottom ambient glow (brighter yet smooth)
+        let bot_rx = (pill.width() * 0.72).max(100.0 * scale);
+        let bot_ry = (pill.height() * 0.66).max(66.0 * scale);
+        draw_edge_glow(
+            pill.bottom + 8.0 * scale,
+            bot_rx,
+            bot_ry,
+            if is_light { 0.15 } else { 0.24 },
+            (pill.bottom - bot_ry).max(pill.top),
+            pill.bottom,
+        );
+    }
+
     /// Soft bottom ambient radial aura matching Translate's elegance, driven by `lyco-palet`.
     fn draw_panel_ambient_glow(
         &self,
@@ -10272,6 +13949,96 @@ impl NotchRenderer {
     /// Every stroke uses the current accent brush colour so callers tint the glyph per state.
     /// `size_px` is the full glyph box (the drawn path spans roughly 1.7 units of half-size),
     /// `stroke_px` the hairline weight.
+    /// Clean procedural Direct2D document or folder glyph shown for non-image file cards
+    /// while the local shell icon loads or if no shell icon is available.
+    fn draw_clip_file_fallback_glyph(
+        &self,
+        cx: f32,
+        cy: f32,
+        is_folder: bool,
+        scale: f32,
+        alpha: f32,
+    ) {
+        let s = scale;
+        if is_folder {
+            let tab = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: cx - 12.0 * s,
+                    top: cy - 9.5 * s,
+                    right: cx - 2.0 * s,
+                    bottom: cy - 4.0 * s,
+                },
+                radiusX: 2.0 * s,
+                radiusY: 2.0 * s,
+            };
+            let body = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: cx - 12.0 * s,
+                    top: cy - 6.0 * s,
+                    right: cx + 12.0 * s,
+                    bottom: cy + 9.5 * s,
+                },
+                radiusX: 3.0 * s,
+                radiusY: 3.0 * s,
+            };
+            self.set_raw_color(0.96, 0.76, 0.34, 0.78 * alpha);
+            unsafe {
+                self.d2d_ctx.FillRoundedRectangle(&tab, &self.accent_brush);
+            }
+            self.set_raw_color(0.98, 0.80, 0.40, 0.90 * alpha);
+            unsafe {
+                self.d2d_ctx.FillRoundedRectangle(&body, &self.accent_brush);
+            }
+            return;
+        }
+        // Clean folded-corner document tile.
+        let doc = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: cx - 9.5 * s,
+                top: cy - 12.0 * s,
+                right: cx + 9.5 * s,
+                bottom: cy + 12.0 * s,
+            },
+            radiusX: 2.5 * s,
+            radiusY: 2.5 * s,
+        };
+        self.set_accent(1.0, 1.0, 1.0, 0.14 * alpha);
+        unsafe {
+            self.d2d_ctx.FillRoundedRectangle(&doc, &self.accent_brush);
+        }
+        self.set_accent(1.0, 1.0, 1.0, 0.46 * alpha);
+        unsafe {
+            self.d2d_ctx.DrawRoundedRectangle(
+                &doc,
+                &self.accent_brush,
+                (1.1 * s).max(1.0),
+                None,
+            );
+            let st = self.round_stroke_style.as_ref();
+            self.d2d_ctx.DrawLine(
+                Vector2 { x: cx - 5.2 * s, y: cy - 4.0 * s },
+                Vector2 { x: cx + 5.2 * s, y: cy - 4.0 * s },
+                &self.accent_brush,
+                (1.15 * s).max(1.0),
+                st,
+            );
+            self.d2d_ctx.DrawLine(
+                Vector2 { x: cx - 5.2 * s, y: cy + 0.5 * s },
+                Vector2 { x: cx + 5.2 * s, y: cy + 0.5 * s },
+                &self.accent_brush,
+                (1.15 * s).max(1.0),
+                st,
+            );
+            self.d2d_ctx.DrawLine(
+                Vector2 { x: cx - 5.2 * s, y: cy + 5.0 * s },
+                Vector2 { x: cx + 2.0 * s, y: cy + 5.0 * s },
+                &self.accent_brush,
+                (1.15 * s).max(1.0),
+                st,
+            );
+        }
+    }
+
     fn draw_drop_tray_icon(&self, center: Vector2, size_px: f32, stroke_px: f32) {
         let u = (size_px * 0.5).max(1.0);
         let stroke = stroke_px.max(1.0);
@@ -13111,6 +16878,37 @@ fn to_d2d_rect(r: PillRect) -> D2D_RECT_F {
     }
 }
 
+fn create_top_wrapped_trimmed_text_format(
+    factory: &IDWriteFactory,
+    font_size_px: f32,
+    weight: DWRITE_FONT_WEIGHT,
+) -> Option<IDWriteTextFormat> {
+    let format = unsafe {
+        factory.CreateTextFormat(
+            w!("Segoe UI"),
+            None,
+            weight,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            font_size_px.max(8.0),
+            w!("en-us"),
+        )
+    }
+    .ok()?;
+    let _ = unsafe { format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP) };
+    let _ = unsafe { format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR) };
+    let _ = unsafe { format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING) };
+    if let Ok(ellipsis) = unsafe { factory.CreateEllipsisTrimmingSign(&format) } {
+        let trimming = DWRITE_TRIMMING {
+            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+            delimiter: 0,
+            delimiterCount: 0,
+        };
+        let _ = unsafe { format.SetTrimming(&trimming, &ellipsis) };
+    }
+    Some(format)
+}
+
 fn create_trimmed_text_format(
     factory: &IDWriteFactory,
     font_size_px: f32,
@@ -13668,6 +17466,221 @@ fn create_untrimmed_single_line_text_format(
         let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     }
     Some(format)
+}
+
+/// Background worker thread decoding Clipboard image thumbnails via WIC (with `image-webp`
+/// fallback for `.webp`) and local shell icons via `SHGetFileInfoW` without blocking the UI thread.
+fn clip_thumb_worker_loop(
+    notify_hwnd_raw: isize,
+    req_rx: Receiver<ClipThumbReq>,
+    res_tx: Sender<DecodedClipThumb>,
+) {
+    let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+    let wic: Option<IWICImagingFactory> =
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.ok();
+
+    while let Ok(req) = req_rx.recv() {
+        let (bgra, is_photo) = if req.is_image {
+            let decoded = wic
+                .as_ref()
+                .and_then(|w| decode_clip_image_wic(w, &req.path, 220))
+                .or_else(|| decode_clip_webp_fallback(&req.path, 220));
+            if decoded.is_some() {
+                (decoded, true)
+            } else {
+                let icon = wic
+                    .as_ref()
+                    .and_then(|w| extract_clip_shell_icon_bgra(w, &req.path));
+                (icon, false)
+            }
+        } else {
+            let icon = wic
+                .as_ref()
+                .and_then(|w| extract_clip_shell_icon_bgra(w, &req.path));
+            (icon, false)
+        };
+
+        if res_tx
+            .send(DecodedClipThumb {
+                key: req.key,
+                bgra,
+                is_photo,
+            })
+            .is_ok()
+            && notify_hwnd_raw != 0
+        {
+            let _ = unsafe {
+                PostMessageW(
+                    Some(HWND(notify_hwnd_raw as *mut c_void)),
+                    WM_APP_NOTCH_CLIP_THUMB_READY,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
+        }
+    }
+
+    if com_ok {
+        unsafe { CoUninitialize() };
+    }
+}
+
+fn decode_clip_image_wic(
+    wic: &IWICImagingFactory,
+    path: &std::path::Path,
+    max_dim: u32,
+) -> Option<(Vec<u8>, u32, u32)> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let decoder = unsafe {
+        wic.CreateDecoderFromFilename(
+            PCWSTR(wide.as_ptr()),
+            None,
+            GENERIC_READ,
+            WICDecodeMetadataCacheOnLoad,
+        )
+    }
+    .ok()?;
+    let frame = unsafe { decoder.GetFrame(0) }.ok()?;
+    let mut src_w = 0u32;
+    let mut src_h = 0u32;
+    unsafe { frame.GetSize(&mut src_w, &mut src_h) }.ok()?;
+    if src_w == 0 || src_h == 0 {
+        return None;
+    }
+
+    let (dst_w, dst_h) = if src_w.max(src_h) > max_dim {
+        let scale = max_dim as f32 / src_w.max(src_h) as f32;
+        (
+            ((src_w as f32 * scale).round() as u32).max(1),
+            ((src_h as f32 * scale).round() as u32).max(1),
+        )
+    } else {
+        (src_w, src_h)
+    };
+
+    let source: IWICBitmapSource = if dst_w != src_w || dst_h != src_h {
+        let scaler = unsafe { wic.CreateBitmapScaler() }.ok()?;
+        unsafe { scaler.Initialize(&frame, dst_w, dst_h, WICBitmapInterpolationModeFant) }.ok()?;
+        scaler.into()
+    } else {
+        frame.into()
+    };
+
+    let converter = unsafe { wic.CreateFormatConverter() }.ok()?;
+    unsafe {
+        converter.Initialize(
+            &source,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )
+    }
+    .ok()?;
+
+    let stride = dst_w.checked_mul(4)?;
+    let byte_len = (stride as usize).checked_mul(dst_h as usize)?;
+    let mut buf = vec![0u8; byte_len];
+    unsafe { converter.CopyPixels(std::ptr::null(), stride, &mut buf) }.ok()?;
+    Some((buf, dst_w, dst_h))
+}
+
+fn decode_clip_webp_fallback(
+    path: &std::path::Path,
+    max_dim: u32,
+) -> Option<(Vec<u8>, u32, u32)> {
+    let is_webp = path
+        .extension()
+        .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("webp"));
+    if !is_webp {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    let (src_w, src_h) = decoder.dimensions();
+    if src_w == 0 || src_h == 0 || src_w > 16384 || src_h > 16384 {
+        return None;
+    }
+    let has_alpha = decoder.has_alpha();
+    let bpp = if has_alpha { 4usize } else { 3usize };
+    let mut raw = vec![0u8; (src_w as usize).checked_mul(src_h as usize)?.checked_mul(bpp)?];
+    decoder.read_image(&mut raw).ok()?;
+
+    let (dst_w, dst_h) = if src_w.max(src_h) > max_dim {
+        let scale = max_dim as f32 / src_w.max(src_h) as f32;
+        (
+            ((src_w as f32 * scale).round() as u32).max(1),
+            ((src_h as f32 * scale).round() as u32).max(1),
+        )
+    } else {
+        (src_w, src_h)
+    };
+    let mut bgra = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    for y in 0..dst_h {
+        let sy = ((y as u64 * src_h as u64) / dst_h as u64).min(src_h as u64 - 1) as usize;
+        for x in 0..dst_w {
+            let sx = ((x as u64 * src_w as u64) / dst_w as u64).min(src_w as u64 - 1) as usize;
+            let si = (sy * src_w as usize + sx) * bpp;
+            let di = (y as usize * dst_w as usize + x as usize) * 4;
+            let r = raw[si] as u16;
+            let g = raw[si + 1] as u16;
+            let b = raw[si + 2] as u16;
+            let a = if has_alpha { raw[si + 3] as u16 } else { 255 };
+            bgra[di] = ((b * a + 127) / 255) as u8;
+            bgra[di + 1] = ((g * a + 127) / 255) as u8;
+            bgra[di + 2] = ((r * a + 127) / 255) as u8;
+            bgra[di + 3] = a as u8;
+        }
+    }
+    Some((bgra, dst_w, dst_h))
+}
+
+fn extract_clip_shell_icon_bgra(
+    wic: &IWICImagingFactory,
+    path: &std::path::Path,
+) -> Option<(Vec<u8>, u32, u32)> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut shfi = SHFILEINFOW::default();
+    let ret = unsafe {
+        SHGetFileInfoW(
+            PCWSTR(wide.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut shfi),
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON,
+        )
+    };
+    if ret == 0 || shfi.hIcon.is_invalid() {
+        return None;
+    }
+    let wic_bmp = unsafe { wic.CreateBitmapFromHICON(shfi.hIcon) }.ok();
+    let _ = unsafe { DestroyIcon(shfi.hIcon) };
+    let wic_bmp = wic_bmp?;
+    let mut w = 0u32;
+    let mut h = 0u32;
+    unsafe { wic_bmp.GetSize(&mut w, &mut h) }.ok()?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let converter = unsafe { wic.CreateFormatConverter() }.ok()?;
+    unsafe {
+        converter.Initialize(
+            &wic_bmp,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )
+    }
+    .ok()?;
+    let stride = w.checked_mul(4)?;
+    let mut buf = vec![0u8; (stride as usize).checked_mul(h as usize)?];
+    unsafe { converter.CopyPixels(std::ptr::null(), stride, &mut buf) }.ok()?;
+    Some((buf, w, h))
 }
 
 /// Candidate paths for the static fallback icon (`assets/icons/icon.png`).
